@@ -58,15 +58,47 @@ class Object
   end
 end
 
-# --- Baseline RPG data classes ---------------------------------------------
+# --- RGSS1 data classes -----------------------------------------------------
+# The class hierarchy and accessor names mirror the RGSS1 Marshal schema so
+# that Actors, Classes, Skills, Items, Weapons, Armors, Enemies, Troops,
+# States, Animations, Tilesets, CommonEvents, System, MapXXX and MapInfos can
+# be loaded with Marshal.load without undefined classes or missing methods.
+
 module RPG
 end unless defined?(RPG)
+
+unless defined?(RPG::AudioFile)
+  class RPG::AudioFile
+    attr_accessor :name, :volume, :pitch
+
+    def initialize(name = '', volume = 100, pitch = 100)
+      @name = name
+      @volume = volume
+      @pitch = pitch
+    end
+  end
+end
 
 unless defined?(RPG::Map)
   class RPG::Map
     attr_accessor :display_name, :tileset_id, :width, :height,
                   :autoplay_bgm, :bgm, :autoplay_bgs, :bgs,
                   :encounter_list, :encounter_step, :data, :events
+
+    def initialize
+      @display_name = ''
+      @tileset_id = 1
+      @width = 20
+      @height = 15
+      @autoplay_bgm = false
+      @bgm = RPG::AudioFile.new
+      @autoplay_bgs = false
+      @bgs = RPG::AudioFile.new('', 80)
+      @encounter_list = []
+      @encounter_step = 30
+      @data = defined?(Table) ? Table.new(@width, @height, 3) : nil
+      @events = {}
+    end
   end
 end
 
@@ -74,21 +106,53 @@ unless defined?(RPG::MapInfo)
   class RPG::MapInfo
     attr_accessor :name, :parent_id, :order, :expanded,
                   :scroll_x, :scroll_y
+
+    def initialize
+      @name = ''
+      @parent_id = 0
+      @order = 0
+      @expanded = false
+      @scroll_x = 0
+      @scroll_y = 0
+    end
   end
 end
 
 unless defined?(RPG::Event)
   class RPG::Event
     attr_accessor :id, :name, :x, :y, :pages
+
+    def initialize
+      @id = 0
+      @name = ''
+      @x = 0
+      @y = 0
+      @pages = [RPG::Event::Page.new]
+    end
   end
 end
 
 unless defined?(RPG::Event::Page)
   class RPG::Event::Page
-    attr_accessor :condition, :graphic, :direction_fix, :through,
-                  :always_on_top, :walk_anime, :step_anime, :turn_ahead,
-                  :move_type, :move_speed, :move_frequency, :move_route,
-                  :trigger, :list
+    attr_accessor :condition, :graphic, :move_type, :move_speed,
+                  :move_frequency, :move_route, :walk_anime, :step_anime,
+                  :direction_fix, :through, :always_on_top, :trigger, :list
+
+    def initialize
+      @condition = RPG::Event::Page::Condition.new
+      @graphic = RPG::Event::Page::Graphic.new
+      @move_type = 0
+      @move_speed = 3
+      @move_frequency = 6
+      @move_route = RPG::MoveRoute.new
+      @walk_anime = true
+      @step_anime = false
+      @direction_fix = false
+      @through = false
+      @always_on_top = false
+      @trigger = 0
+      @list = [RPG::EventCommand.new]
+    end
   end
 end
 
@@ -97,6 +161,18 @@ unless defined?(RPG::Event::Page::Condition)
     attr_accessor :switch1_valid, :switch2_valid, :variable_valid,
                   :self_switch_valid, :switch1_id, :switch2_id,
                   :variable_id, :variable_value, :self_switch_ch
+
+    def initialize
+      @switch1_valid = false
+      @switch2_valid = false
+      @variable_valid = false
+      @self_switch_valid = false
+      @switch1_id = 1
+      @switch2_id = 1
+      @variable_id = 1
+      @variable_value = 0
+      @self_switch_ch = 'A'
+    end
   end
 end
 
@@ -104,65 +180,51 @@ unless defined?(RPG::Event::Page::Graphic)
   class RPG::Event::Page::Graphic
     attr_accessor :tile_id, :character_name, :character_hue,
                   :direction, :pattern, :opacity, :blend_type
+
+    def initialize
+      @tile_id = 0
+      @character_name = ''
+      @character_hue = 0
+      @direction = 2
+      @pattern = 0
+      @opacity = 255
+      @blend_type = 0
+    end
   end
 end
 
 unless defined?(RPG::EventCommand)
   class RPG::EventCommand
     attr_accessor :code, :indent, :parameters
+
+    def initialize
+      @code = 0
+      @indent = 0
+      @parameters = []
+    end
   end
 end
 
 unless defined?(RPG::MoveRoute)
   class RPG::MoveRoute
     attr_accessor :repeat, :skippable, :list
+
+    def initialize
+      @repeat = true
+      @skippable = false
+      @list = [RPG::MoveCommand.new]
+    end
   end
 end
 
 unless defined?(RPG::MoveCommand)
   class RPG::MoveCommand
     attr_accessor :code, :parameters
-  end
-end
 
-unless defined?(RPG::Tileset)
-  class RPG::Tileset
-    attr_accessor :id, :name, :tileset_name, :autotile_names,
-                  :panorama_name, :panorama_hue, :fog_name, :fog_hue,
-                  :fog_opacity, :fog_blend_type, :fog_zoom,
-                  :battleback_name, :passages, :priorities, :terrain_tags
-  end
-end
-
-unless defined?(RPG::CommonEvent)
-  class RPG::CommonEvent
-    attr_accessor :id, :name, :trigger, :switch_id, :list
-  end
-end
-
-unless defined?(RPG::AudioFile)
-  class RPG::AudioFile
-    attr_accessor :name, :volume, :pitch
-  end
-end
-
-unless defined?(RPG::System)
-  class RPG::System
-    attr_accessor :magic_number, :party_members, :elements,
-                  :switches, :variables, :windowskin_name,
-                  :title_name, :gameover_name, :battle_transition,
-                  :terms, :title_bgm, :battle_bgm, :battle_end_me,
-                  :gameover_me, :sounds, :start_map_id, :start_x,
-                  :start_y, :test_battlers, :test_troop_id,
-                  :start_party_members, :start_gold, :start_items,
-                  :start_weapons, :start_armors
-  end
-end
-
-unless defined?(RPG::Animation)
-  class RPG::Animation
-    attr_accessor :id, :name, :animation_name, :animation_hue,
-                  :position, :frame_max, :frames, :timings
+    def initialize
+      @code = 0
+      @parameters = []
+    end
   end
 end
 
@@ -174,6 +236,31 @@ unless defined?(RPG::Actor)
                   :parameters, :weapon_id, :armor1_id, :armor2_id,
                   :armor3_id, :armor4_id, :weapon_fix, :armor1_fix,
                   :armor2_fix, :armor3_fix, :armor4_fix
+
+    def initialize
+      @id = 0
+      @name = ''
+      @class_id = 1
+      @initial_level = 1
+      @final_level = 99
+      @exp_basis = 30
+      @exp_inflation = 30
+      @character_name = ''
+      @character_hue = 0
+      @battler_name = ''
+      @battler_hue = 0
+      @parameters = nil
+      @weapon_id = 0
+      @armor1_id = 0
+      @armor2_id = 0
+      @armor3_id = 0
+      @armor4_id = 0
+      @weapon_fix = false
+      @armor1_fix = false
+      @armor2_fix = false
+      @armor3_fix = false
+      @armor4_fix = false
+    end
   end
 end
 
@@ -181,6 +268,28 @@ unless defined?(RPG::Class)
   class RPG::Class
     attr_accessor :id, :name, :position, :weapon_set, :armor_set,
                   :element_ranks, :state_ranks, :learnings
+
+    def initialize
+      @id = 0
+      @name = ''
+      @position = 0
+      @weapon_set = []
+      @armor_set = []
+      @element_ranks = nil
+      @state_ranks = nil
+      @learnings = []
+    end
+  end
+end
+
+unless defined?(RPG::Class::Learning)
+  class RPG::Class::Learning
+    attr_accessor :level, :skill_id
+
+    def initialize
+      @level = 1
+      @skill_id = 1
+    end
   end
 end
 
@@ -188,10 +297,38 @@ unless defined?(RPG::Skill)
   class RPG::Skill
     attr_accessor :id, :name, :icon_name, :description,
                   :scope, :occasion, :animation1_id, :animation2_id,
-                  :menu_sound, :common_event_id, :sp_cost, :power,
+                  :menu_se, :common_event_id, :sp_cost, :power,
                   :atk_f, :eva_f, :str_f, :dex_f, :agi_f, :int_f,
                   :hit, :pdef_f, :mdef_f, :variance, :element_set,
                   :plus_state_set, :minus_state_set
+
+    def initialize
+      @id = 0
+      @name = ''
+      @icon_name = ''
+      @description = ''
+      @scope = 0
+      @occasion = 1
+      @animation1_id = 0
+      @animation2_id = 0
+      @menu_se = RPG::AudioFile.new('', 80)
+      @common_event_id = 0
+      @sp_cost = 0
+      @power = 0
+      @atk_f = 0
+      @eva_f = 0
+      @str_f = 0
+      @dex_f = 0
+      @agi_f = 0
+      @int_f = 100
+      @hit = 100
+      @pdef_f = 0
+      @mdef_f = 100
+      @variance = 15
+      @element_set = []
+      @plus_state_set = []
+      @minus_state_set = []
+    end
   end
 end
 
@@ -199,11 +336,39 @@ unless defined?(RPG::Item)
   class RPG::Item
     attr_accessor :id, :name, :icon_name, :description, :scope,
                   :occasion, :animation1_id, :animation2_id,
-                  :menu_sound, :common_event_id, :price,
-                  :consumable, :element_set, :plus_state_set,
-                  :minus_state_set, :max_num, :parameter_type,
-                  :parameter_points, :recover_rate, :hit, :pdef_f,
-                  :mdef_f, :variance
+                  :menu_se, :common_event_id, :price, :consumable,
+                  :parameter_type, :parameter_points, :recover_hp_rate,
+                  :recover_hp, :recover_sp_rate, :recover_sp, :hit,
+                  :pdef_f, :mdef_f, :variance, :element_set,
+                  :plus_state_set, :minus_state_set
+
+    def initialize
+      @id = 0
+      @name = ''
+      @icon_name = ''
+      @description = ''
+      @scope = 0
+      @occasion = 0
+      @animation1_id = 0
+      @animation2_id = 0
+      @menu_se = RPG::AudioFile.new('', 80)
+      @common_event_id = 0
+      @price = 0
+      @consumable = true
+      @parameter_type = 0
+      @parameter_points = 0
+      @recover_hp_rate = 0
+      @recover_hp = 0
+      @recover_sp_rate = 0
+      @recover_sp = 0
+      @hit = 100
+      @pdef_f = 0
+      @mdef_f = 0
+      @variance = 0
+      @element_set = []
+      @plus_state_set = []
+      @minus_state_set = []
+    end
   end
 end
 
@@ -211,9 +376,29 @@ unless defined?(RPG::Weapon)
   class RPG::Weapon
     attr_accessor :id, :name, :icon_name, :description,
                   :animation1_id, :animation2_id, :price,
-                  :element_set, :plus_state_set, :minus_state_set,
                   :atk, :pdef, :mdef, :str_plus, :dex_plus, :agi_plus,
-                  :int_plus
+                  :int_plus, :element_set, :plus_state_set,
+                  :minus_state_set
+
+    def initialize
+      @id = 0
+      @name = ''
+      @icon_name = ''
+      @description = ''
+      @animation1_id = 0
+      @animation2_id = 0
+      @price = 0
+      @atk = 0
+      @pdef = 0
+      @mdef = 0
+      @str_plus = 0
+      @dex_plus = 0
+      @agi_plus = 0
+      @int_plus = 0
+      @element_set = []
+      @plus_state_set = []
+      @minus_state_set = []
+    end
   end
 end
 
@@ -222,24 +407,145 @@ unless defined?(RPG::Armor)
     attr_accessor :id, :name, :icon_name, :description, :kind,
                   :auto_state_id, :price, :pdef, :mdef, :eva,
                   :str_plus, :dex_plus, :agi_plus, :int_plus,
-                  :guard_element_set, :plus_state_set,
-                  :minus_state_set
+                  :guard_element_set, :guard_state_set
+
+    def initialize
+      @id = 0
+      @name = ''
+      @icon_name = ''
+      @description = ''
+      @kind = 0
+      @auto_state_id = 0
+      @price = 0
+      @pdef = 0
+      @mdef = 0
+      @eva = 0
+      @str_plus = 0
+      @dex_plus = 0
+      @agi_plus = 0
+      @int_plus = 0
+      @guard_element_set = []
+      @guard_state_set = []
+    end
   end
 end
 
 unless defined?(RPG::Enemy)
   class RPG::Enemy
     attr_accessor :id, :name, :battler_name, :battler_hue,
-                  :maxhp, :maxsp, :atk, :dex, :agi, :int, :eva,
-                  :animation1_id, :animation2_id, :element_rates,
-                  :exp, :gold, :drop_item_id, :drop_item_kind,
-                  :treasure_prob, :hit_ratio
+                  :maxhp, :maxsp, :str, :dex, :agi, :int, :atk,
+                  :pdef, :mdef, :eva, :animation1_id, :animation2_id,
+                  :element_ranks, :state_ranks, :actions, :exp, :gold,
+                  :item_id, :weapon_id, :armor_id, :treasure_prob
+
+    def initialize
+      @id = 0
+      @name = ''
+      @battler_name = ''
+      @battler_hue = 0
+      @maxhp = 500
+      @maxsp = 500
+      @str = 50
+      @dex = 50
+      @agi = 50
+      @int = 50
+      @atk = 100
+      @pdef = 100
+      @mdef = 100
+      @eva = 0
+      @animation1_id = 0
+      @animation2_id = 0
+      @element_ranks = nil
+      @state_ranks = nil
+      @actions = [RPG::Enemy::Action.new]
+      @exp = 0
+      @gold = 0
+      @item_id = 0
+      @weapon_id = 0
+      @armor_id = 0
+      @treasure_prob = 100
+    end
+  end
+end
+
+unless defined?(RPG::Enemy::Action)
+  class RPG::Enemy::Action
+    attr_accessor :kind, :basic, :skill_id, :condition_turn_a,
+                  :condition_turn_b, :condition_hp, :condition_level,
+                  :condition_switch_id, :rating
+
+    def initialize
+      @kind = 0
+      @basic = 0
+      @skill_id = 1
+      @condition_turn_a = 0
+      @condition_turn_b = 1
+      @condition_hp = 100
+      @condition_level = 1
+      @condition_switch_id = 0
+      @rating = 5
+    end
   end
 end
 
 unless defined?(RPG::Troop)
   class RPG::Troop
     attr_accessor :id, :name, :members, :pages
+
+    def initialize
+      @id = 0
+      @name = ''
+      @members = []
+      @pages = [RPG::Troop::Page.new]
+    end
+  end
+end
+
+unless defined?(RPG::Troop::Member)
+  class RPG::Troop::Member
+    attr_accessor :enemy_id, :x, :y, :hidden, :immortal
+
+    def initialize
+      @enemy_id = 1
+      @x = 0
+      @y = 0
+      @hidden = false
+      @immortal = false
+    end
+  end
+end
+
+unless defined?(RPG::Troop::Page)
+  class RPG::Troop::Page
+    attr_accessor :condition, :span, :list
+
+    def initialize
+      @condition = RPG::Troop::Page::Condition.new
+      @span = 0
+      @list = [RPG::EventCommand.new]
+    end
+  end
+end
+
+unless defined?(RPG::Troop::Page::Condition)
+  class RPG::Troop::Page::Condition
+    attr_accessor :turn_valid, :enemy_valid, :actor_valid,
+                  :switch_valid, :turn_a, :turn_b, :enemy_index,
+                  :enemy_hp, :actor_id, :actor_hp, :switch_id
+
+    def initialize
+      @turn_valid = false
+      @enemy_valid = false
+      @actor_valid = false
+      @switch_valid = false
+      @turn_a = 0
+      @turn_b = 0
+      @enemy_index = 0
+      @enemy_hp = 50
+      @actor_id = 1
+      @actor_hp = 50
+      @switch_id = 1
+    end
   end
 end
 
@@ -247,10 +553,233 @@ unless defined?(RPG::State)
   class RPG::State
     attr_accessor :id, :name, :animation_id, :restriction,
                   :nonresistance, :zero_hp, :cant_get_exp, :cant_evade,
-                  :slip_damage, :rating, :hit_rate, :mp_cost_rate,
-                  :maxhp_rate, :maxsp_rate, :str_rate, :dex_rate,
-                  :agi_rate, :int_rate, :atk_rate, :pdef_rate,
-                  :mdef_rate, :eva, :battle_message_id,
-                  :battle_message_type, :battle_message
+                  :slip_damage, :rating, :hit_rate, :maxhp_rate,
+                  :maxsp_rate, :str_rate, :dex_rate, :agi_rate,
+                  :int_rate, :atk_rate, :pdef_rate, :mdef_rate,
+                  :eva, :battle_only, :hold_turn, :auto_release_prob,
+                  :shock_release_prob, :guard_element_set,
+                  :plus_state_set, :minus_state_set
+
+    def initialize
+      @id = 0
+      @name = ''
+      @animation_id = 0
+      @restriction = 0
+      @nonresistance = false
+      @zero_hp = false
+      @cant_get_exp = false
+      @cant_evade = false
+      @slip_damage = false
+      @rating = 5
+      @hit_rate = 100
+      @maxhp_rate = 100
+      @maxsp_rate = 100
+      @str_rate = 100
+      @dex_rate = 100
+      @agi_rate = 100
+      @int_rate = 100
+      @atk_rate = 100
+      @pdef_rate = 100
+      @mdef_rate = 100
+      @eva = 0
+      @battle_only = true
+      @hold_turn = 0
+      @auto_release_prob = 0
+      @shock_release_prob = 0
+      @guard_element_set = []
+      @plus_state_set = []
+      @minus_state_set = []
+    end
+  end
+end
+
+unless defined?(RPG::Animation)
+  class RPG::Animation
+    attr_accessor :id, :name, :animation_name, :animation_hue,
+                  :position, :frame_max, :frames, :timings
+
+    def initialize
+      @id = 0
+      @name = ''
+      @animation_name = ''
+      @animation_hue = 0
+      @position = 1
+      @frame_max = 1
+      @frames = [RPG::Animation::Frame.new]
+      @timings = []
+    end
+  end
+end
+
+unless defined?(RPG::Animation::Frame)
+  class RPG::Animation::Frame
+    attr_accessor :cell_max, :cell_data
+
+    def initialize
+      @cell_max = 0
+      @cell_data = nil
+    end
+  end
+end
+
+unless defined?(RPG::Animation::Timing)
+  class RPG::Animation::Timing
+    attr_accessor :frame, :se, :flash_scope, :flash_color,
+                  :flash_duration, :condition
+
+    def initialize
+      @frame = 0
+      @se = RPG::AudioFile.new('', 80)
+      @flash_scope = 0
+      @flash_color = nil
+      @flash_duration = 5
+      @condition = 0
+    end
+  end
+end
+
+unless defined?(RPG::Tileset)
+  class RPG::Tileset
+    attr_accessor :id, :name, :tileset_name, :autotile_names,
+                  :panorama_name, :panorama_hue, :fog_name, :fog_hue,
+                  :fog_opacity, :fog_blend_type, :fog_zoom, :fog_sx,
+                  :fog_sy, :battleback_name, :passages, :priorities,
+                  :terrain_tags
+
+    def initialize
+      @id = 0
+      @name = ''
+      @tileset_name = ''
+      @autotile_names = Array.new(7, '')
+      @panorama_name = ''
+      @panorama_hue = 0
+      @fog_name = ''
+      @fog_hue = 0
+      @fog_opacity = 64
+      @fog_blend_type = 0
+      @fog_zoom = 200
+      @fog_sx = 0
+      @fog_sy = 0
+      @battleback_name = ''
+      @passages = nil
+      @priorities = nil
+      @terrain_tags = nil
+    end
+  end
+end
+
+unless defined?(RPG::CommonEvent)
+  class RPG::CommonEvent
+    attr_accessor :id, :name, :trigger, :switch_id, :list
+
+    def initialize
+      @id = 0
+      @name = ''
+      @trigger = 0
+      @switch_id = 1
+      @list = [RPG::EventCommand.new]
+    end
+  end
+end
+
+unless defined?(RPG::System)
+  class RPG::System
+    attr_accessor :magic_number, :party_members, :elements,
+                  :switches, :variables, :windowskin_name,
+                  :title_name, :gameover_name, :battle_transition,
+                  :title_bgm, :battle_bgm, :battle_end_me,
+                  :gameover_me, :cursor_se, :decision_se, :cancel_se,
+                  :buzzer_se, :equip_se, :shop_se, :save_se, :load_se,
+                  :battle_start_se, :escape_se, :actor_collapse_se,
+                  :enemy_collapse_se, :words, :test_battlers,
+                  :test_troop_id, :start_map_id, :start_x, :start_y,
+                  :battleback_name, :battler_name, :battler_hue,
+                  :edit_map_id
+
+    def initialize
+      @magic_number = 0
+      @party_members = [1]
+      @elements = [nil, '']
+      @switches = [nil, '']
+      @variables = [nil, '']
+      @windowskin_name = ''
+      @title_name = ''
+      @gameover_name = ''
+      @battle_transition = ''
+      @title_bgm = RPG::AudioFile.new
+      @battle_bgm = RPG::AudioFile.new
+      @battle_end_me = RPG::AudioFile.new
+      @gameover_me = RPG::AudioFile.new
+      @cursor_se = RPG::AudioFile.new('', 80)
+      @decision_se = RPG::AudioFile.new('', 80)
+      @cancel_se = RPG::AudioFile.new('', 80)
+      @buzzer_se = RPG::AudioFile.new('', 80)
+      @equip_se = RPG::AudioFile.new('', 80)
+      @shop_se = RPG::AudioFile.new('', 80)
+      @save_se = RPG::AudioFile.new('', 80)
+      @load_se = RPG::AudioFile.new('', 80)
+      @battle_start_se = RPG::AudioFile.new('', 80)
+      @escape_se = RPG::AudioFile.new('', 80)
+      @actor_collapse_se = RPG::AudioFile.new('', 80)
+      @enemy_collapse_se = RPG::AudioFile.new('', 80)
+      @words = RPG::System::Words.new
+      @test_battlers = []
+      @test_troop_id = 1
+      @start_map_id = 1
+      @start_x = 0
+      @start_y = 0
+      @battleback_name = ''
+      @battler_name = ''
+      @battler_hue = 0
+      @edit_map_id = 1
+    end
+  end
+end
+
+unless defined?(RPG::System::Words)
+  class RPG::System::Words
+    attr_accessor :gold, :hp, :sp, :str, :dex, :agi, :int, :atk,
+                  :pdef, :mdef, :weapon, :armor1, :armor2, :armor3,
+                  :armor4, :attack, :skill, :guard, :item, :equip
+
+    def initialize
+      @gold = 'Gold'
+      @hp = 'HP'
+      @sp = 'SP'
+      @str = 'STR'
+      @dex = 'DEX'
+      @agi = 'AGI'
+      @int = 'INT'
+      @atk = 'ATK'
+      @pdef = 'PDEF'
+      @mdef = 'MDEF'
+      @weapon = 'Weapon'
+      @armor1 = 'Shield'
+      @armor2 = 'Helmet'
+      @armor3 = 'Armor'
+      @armor4 = 'Accessory'
+      @attack = 'Attack'
+      @skill = 'Skill'
+      @guard = 'Defend'
+      @item = 'Item'
+      @equip = 'Equip'
+    end
+  end
+end
+
+unless defined?(RPG::System::TestBattler)
+  class RPG::System::TestBattler
+    attr_accessor :actor_id, :level, :weapon_id, :armor1_id,
+                  :armor2_id, :armor3_id, :armor4_id
+
+    def initialize
+      @actor_id = 1
+      @level = 1
+      @weapon_id = 0
+      @armor1_id = 0
+      @armor2_id = 0
+      @armor3_id = 0
+      @armor4_id = 0
+    end
   end
 end

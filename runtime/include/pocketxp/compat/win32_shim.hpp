@@ -20,6 +20,7 @@ struct Win32ShimHost {
     std::uint32_t screen_width = 640;
     std::uint32_t screen_height = 480;
     std::string save_directory;
+    std::string game_directory;
     std::string window_title;
     std::function<std::uint64_t()> uptime_ms;
     std::function<bool(const std::string&)> on_add_font;

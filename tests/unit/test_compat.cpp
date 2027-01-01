@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <set>
@@ -95,6 +96,16 @@ struct TempFileGuard {
     ~TempFileGuard() {
         if (!path.empty()) {
             std::remove(path.c_str());
+        }
+    }
+};
+
+struct TempDirGuard {
+    std::string path;
+    ~TempDirGuard() {
+        if (!path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
         }
     }
 };
@@ -229,7 +240,10 @@ void test_user32(Win32ShimHost& host, FakeInput& input,
 }
 
 void test_kernel32(Win32ShimHost& host, Win32ShimDispatcher& dispatcher) {
-    (void)host;
+    std::vector<std::string> warnings;
+    host.on_log_warning = [&](const std::string& message) {
+        warnings.push_back(message);
+    };
     TempFileGuard guard;
     guard.path = "pocketxp_compat_test.ini";
     std::remove(guard.path.c_str());
@@ -294,23 +308,46 @@ void test_kernel32(Win32ShimHost& host, Win32ShimDispatcher& dispatcher) {
           "GetPrivateProfileString truncation",
           "Buffer size limits copied characters and null-terminates");
 
+    const std::size_t warnings_before_rtl = warnings.size();
     std::string mem = "0123456789";
     std::string src = "ABCDEF";
     r = dispatcher.dispatch("kernel32", "RtlMoveMemory",
                             {B(&mem), B(&src), I(4)});
     check(r.matched_shim && mem == "ABCD456789", "RtlMoveMemory copy",
           "Copies min(len, sizes) bytes");
+    check(warnings.size() == warnings_before_rtl,
+          "RtlMoveMemory no warning when source is long enough",
+          "No warning when source covers requested length");
+
     std::string small = "xy";
     r = dispatcher.dispatch("kernel32", "RtlMoveMemory",
                             {B(&small), S("abcdef"), I(10)});
-    check(r.matched_shim && small == "ab", "RtlMoveMemory bounded",
-          "Bounds copy to destination size");
+    check(r.matched_shim && small == "abcdef", "RtlMoveMemory grows dest",
+          "Destination resizes to copy_len instead of truncating silently");
+    check(warnings.size() == warnings_before_rtl + 1 &&
+              warnings.back().find("RtlMoveMemory") != std::string::npos,
+          "RtlMoveMemory short source warning",
+          "Warns when source is shorter than requested length");
+
     std::string dest = "0123456789";
     std::string short_src = "AB";
     r = dispatcher.dispatch("kernel32", "RtlMoveMemory",
                             {B(&dest), B(&short_src), I(5)});
     check(dest == "AB23456789", "RtlMoveMemory source bound",
           "Bounds copy to source size");
+    check(warnings.size() == warnings_before_rtl + 2,
+          "RtlMoveMemory second short source warning",
+          "Warns on each short source copy");
+
+    std::string padded = "xy";
+    r = dispatcher.dispatch("kernel32", "RtlMoveMemory",
+                            {B(&padded), S("ABCDEF"), I(4)});
+    check(r.matched_shim && padded == "ABCD", "RtlMoveMemory resize to length",
+          "Resizes a short destination up to the copied byte count");
+    check(warnings.size() == warnings_before_rtl + 2,
+          "RtlMoveMemory resize no warning",
+          "No warning when requested length is within source");
+    host.on_log_warning = nullptr;
 
     const std::string utf8 = "A\xC3\xA9";
     r = dispatcher.dispatch("kernel32", "MultiByteToWideChar",
@@ -416,13 +453,15 @@ void test_other_dlls(Win32ShimHost& host, Win32ShimDispatcher& dispatcher) {
     r = dispatcher.dispatch("shell32", "SHGetFolderPath",
                             {I(0), I(0), I(0), I(0), B(&path_buf)});
     check(r.matched_shim && r.ret_int == 0 &&
-              path_buf == "/sdmc/pocketxp/saves",
-          "SHGetFolderPath", "Writes save directory and returns S_OK");
+              !path_buf.empty() && path_buf.back() == '\0' &&
+              std::string(path_buf.c_str()) == "/sdmc/pocketxp/saves",
+          "SHGetFolderPath", "Writes NUL-terminated save directory and returns S_OK");
     path_buf.clear();
     r = dispatcher.dispatch("SHELL32.DLL", "SHGetFolderPathA",
                             {I(0), I(0), I(0), I(0), B(&path_buf)});
-    check(r.ret_int == 0 && path_buf == "/sdmc/pocketxp/saves",
-          "SHGetFolderPathA", "Alias writes save directory");
+    check(r.ret_int == 0 && !path_buf.empty() && path_buf.back() == '\0' &&
+              std::string(path_buf.c_str()) == "/sdmc/pocketxp/saves",
+          "SHGetFolderPathA", "Alias writes NUL-terminated save directory");
 
     std::string buf;
     r = dispatcher.dispatch("msvcrt", "_read", {I(0), B(&buf), I(16)});

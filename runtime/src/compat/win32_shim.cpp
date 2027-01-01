@@ -15,6 +15,7 @@ namespace {
 
 constexpr std::int64_t kSyntheticWindowHandle = 0x00010001;
 constexpr std::int64_t kPressedReturn = 0x8001;
+constexpr std::size_t kMaxRtlMoveMemoryBytes = 16u * 1024u * 1024u;
 
 char to_lower_ascii(char c) {
     return static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -135,6 +136,180 @@ bool vk_is_down(const Win32ShimHost& host, std::int64_t vk) {
 }
 
 // --- INI helpers -----------------------------------------------------------
+
+std::string sanitize_ini_field(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (char c : text) {
+        if (c == '\r' || c == '\n' || c == '\0') {
+            continue;
+        }
+        out.push_back(c);
+    }
+    return out;
+}
+
+bool is_absolute_path(std::string_view path) {
+    if (path.empty()) {
+        return false;
+    }
+    if (path[0] == '/' || path[0] == '\\') {
+        return true;
+    }
+    return path.size() >= 2 &&
+           std::isalpha(static_cast<unsigned char>(path[0])) != 0 &&
+           path[1] == ':';
+}
+
+std::string to_forward_slashes(std::string_view path) {
+    std::string out;
+    out.reserve(path.size());
+    for (char c : path) {
+        out.push_back(c == '\\' ? '/' : c);
+    }
+    return out;
+}
+
+// Collapses duplicate separators, "." and ".." components. Relative paths
+// that try to escape above their starting point are rejected.
+bool normalize_path(std::string_view raw, std::string& out) {
+    if (raw.empty()) {
+        return false;
+    }
+    const std::string path = to_forward_slashes(raw);
+    std::string prefix;
+    std::size_t start = 0;
+    bool absolute = false;
+    if (path.size() >= 2 &&
+        std::isalpha(static_cast<unsigned char>(path[0])) != 0 &&
+        path[1] == ':') {
+        prefix = path.substr(0, 2) + "/";
+        start = 2;
+        absolute = true;
+        if (start < path.size() && path[start] == '/') {
+            ++start;
+        }
+    } else if (path[0] == '/') {
+        prefix = "/";
+        start = 1;
+        absolute = true;
+    }
+    std::vector<std::string> parts;
+    std::size_t i = start;
+    while (i <= path.size()) {
+        std::size_t j = path.find('/', i);
+        if (j == std::string::npos) {
+            j = path.size();
+        }
+        const std::string_view part(path.data() + i, j - i);
+        if (part.empty() || part == ".") {
+            // Skip redundant components.
+        } else if (part == "..") {
+            if (!parts.empty()) {
+                parts.pop_back();
+            } else if (!absolute) {
+                return false;
+            }
+        } else {
+            parts.emplace_back(part);
+        }
+        if (j == path.size()) {
+            break;
+        }
+        i = j + 1;
+    }
+    out = prefix;
+    for (std::size_t k = 0; k < parts.size(); ++k) {
+        if (k > 0) {
+            out += '/';
+        }
+        out += parts[k];
+    }
+    if (out.empty()) {
+        out = ".";
+    }
+    return true;
+}
+
+bool path_is_within(std::string_view path, std::string_view root) {
+    if (root.empty() || path.size() < root.size()) {
+        return false;
+    }
+    if (path.compare(0, root.size(), root) != 0) {
+        return false;
+    }
+    if (path.size() == root.size() || root.back() == '/') {
+        return true;
+    }
+    return path[root.size()] == '/';
+}
+
+// Resolves an INI path. When save_directory or game_directory is configured
+// the shim is sandboxed: absolute paths outside those roots and `..` escapes
+// are rejected, and relative paths are resolved inside save_directory (when
+// set) or game_directory.
+bool resolve_ini_path(const Win32ShimHost& host, std::string_view requested,
+                      std::string& resolved) {
+    if (requested.empty()) {
+        return false;
+    }
+    for (char c : requested) {
+        if (c == '\r' || c == '\n' || c == '\0') {
+            return false;
+        }
+    }
+    const std::string req = to_forward_slashes(requested);
+    const bool sandboxed =
+        !host.save_directory.empty() || !host.game_directory.empty();
+    if (!sandboxed) {
+        resolved = req;
+        return true;
+    }
+    if (is_absolute_path(req)) {
+        std::string normalized_req;
+        if (!normalize_path(req, normalized_req)) {
+            return false;
+        }
+        const std::string* directories[] = {&host.game_directory,
+                                            &host.save_directory};
+        for (const std::string* directory : directories) {
+            if (directory->empty()) {
+                continue;
+            }
+            std::string root;
+            if (!normalize_path(*directory, root)) {
+                continue;
+            }
+            if (path_is_within(normalized_req, root)) {
+                resolved = normalized_req;
+                return true;
+            }
+        }
+        return false;
+    }
+    std::string base;
+    if (!host.save_directory.empty()) {
+        if (!normalize_path(host.save_directory, base)) {
+            return false;
+        }
+    } else if (!normalize_path(host.game_directory, base)) {
+        return false;
+    }
+    std::string joined = base;
+    if (!joined.empty() && joined.back() != '/') {
+        joined += '/';
+    }
+    joined += req;
+    std::string normalized_joined;
+    if (!normalize_path(joined, normalized_joined)) {
+        return false;
+    }
+    if (!path_is_within(normalized_joined, base)) {
+        return false;
+    }
+    resolved = normalized_joined;
+    return true;
+}
 
 bool ini_read_value(const std::string& path, std::string_view section,
                     std::string_view key, std::string& out_value) {
@@ -583,7 +758,9 @@ Win32CallResult Win32ShimDispatcher::dispatch(
             const std::int64_t buffer_size = arg_int(args, 4);
             const std::string path(text_arg(args, 5));
             std::string stored;
-            if (!path.empty() && ini_read_value(path, section, key, stored)) {
+            std::string resolved_path;
+            if (!path.empty() && resolve_ini_path(*host_, path, resolved_path) &&
+                ini_read_value(resolved_path, section, key, stored)) {
                 value = stored;
             }
             std::size_t copied = 0;
@@ -602,12 +779,15 @@ Win32CallResult Win32ShimDispatcher::dispatch(
             return make_result(static_cast<std::int64_t>(copied), true);
         }
         if (func == "WritePrivateProfileString") {
-            const std::string section(text_arg(args, 0));
-            const std::string key(text_arg(args, 1));
+            const std::string section = sanitize_ini_field(text_arg(args, 0));
+            const std::string key = sanitize_ini_field(text_arg(args, 1));
             const bool has_value = !is_null_arg(args, 2);
-            const std::string value(text_arg(args, 2));
+            const std::string value = sanitize_ini_field(text_arg(args, 2));
             const std::string path(text_arg(args, 3));
-            const bool ok = ini_write_value(path, section, key, has_value, value);
+            std::string resolved_path;
+            const bool ok = resolve_ini_path(*host_, path, resolved_path) &&
+                            ini_write_value(resolved_path, section, key,
+                                            has_value, value);
             return make_result(ok ? 1 : 0, true);
         }
         if (func == "RtlMoveMemory") {
@@ -622,10 +802,19 @@ Win32CallResult Win32ShimDispatcher::dispatch(
             }
             const std::int64_t raw_length = arg_int(args, 2);
             if (dest != nullptr && raw_length > 0) {
-                const auto length = static_cast<std::size_t>(raw_length);
-                const std::size_t count = std::min({length, dest->size(), source.size()});
-                const std::string tmp(source.substr(0, count));
-                dest->replace(0, count, tmp);
+                const auto requested = static_cast<std::size_t>(raw_length);
+                if (source.size() < requested && host_->on_log_warning) {
+                    host_->on_log_warning(
+                        "Win32Shim: RtlMoveMemory source shorter than "
+                        "requested length");
+                }
+                const std::size_t copy_len = std::min(
+                    {requested, source.size(), kMaxRtlMoveMemoryBytes});
+                if (dest->size() < copy_len) {
+                    dest->resize(copy_len, '\0');
+                }
+                const std::string tmp(source.substr(0, copy_len));
+                dest->replace(0, copy_len, tmp);
             }
             return make_result(0, true);
         }
@@ -764,6 +953,7 @@ Win32CallResult Win32ShimDispatcher::dispatch(
             std::string* buffer = buffer_arg(args, 4);
             if (buffer != nullptr) {
                 buffer->assign(host_->save_directory);
+                buffer->push_back('\0');
             }
             return make_result(0, true);
         }

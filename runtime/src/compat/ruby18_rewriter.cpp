@@ -131,17 +131,21 @@ private:
         }
         if (last->kind == TokKind::Ident) {
             static const char* const kRegexKeywords[] = {
-                "return", "when", "if", "unless", "while", "until", "and",
-                "or",     "not",  "then", "do",   "else",  "elsif", "case",
-                "in",     "rescue",
+                "return", "when", "if",   "unless", "while", "until", "and",
+                "or",     "not",  "then", "do",     "else",  "elsif", "case",
+                "in",     "rescue", "match", "gsub", "sub", "split", "scan",
             };
             for (const char* keyword : kRegexKeywords) {
                 if (last->text == keyword) {
                     return true;
                 }
             }
-            // Method argument regex (`gsub /re/, ''`) vs. division (`a / b`).
-            if (i_ + 1 < src_.size() && src_[i_ + 1] != ' ' &&
+            // Method argument regex (`gsub /re/, ''`) vs. division (`a / b`,
+            // `num/2`). A regex literal requires whitespace before `/` and no
+            // whitespace or `=` immediately after it; otherwise `/` is the
+            // division operator following the identifier.
+            if (i_ > 0 && (src_[i_ - 1] == ' ' || src_[i_ - 1] == '\t') &&
+                i_ + 1 < src_.size() && src_[i_ + 1] != ' ' &&
                 src_[i_ + 1] != '\t' && src_[i_ + 1] != '\n' &&
                 src_[i_ + 1] != '=') {
                 return true;
@@ -740,6 +744,32 @@ bool is_integer_number(const Token& token) {
            token.text.find('E') == std::string_view::npos;
 }
 
+// True when a `:` token starts a symbol literal (`:foo`, `:"foo"`, `:foo?`)
+// rather than acting as a ternary separator. A symbol colon is immediately
+// followed by an identifier/quote character and is preceded by whitespace or
+// an operator (not by an expression-ending token).
+bool is_symbol_colon(const Token& colon, std::string_view source) {
+    const std::size_t after = colon.pos + colon.text.size();
+    if (after >= source.size()) {
+        return false;
+    }
+    const char next = source[after];
+    const bool starts_symbol = is_ident_start(next) || next == '@' ||
+                               next == '$' || next == '"' || next == '\'';
+    if (!starts_symbol) {
+        return false;
+    }
+    if (colon.pos == 0) {
+        return true;
+    }
+    const char prev = source[colon.pos - 1];
+    if (prev == ' ' || prev == '\t' || prev == '\n' || prev == '\r') {
+        return true;
+    }
+    return !is_ident_char(prev) && !is_digit(prev) && prev != ')' &&
+           prev != ']' && prev != '}';
+}
+
 }  // namespace
 
 Ruby18Rewriter::Ruby18Rewriter(RewriteOptions options) : options_(options) {}
@@ -866,6 +896,11 @@ RewriteResult Ruby18Rewriter::rewrite(std::string_view source) const {
                     continue;
                 }
                 if (ternary > 0) {
+                    // A symbol literal inside a ternary (`cond ? :a : b`) is
+                    // not the ternary separator; keep the ternary depth.
+                    if (is_symbol_colon(current, source)) {
+                        continue;
+                    }
                     --ternary;
                     continue;
                 }
