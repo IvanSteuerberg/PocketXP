@@ -1,0 +1,60 @@
+# Build directories
+build/
+build-*/
+out/
+dist/
+target/
+cmake-build-*/
+
+# Compiled objects & libraries
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.d
+*.dep
+
+# Nintendo 3DS homebrew artifacts
+*.3dsx
+*.elf
+*.cia
+*.cci
+*.cxi
+*.smdh
+*.shbin
+*.shbin.h
+*.t3x
+*.t3s
+*.bnr
+*.icn
+*.rsf
+romfs/
+
+# Third-party / cross-compiled Ruby build trees
+third_party/ruby-src/
+third_party/build-*/
+third_party/install-*/
+
+# Packed test outputs & local game dumps (never commit user projects!)
+*.pxp
+*.rgssad
+*.rxdata
+games/
+local_tests/
+
+# Python / tooling
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Editors & OS
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
