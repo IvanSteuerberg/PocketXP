@@ -68,18 +68,41 @@ void test_json_parser() {
               bools[1].is_bool() && !bools[1].bool_value && bools[2].is_null(),
           "bools/null", "JSON literals");
 
+    // UTF-8 BOM + comments + trailing commas in objects/arrays with CRLF.
+    JsonValue bom_root;
+    check(parse_json("\xEF\xBB\xBF{/* block */ \"a\": [1, 2, ], // line\r\n \"b\": {\"c\": true,},\r\n}",
+                     bom_root, &err),
+          err.c_str(), "BOM/comments/trailing commas");
+    check(bom_root.is_object() && bom_root.object_value.at("a").array_value.size() == 2 &&
+              bom_root.object_value.at("b").object_value.at("c").bool_value,
+          "BOM parsed values", "BOM JSON values");
+
     // Negative cases.
     JsonValue out;
     check(!parse_json("", out, &err), "empty", "Reject empty JSON");
     check(!parse_json("/* unterminated", out, &err), "unterminated comment", "Reject comment");
+    check(!parse_json("// comment only", out, &err), "comment-only", "Reject comment-only JSON");
+    check(!parse_json("/* block */", out, &err), "block-only", "Reject block-only JSON");
     check(!parse_json("\"abc", out, &err), "unterminated string", "Reject string");
     check(!parse_json("\"line\nbreak\"", out, &err), "control char", "Reject raw newline");
     check(!parse_json("\"\\x20\"", out, &err), "bad escape", "Reject \\x escape");
+    check(!parse_json("\"\\u12G4\"", out, &err), "bad unicode hex", "Reject bad \\u digits");
     check(!parse_json("\"\\uD83D\"", out, &err), "lone high surrogate", "Reject lone surrogate");
     check(!parse_json("\"\\uDE00\"", out, &err), "lone low surrogate", "Reject lone surrogate");
     check(!parse_json("[1,,2]", out, &err), "double comma", "Reject double comma");
     check(!parse_json("[,1]", out, &err), "leading comma", "Reject leading comma");
     check(!parse_json("{\"a\": 1,,}", out, &err), "double comma obj", "Reject double comma obj");
+    check(!parse_json("{\"a\" 1}", out, &err), "missing colon", "Reject missing colon");
+    check(!parse_json("{\"a\": }", out, &err), "missing value", "Reject missing value");
+    check(!parse_json("{\"a\": 1", out, &err), "unterminated object", "Reject unterminated object");
+    check(!parse_json("[1, 2", out, &err), "unterminated array", "Reject unterminated array");
+    check(!parse_json("[1 2]", out, &err), "missing comma", "Reject missing comma");
+    check(!parse_json("{1: 2}", out, &err), "non-string key", "Reject non-string key");
+    check(!parse_json("tru", out, &err), "bad true literal", "Reject truncated true");
+    check(!parse_json("nul", out, &err), "bad null literal", "Reject truncated null");
+    check(!parse_json("-", out, &err), "lone minus", "Reject lone minus");
+    check(!parse_json("1.", out, &err), "bad fraction", "Reject 1.");
+    check(!parse_json("1e", out, &err), "bad exponent", "Reject 1e");
     check(!parse_json("01", out, &err), "leading zero", "Reject leading zero");
     check(!parse_json("{} trailing", out, &err), "trailing garbage", "Reject trailing content");
 
@@ -214,6 +237,15 @@ void test_game_ini() {
     check(ini.library == "RuntimeLib.dll", "Library", "GameIni library");
     check(ini.rtp[0] == "CorePack" && ini.rtp[1] == "ExtraPack" && ini.rtp[2].empty(),
           "RTP1..3", "GameIni RTP slots");
+
+    // Pure CRLF Game.ini with UTF-8 BOM parses identically.
+    GameIni crlf_ini;
+    check(parse_game_ini("\xEF\xBB\xBF[Game]\r\nTitle = CRLF Demo\r\nScripts = Data\\Scripts.dat\r\nRTP1 = PackA\r\n",
+                         crlf_ini, &err),
+          err.c_str(), "parse_game_ini CRLF");
+    check(crlf_ini.title == "CRLF Demo" && crlf_ini.scripts == "Data\\Scripts.dat" &&
+              crlf_ini.library.empty() && crlf_ini.rtp[0] == "PackA",
+          "CRLF values", "GameIni CRLF values");
 
     GameIni sentinel = ini;
     check(!parse_game_ini("[Game\nTitle=Oops\n", sentinel, &err),
