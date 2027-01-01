@@ -97,8 +97,8 @@ if ENV['TEMP'].nil? || ENV['TEMP'].empty?
     pxp_tmp = if Dir.exist?('/tmp')
                 '/tmp'
               elsif defined?(System) && System.respond_to?(:data_directory) &&
-                    !System.data_directory.empty?
-                System.data_directory
+                    !System.data_directory.to_s.empty?
+                System.data_directory.to_s
               else
                 '.'
               end

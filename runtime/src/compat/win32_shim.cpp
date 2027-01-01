@@ -974,10 +974,11 @@ Win32CallResult Win32ShimDispatcher::dispatch(
         if (func == "GetSystemPowerStatus") {
             std::string* out_status = buffer_arg(args, 0);
             if (out_status != nullptr) {
-                out_status->assign(12, '\0');
-                (*out_status)[0] = 1;    // ACLineStatus: online
-                (*out_status)[1] = 128;  // BatteryFlag: no system battery
-                (*out_status)[2] = 100;  // BatteryLifePercent: 100%
+                const std::size_t target_len = out_status->empty() ? 12U : out_status->size();
+                out_status->assign(target_len, '\0');
+                if (target_len >= 1) (*out_status)[0] = 1;                    // ACLineStatus: online
+                if (target_len >= 2) (*out_status)[1] = static_cast<char>(128);  // BatteryFlag: no battery
+                if (target_len >= 3) (*out_status)[2] = 100;                  // BatteryLifePercent: 100%
             }
             return make_result(1, true);
         }
