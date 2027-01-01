@@ -21,6 +21,7 @@ namespace pocketxp::ruby::detail {
 namespace {
 
 std::unique_ptr<rgss::Bitmap> g_transition_mask;
+bool g_input_auto_updated = false;
 
 std::string upper_ascii(std::string s) {
     for (char& ch : s) {
@@ -69,6 +70,12 @@ ResolvedKey resolve_key(VALUE v, bool prefer_vk) {
         if (!prefer_vk && is_rgss_button_code(code, out.button)) {
             out.has_button = true;
             out.vk = input::button_to_default_vk(out.button);
+        } else if (!prefer_vk && code == 38) {
+            out.vk = input::vk::LButton;
+        } else if (!prefer_vk && code == 39) {
+            out.vk = input::vk::MButton;
+        } else if (!prefer_vk && code == 40) {
+            out.vk = input::vk::RButton;
         } else {
             out.vk = static_cast<std::uint32_t>(code);
         }
@@ -220,24 +227,35 @@ VALUE gfx_wait(VALUE, VALUE duration) {
 // ============================================================================
 
 VALUE audio_play_impl(pal::AudioTrackKind track, int argc, VALUE* argv) {
-    if (argc < 1 || argc > 4) {
-        rb_raise(rb_eArgError, "wrong number of arguments (given %d, expected 1..4)", argc);
+    if (argc < 1 || argc > 5) {
+        rb_raise(rb_eArgError, "wrong number of arguments (given %d, expected 1..5)", argc);
     }
     const std::string file = rb_value_to_utf8_string(argv[0]);
-    const int vol = (argc >= 2) ? rb_to_i32(argv[1]) : 100;
-    const int pitch = (argc >= 3) ? rb_to_i32(argv[2]) : 100;
-    const std::int64_t pos = (argc >= 4) ? static_cast<std::int64_t>(NUM2LL(argv[3])) : 0;
+    const int vol = (argc >= 2 && !NIL_P(argv[1])) ? rb_to_i32(argv[1]) : 100;
+    const int pitch = (argc >= 3 && !NIL_P(argv[2])) ? rb_to_i32(argv[2]) : 100;
+    const std::int64_t pos = (argc >= 4 && !NIL_P(argv[3])) ? static_cast<std::int64_t>(NUM2LL(argv[3])) : 0;
+    // Optional 5th arg (mkxp-z track index) is accepted cleanly.
     require_engine()->play_audio(track, file, vol, pitch, pos);
     return Qnil;
 }
 
 VALUE audio_bgm_play(int argc, VALUE* argv, VALUE) { return audio_play_impl(pal::AudioTrackKind::BGM, argc, argv); }
-VALUE audio_bgm_stop(VALUE) { require_engine()->stop_audio(pal::AudioTrackKind::BGM); return Qnil; }
-VALUE audio_bgm_fade(VALUE, VALUE ms) {
-    require_engine()->fade_audio(pal::AudioTrackKind::BGM, static_cast<std::uint32_t>(std::max<std::int32_t>(0, rb_to_i32(ms))));
+VALUE audio_bgm_stop(int argc, VALUE* argv, VALUE) {
+    (void)argc; (void)argv;
+    require_engine()->stop_audio(pal::AudioTrackKind::BGM);
     return Qnil;
 }
-VALUE audio_bgm_pos(VALUE) { return LL2NUM(require_engine()->audio_pos_ms(pal::AudioTrackKind::BGM)); }
+VALUE audio_bgm_fade(int argc, VALUE* argv, VALUE) {
+    if (argc < 1 || argc > 2) {
+        rb_raise(rb_eArgError, "wrong number of arguments (given %d, expected 1..2)", argc);
+    }
+    require_engine()->fade_audio(pal::AudioTrackKind::BGM, static_cast<std::uint32_t>(std::max<std::int32_t>(0, rb_to_i32(argv[0]))));
+    return Qnil;
+}
+VALUE audio_bgm_pos(int argc, VALUE* argv, VALUE) {
+    (void)argc; (void)argv;
+    return LL2NUM(require_engine()->audio_pos_ms(pal::AudioTrackKind::BGM));
+}
 
 VALUE audio_bgs_play(int argc, VALUE* argv, VALUE) { return audio_play_impl(pal::AudioTrackKind::BGS, argc, argv); }
 VALUE audio_bgs_stop(VALUE) { require_engine()->stop_audio(pal::AudioTrackKind::BGS); return Qnil; }
@@ -263,6 +281,10 @@ VALUE audio_reset(VALUE) { require_engine()->reset_audio(); return Qnil; }
 // ============================================================================
 
 VALUE input_update(VALUE) {
+    if (g_input_auto_updated) {
+        g_input_auto_updated = false;
+        return Qnil;
+    }
     require_engine()->input_backend().update();
     return Qnil;
 }
@@ -470,6 +492,87 @@ VALUE mkxp_launch(int argc, VALUE* argv, VALUE) {
 }
 
 // ============================================================================
+// HTTPLite compatibility module (offline-safe + native JSON parser)
+// ============================================================================
+
+VALUE httplite_offline_response(int argc, VALUE* argv, VALUE) {
+    (void)argc;
+    (void)argv;
+    VALUE h = rb_hash_new();
+    rb_hash_aset(h, rb_str_new_cstr("status"), INT2NUM(0));
+    rb_hash_aset(h, rb_str_new_cstr("body"), rb_str_new_cstr(""));
+    rb_hash_aset(h, rb_str_new_cstr("headers"), rb_hash_new());
+    return h;
+}
+
+VALUE httplite_json_parse(VALUE, VALUE str) {
+    const std::string text = rb_value_to_utf8_string(str);
+    config::JsonValue val;
+    std::string err;
+    if (!config::parse_json(text, val, &err)) {
+        VALUE mHTTPLite = rb_const_get(rb_cObject, rb_intern("HTTPLite"));
+        VALUE mJSON = rb_const_get(mHTTPLite, rb_intern("JSON"));
+        VALUE eParserError = rb_const_get(mJSON, rb_intern("ParserError"));
+        rb_raise(eParserError, "%s", err.c_str());
+    }
+    return json_to_rb_value(val);
+}
+
+// C-level String#[] / String#slice wrappers for Ruby 1.8 byte indexing.
+// Implementing these in C (instead of a Ruby `def []`) avoids pushing an
+// intermediate Ruby frame, so `$~` / `$1` / `Regexp.last_match` propagate
+// directly into the caller when invoked with a Regexp (`str[/re/]`).
+bool is_legacy_byte_index(VALUE idx) {
+    if (FIXNUM_P(idx) || RB_INTEGER_TYPE_P(idx)) {
+        return true;
+    }
+    VALUE mPxp = classes().mPocketXP;
+    if (NIL_P(mPxp)) {
+        return false;
+    }
+    const ID id_lb = rb_intern("LegacyByte");
+    if (!rb_const_defined(mPxp, id_lb)) {
+        return false;
+    }
+    return RTEST(rb_obj_is_kind_of(idx, rb_const_get(mPxp, id_lb)));
+}
+
+VALUE maybe_wrap_legacy_byte(VALUE result) {
+    if (TYPE(result) != T_STRING) {
+        return result;
+    }
+    VALUE mPxp = classes().mPocketXP;
+    if (NIL_P(mPxp)) {
+        return result;
+    }
+    const ID id_lb = rb_intern("LegacyByte");
+    if (!rb_const_defined(mPxp, id_lb)) {
+        return result;
+    }
+    VALUE cLB = rb_const_get(mPxp, id_lb);
+    if (rb_obj_is_kind_of(result, cLB)) {
+        return result;
+    }
+    return rb_funcall(cLB, rb_intern("__pxp_wrap"), 1, result);
+}
+
+VALUE pxp_str_aref(int argc, VALUE* argv, VALUE self) {
+    VALUE result = rb_funcallv(self, rb_intern("__pxp_orig_aref"), argc, argv);
+    if (argc == 1 && is_legacy_byte_index(argv[0])) {
+        return maybe_wrap_legacy_byte(result);
+    }
+    return result;
+}
+
+VALUE pxp_str_slice(int argc, VALUE* argv, VALUE self) {
+    VALUE result = rb_funcallv(self, rb_intern("__pxp_orig_slice"), argc, argv);
+    if (argc == 1 && is_legacy_byte_index(argv[0])) {
+        return maybe_wrap_legacy_byte(result);
+    }
+    return result;
+}
+
+// ============================================================================
 // Win32API / MiniFFI
 // ============================================================================
 
@@ -588,13 +691,16 @@ VALUE win32api_call(int argc, VALUE* argv, VALUE self) {
 // ============================================================================
 
 VALUE pxp_vfs_exist_p(VALUE, VALUE path) {
-    return require_engine()->vfs_exists(rb_value_to_utf8_string(path)) ? Qtrue : Qfalse;
+    EngineRuntime* eng = require_engine();
+    return !resolve_vfs_packed_alias(*eng, rb_value_to_utf8_string(path)).empty() ? Qtrue : Qfalse;
 }
 
 VALUE pxp_vfs_read(VALUE, VALUE path) {
+    EngineRuntime* eng = require_engine();
     const std::string p = rb_value_to_utf8_string(path);
+    const std::string resolved = resolve_vfs_packed_alias(*eng, p);
     std::vector<std::uint8_t> bytes;
-    if (!require_engine()->vfs_read_bytes(p, bytes)) {
+    if (resolved.empty() || !eng->vfs_read_bytes(resolved, bytes)) {
         rb_syserr_fail(ENOENT, p.c_str());
     }
     return rb_str_new(reinterpret_cast<const char*>(bytes.data()),
@@ -702,6 +808,11 @@ VALUE rgss_msgbox_fn(int argc, VALUE* argv, VALUE) {
 
 void reset_module_bindings_state() {
     g_transition_mask.reset();
+    g_input_auto_updated = false;
+}
+
+void mark_input_auto_updated() noexcept {
+    g_input_auto_updated = true;
 }
 
 void init_module_bindings() {
@@ -737,9 +848,9 @@ void init_module_bindings() {
     // Audio
     cls.mAudio = rb_define_module("Audio");
     pxp_define_module_function(cls.mAudio, "bgm_play", audio_bgm_play, -1);
-    pxp_define_module_function(cls.mAudio, "bgm_stop", audio_bgm_stop, 0);
-    pxp_define_module_function(cls.mAudio, "bgm_fade", audio_bgm_fade, 1);
-    pxp_define_module_function(cls.mAudio, "bgm_pos", audio_bgm_pos, 0);
+    pxp_define_module_function(cls.mAudio, "bgm_stop", audio_bgm_stop, -1);
+    pxp_define_module_function(cls.mAudio, "bgm_fade", audio_bgm_fade, -1);
+    pxp_define_module_function(cls.mAudio, "bgm_pos", audio_bgm_pos, -1);
     pxp_define_module_function(cls.mAudio, "bgs_play", audio_bgs_play, -1);
     pxp_define_module_function(cls.mAudio, "bgs_stop", audio_bgs_stop, 0);
     pxp_define_module_function(cls.mAudio, "bgs_fade", audio_bgs_fade, 1);
@@ -773,6 +884,20 @@ void init_module_bindings() {
     rb_define_const(cls.mInput, "F7", INT2NUM(27));
     rb_define_const(cls.mInput, "F8", INT2NUM(28));
     rb_define_const(cls.mInput, "F9", INT2NUM(29));
+    // mkxp-z semantic action & mouse button constants
+    rb_define_const(cls.mInput, "ACTION", INT2NUM(11));
+    rb_define_const(cls.mInput, "BACK", INT2NUM(12));
+    rb_define_const(cls.mInput, "USE", INT2NUM(13));
+    rb_define_const(cls.mInput, "JUMPUP", INT2NUM(14));
+    rb_define_const(cls.mInput, "JUMPDOWN", INT2NUM(15));
+    rb_define_const(cls.mInput, "SPECIAL", INT2NUM(16));
+    rb_define_const(cls.mInput, "AUX1", INT2NUM(17));
+    rb_define_const(cls.mInput, "AUX2", INT2NUM(18));
+    rb_define_const(cls.mInput, "MOUSELEFT", INT2NUM(38));
+    rb_define_const(cls.mInput, "MOUSEMIDDLE", INT2NUM(39));
+    rb_define_const(cls.mInput, "MOUSERIGHT", INT2NUM(40));
+    rb_define_const(cls.mInput, "MOUSEX1", INT2NUM(41));
+    rb_define_const(cls.mInput, "MOUSEX2", INT2NUM(42));
     pxp_define_module_function(cls.mInput, "update", input_update, 0);
     pxp_define_module_function(cls.mInput, "press?", input_press_p, 1);
     pxp_define_module_function(cls.mInput, "trigger?", input_trigger_p, 1);
@@ -836,6 +961,18 @@ void init_module_bindings() {
     pxp_define_module_function(mMKXP, "desensitize", mkxp_desensitize, 1);
     pxp_define_module_function(mMKXP, "launch", mkxp_launch, -1);
 
+    // HTTPLite compatibility module (offline network stubs + JSON parser)
+    if (!rb_const_defined(rb_cObject, rb_intern("MKXPError"))) {
+        rb_define_class("MKXPError", rb_eStandardError);
+    }
+    VALUE mHTTPLite = rb_define_module("HTTPLite");
+    pxp_define_module_function(mHTTPLite, "get", httplite_offline_response, -1);
+    pxp_define_module_function(mHTTPLite, "post", httplite_offline_response, -1);
+    pxp_define_module_function(mHTTPLite, "post_body", httplite_offline_response, -1);
+    VALUE mHTTPLiteJSON = rb_define_module_under(mHTTPLite, "JSON");
+    rb_define_class_under(mHTTPLiteJSON, "ParserError", rb_eStandardError);
+    pxp_define_module_function(mHTTPLiteJSON, "parse", httplite_json_parse, 1);
+
     // Win32API / MiniFFI
     cls.cWin32API = rb_define_class("Win32API", rb_cObject);
     pxp_define_alloc_func(cls.cWin32API, win32api_alloc);
@@ -859,6 +996,15 @@ void init_module_bindings() {
     pxp_define_global_function("rgss_stop", rgss_stop_fn, 0);
     pxp_define_global_function("msgbox", rgss_msgbox_fn, -1);
     pxp_define_global_function("msgbox_p", rgss_msgbox_fn, -1);
+
+    // Install C-level String#[] / String#slice before rgss1_preload.rb so
+    // Regexp matches preserve `$~` in the caller's Ruby frame.
+    if (!rb_method_boundp(rb_cString, rb_intern("__pxp_orig_aref"), 0)) {
+        rb_define_alias(rb_cString, "__pxp_orig_aref", "[]");
+        rb_define_alias(rb_cString, "__pxp_orig_slice", "slice");
+        pxp_define_method(rb_cString, "[]", pxp_str_aref, -1);
+        pxp_define_method(rb_cString, "slice", pxp_str_slice, -1);
+    }
 }
 
 }  // namespace pocketxp::ruby::detail

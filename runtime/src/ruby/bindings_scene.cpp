@@ -40,6 +40,14 @@ struct SpriteWrap {
     VALUE src_rect_proxy = Qnil;
     VALUE color_proxy = Qnil;
     VALUE tone_proxy = Qnil;
+    VALUE pattern_val = Qnil;
+    std::int32_t pattern_opacity = 255;
+    std::int32_t pattern_blend_type = 0;
+    std::int32_t pattern_scroll_x = 0;
+    std::int32_t pattern_scroll_y = 0;
+    double pattern_zoom_x = 1.0;
+    double pattern_zoom_y = 1.0;
+    bool pattern_tile = true;
 };
 
 struct PlaneWrap {
@@ -97,6 +105,7 @@ void sprite_mark(void* ptr) {
     if (!NIL_P(w->src_rect_proxy)) rb_gc_mark(w->src_rect_proxy);
     if (!NIL_P(w->color_proxy)) rb_gc_mark(w->color_proxy);
     if (!NIL_P(w->tone_proxy)) rb_gc_mark(w->tone_proxy);
+    if (!NIL_P(w->pattern_val)) rb_gc_mark(w->pattern_val);
 }
 void sprite_free(void* ptr) {
     auto* w = static_cast<SpriteWrap*>(ptr);
@@ -481,6 +490,40 @@ VALUE sprite_set_wave_speed(VALUE self, VALUE v) { check_sprite(self)->set_wave_
 VALUE sprite_wave_phase(VALUE self) { return DBL2NUM(check_sprite(self)->wave_phase()); }
 VALUE sprite_set_wave_phase(VALUE self, VALUE v) { check_sprite(self)->set_wave_phase(static_cast<float>(rb_to_double(v))); return v; }
 
+// mkxp-z Sprite pattern extension accessors (stored & GC-marked cleanly).
+VALUE sprite_pattern(VALUE self) { SpriteWrap* w = nullptr; check_sprite(self, &w); return w->pattern_val; }
+VALUE sprite_set_pattern(VALUE self, VALUE v) {
+    SpriteWrap* w = nullptr;
+    check_sprite(self, &w);
+    if (!NIL_P(v)) (void)check_bitmap_not_disposed(v);
+    w->pattern_val = v;
+    return v;
+}
+VALUE sprite_pattern_opacity(VALUE self) { SpriteWrap* w = nullptr; check_sprite(self, &w); return INT2NUM(w->pattern_opacity); }
+VALUE sprite_set_pattern_opacity(VALUE self, VALUE v) {
+    SpriteWrap* w = nullptr;
+    check_sprite(self, &w);
+    w->pattern_opacity = std::clamp<std::int32_t>(rb_to_i32(v), 0, 255);
+    return v;
+}
+VALUE sprite_pattern_blend_type(VALUE self) { SpriteWrap* w = nullptr; check_sprite(self, &w); return INT2NUM(w->pattern_blend_type); }
+VALUE sprite_set_pattern_blend_type(VALUE self, VALUE v) {
+    SpriteWrap* w = nullptr;
+    check_sprite(self, &w);
+    w->pattern_blend_type = std::clamp<std::int32_t>(rb_to_i32(v), 0, 2);
+    return v;
+}
+VALUE sprite_pattern_scroll_x(VALUE self) { SpriteWrap* w = nullptr; check_sprite(self, &w); return INT2NUM(w->pattern_scroll_x); }
+VALUE sprite_set_pattern_scroll_x(VALUE self, VALUE v) { SpriteWrap* w = nullptr; check_sprite(self, &w); w->pattern_scroll_x = rb_to_i32(v); return v; }
+VALUE sprite_pattern_scroll_y(VALUE self) { SpriteWrap* w = nullptr; check_sprite(self, &w); return INT2NUM(w->pattern_scroll_y); }
+VALUE sprite_set_pattern_scroll_y(VALUE self, VALUE v) { SpriteWrap* w = nullptr; check_sprite(self, &w); w->pattern_scroll_y = rb_to_i32(v); return v; }
+VALUE sprite_pattern_zoom_x(VALUE self) { SpriteWrap* w = nullptr; check_sprite(self, &w); return DBL2NUM(w->pattern_zoom_x); }
+VALUE sprite_set_pattern_zoom_x(VALUE self, VALUE v) { SpriteWrap* w = nullptr; check_sprite(self, &w); w->pattern_zoom_x = rb_to_double(v); return v; }
+VALUE sprite_pattern_zoom_y(VALUE self) { SpriteWrap* w = nullptr; check_sprite(self, &w); return DBL2NUM(w->pattern_zoom_y); }
+VALUE sprite_set_pattern_zoom_y(VALUE self, VALUE v) { SpriteWrap* w = nullptr; check_sprite(self, &w); w->pattern_zoom_y = rb_to_double(v); return v; }
+VALUE sprite_pattern_tile(VALUE self) { SpriteWrap* w = nullptr; check_sprite(self, &w); return w->pattern_tile ? Qtrue : Qfalse; }
+VALUE sprite_set_pattern_tile(VALUE self, VALUE v) { SpriteWrap* w = nullptr; check_sprite(self, &w); w->pattern_tile = rb_to_bool(v); return v; }
+
 // ============================================================================
 // Plane
 // ============================================================================
@@ -842,6 +885,22 @@ void init_scene_bindings() {
     pxp_define_method(cls.cSprite, "wave_speed=", sprite_set_wave_speed, 1);
     pxp_define_method(cls.cSprite, "wave_phase", sprite_wave_phase, 0);
     pxp_define_method(cls.cSprite, "wave_phase=", sprite_set_wave_phase, 1);
+    pxp_define_method(cls.cSprite, "pattern", sprite_pattern, 0);
+    pxp_define_method(cls.cSprite, "pattern=", sprite_set_pattern, 1);
+    pxp_define_method(cls.cSprite, "pattern_opacity", sprite_pattern_opacity, 0);
+    pxp_define_method(cls.cSprite, "pattern_opacity=", sprite_set_pattern_opacity, 1);
+    pxp_define_method(cls.cSprite, "pattern_blend_type", sprite_pattern_blend_type, 0);
+    pxp_define_method(cls.cSprite, "pattern_blend_type=", sprite_set_pattern_blend_type, 1);
+    pxp_define_method(cls.cSprite, "pattern_scroll_x", sprite_pattern_scroll_x, 0);
+    pxp_define_method(cls.cSprite, "pattern_scroll_x=", sprite_set_pattern_scroll_x, 1);
+    pxp_define_method(cls.cSprite, "pattern_scroll_y", sprite_pattern_scroll_y, 0);
+    pxp_define_method(cls.cSprite, "pattern_scroll_y=", sprite_set_pattern_scroll_y, 1);
+    pxp_define_method(cls.cSprite, "pattern_zoom_x", sprite_pattern_zoom_x, 0);
+    pxp_define_method(cls.cSprite, "pattern_zoom_x=", sprite_set_pattern_zoom_x, 1);
+    pxp_define_method(cls.cSprite, "pattern_zoom_y", sprite_pattern_zoom_y, 0);
+    pxp_define_method(cls.cSprite, "pattern_zoom_y=", sprite_set_pattern_zoom_y, 1);
+    pxp_define_method(cls.cSprite, "pattern_tile", sprite_pattern_tile, 0);
+    pxp_define_method(cls.cSprite, "pattern_tile=", sprite_set_pattern_tile, 1);
 
     // Plane
     cls.cPlane = rb_define_class("Plane", rb_cObject);

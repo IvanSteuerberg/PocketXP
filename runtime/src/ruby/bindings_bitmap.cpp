@@ -309,6 +309,34 @@ VALUE bitmap_max_size(VALUE) {
     return INT2NUM(4096);
 }
 
+// mkxp-z animated-bitmap interface (static bitmaps report a single frame).
+VALUE bitmap_false(VALUE self) {
+    (void)check_bitmap_not_disposed(self);
+    return Qfalse;
+}
+VALUE bitmap_noop(int argc, VALUE* argv, VALUE self) {
+    (void)argc;
+    (void)argv;
+    (void)check_bitmap_not_disposed(self);
+    return Qnil;
+}
+VALUE bitmap_frame_count(VALUE self) {
+    (void)check_bitmap_not_disposed(self);
+    return INT2NUM(1);
+}
+VALUE bitmap_current_frame(VALUE self) {
+    (void)check_bitmap_not_disposed(self);
+    return INT2NUM(0);
+}
+VALUE bitmap_frame_rate(VALUE self) {
+    (void)check_bitmap_not_disposed(self);
+    return DBL2NUM(0.0);
+}
+VALUE bitmap_set_prop(VALUE self, VALUE v) {
+    (void)check_bitmap_not_disposed(self);
+    return v;
+}
+
 }  // namespace
 
 void init_bitmap_bindings() {
@@ -341,6 +369,21 @@ void init_bitmap_bindings() {
     pxp_define_method(cls.cBitmap, "raw_data", bitmap_raw_data, 0);
     pxp_define_method(cls.cBitmap, "raw_data=", bitmap_set_raw_data, 1);
     pxp_define_method(cls.cBitmap, "mega?", bitmap_mega_p, 0);
+    pxp_define_method(cls.cBitmap, "animated?", bitmap_false, 0);
+    pxp_define_method(cls.cBitmap, "playing?", bitmap_false, 0);
+    pxp_define_method(cls.cBitmap, "playing", bitmap_false, 0);
+    pxp_define_method(cls.cBitmap, "play", bitmap_noop, -1);
+    pxp_define_method(cls.cBitmap, "stop", bitmap_noop, -1);
+    pxp_define_method(cls.cBitmap, "goto_and_stop", bitmap_noop, -1);
+    pxp_define_method(cls.cBitmap, "goto_and_play", bitmap_noop, -1);
+    pxp_define_method(cls.cBitmap, "frame_count", bitmap_frame_count, 0);
+    pxp_define_method(cls.cBitmap, "current_frame", bitmap_current_frame, 0);
+    pxp_define_method(cls.cBitmap, "frame_rate", bitmap_frame_rate, 0);
+    pxp_define_method(cls.cBitmap, "frame_rate=", bitmap_set_prop, 1);
+    pxp_define_method(cls.cBitmap, "looping", bitmap_false, 0);
+    pxp_define_method(cls.cBitmap, "looping=", bitmap_set_prop, 1);
+    pxp_define_method(cls.cBitmap, "next_frame", bitmap_noop, -1);
+    pxp_define_method(cls.cBitmap, "previous_frame", bitmap_noop, -1);
 }
 
 }  // namespace pocketxp::ruby::detail

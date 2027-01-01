@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "pocketxp/input/input_manager.hpp"
 #include "pocketxp/ruby/engine.hpp"
 #include "pocketxp/version.hpp"
 #include "host/audio_headless.hpp"
@@ -151,7 +152,20 @@ int main(int argc, char* argv[]) {
     opts.argv0 = (argc > 0 && argv[0]) ? argv[0] : "pocketxp";
     opts.on_frame = [&input, &presses](std::uint64_t frame_idx) {
         for (const auto& ev : presses) {
-            input.set_button(ev.button, frame_idx == ev.frame);
+            input.set_button(ev.button, false);
+            const std::uint32_t vk = pocketxp::input::button_to_default_vk(ev.button);
+            if (vk != 0) {
+                input.set_key(vk, false);
+            }
+        }
+        for (const auto& ev : presses) {
+            if (frame_idx == ev.frame) {
+                input.set_button(ev.button, true);
+                const std::uint32_t vk = pocketxp::input::button_to_default_vk(ev.button);
+                if (vk != 0) {
+                    input.set_key(vk, true);
+                }
+            }
         }
     };
 

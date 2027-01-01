@@ -88,6 +88,25 @@ FALSE = false unless defined?(FALSE)
 NIL = nil unless defined?(NIL)
 Config = RbConfig if defined?(RbConfig) && !defined?(Config)
 
+# Ensure ENV['TEMP'] / ENV['TMP'] are populated on non-Windows hosts so legacy
+# RGSS1 scripts calling Dir.chdir(ENV['TEMP']) do not raise TypeError.
+if ENV['TEMP'].nil? || ENV['TEMP'].empty?
+  pxp_tmp = ENV['TMP']
+  pxp_tmp = ENV['TMPDIR'] if pxp_tmp.nil? || pxp_tmp.empty?
+  if pxp_tmp.nil? || pxp_tmp.empty?
+    pxp_tmp = if Dir.exist?('/tmp')
+                '/tmp'
+              elsif defined?(System) && System.respond_to?(:data_directory) &&
+                    !System.data_directory.empty?
+                System.data_directory
+              else
+                '.'
+              end
+  end
+  ENV['TEMP'] = pxp_tmp
+end
+ENV['TMP'] = ENV['TEMP'] if ENV['TMP'].nil? || ENV['TMP'].empty?
+
 # --- Removed core methods ---------------------------------------------------
 class String
   unless method_defined?(:each)
@@ -155,6 +174,30 @@ end
       # Delegate EOF to the original implementation so it raises EOFError.
       __pxp_orig_readchar if byte.nil?
       byte
+    end
+  end
+end
+
+# Mirror modules included into IO/File (e.g., binary reader/writer mixins
+# adding helpers like fgetdw/fgetw) onto StringIO so VFS-backed File.open
+# streams expose the same mixin interface as real files.
+if defined?(StringIO)
+  class << IO
+    unless method_defined?(:__pxp_orig_include)
+      alias_method :__pxp_orig_include, :include
+
+      def include(*modules)
+        result = __pxp_orig_include(*modules)
+        modules.each do |mod|
+          next unless mod.is_a?(Module) && !StringIO.ancestors.include?(mod)
+          begin
+            StringIO.include(mod)
+          rescue TypeError
+          end
+        end
+        result
+      end
+      private :include
     end
   end
 end
@@ -1150,6 +1193,26 @@ unless defined?(RPG::System::TestBattler)
       @armor2_id = 0
       @armor3_id = 0
       @armor4_id = 0
+    end
+  end
+end
+
+# --- RGSS1 RPG::Cache ------------------------------------------------------
+# Standard RGSS1 cache module expected to expose an initialized @cache hash
+# and RPG::Cache.clear before project scripts reopen it.
+unless defined?(RPG::Cache)
+  module RPG::Cache
+    @cache = {}
+
+    def self.clear
+      if @cache.is_a?(Hash)
+        @cache.each_value do |value|
+          if value.respond_to?(:dispose) && value.respond_to?(:disposed?) && !value.disposed?
+            value.dispose
+          end
+        end
+      end
+      @cache = {}
     end
   end
 end
