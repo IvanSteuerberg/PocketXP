@@ -9,8 +9,10 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <vector>
 
 #include "pocketxp/audio/adpcm_stream.hpp"
 #include "pocketxp/compat/rgss1_preload.hpp"
@@ -68,6 +70,242 @@ bool is_directory(const std::string& path) {
 bool is_regular_file(const std::string& path) {
     struct stat st{};
     return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
+std::string strip_extension(const std::string& path);
+
+bool has_archive_extension(const std::string& path) {
+    const std::string ext = file_ext_lower(path);
+    return ext == ".pxp" || ext == ".rgssad" || ext == ".rgss2a" ||
+           ext == ".rgss3a";
+}
+
+// Cleans up command-line supplied game paths: surrounding whitespace,
+// newlines from shell wrappers, and matched quote characters are stripped.
+std::string clean_game_path(const std::string& raw) {
+    std::size_t begin = 0;
+    std::size_t end = raw.size();
+    auto is_space = [](unsigned char c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    while (begin < end && is_space(static_cast<unsigned char>(raw[begin]))) {
+        ++begin;
+    }
+    while (end > begin && is_space(static_cast<unsigned char>(raw[end - 1]))) {
+        --end;
+    }
+    std::string path = raw.substr(begin, end - begin);
+    if (path.size() >= 2 &&
+        ((path.front() == '"' && path.back() == '"') ||
+         (path.front() == '\'' && path.back() == '\''))) {
+        path = path.substr(1, path.size() - 2);
+    }
+    return path;
+}
+
+std::string expand_home_prefix(const std::string& path) {
+    if (path.empty() || path[0] != '~') {
+        return path;
+    }
+    if (path.size() > 1 && path[1] != '/' && path[1] != '\\') {
+        return path;
+    }
+    const char* home = std::getenv("HOME");
+    if (home == nullptr || *home == '\0') {
+        return path;
+    }
+    return std::string(home) + path.substr(1);
+}
+
+// Lexically normalizes separators, duplicate slashes, "." and ".." without
+// requiring the target to exist (so missing paths still report cleanly).
+std::string normalize_game_path(const std::string& raw) {
+    std::string path = raw;
+    if (path.find('/') == std::string::npos &&
+        path.find('\\') != std::string::npos) {
+        for (char& c : path) {
+            if (c == '\\') c = '/';
+        }
+    }
+    const bool absolute = !path.empty() && path[0] == '/';
+    std::vector<std::string> parts;
+    std::size_t i = 0;
+    while (i <= path.size()) {
+        std::size_t j = path.find('/', i);
+        if (j == std::string::npos) j = path.size();
+        const std::string part = path.substr(i, j - i);
+        if (part.empty() || part == ".") {
+            // skip
+        } else if (part == "..") {
+            if (!parts.empty() && parts.back() != "..") {
+                parts.pop_back();
+            } else if (!absolute) {
+                parts.push_back(part);
+            }
+        } else {
+            parts.push_back(part);
+        }
+        if (j == path.size()) break;
+        i = j + 1;
+    }
+    std::string out = absolute ? "/" : "";
+    for (std::size_t k = 0; k < parts.size(); ++k) {
+        if (k > 0) out += '/';
+        out += parts[k];
+    }
+    if (out.empty()) {
+        out = absolute ? "/" : ".";
+    }
+    return out;
+}
+
+// Finds an existing path even when the caller used different letter casing
+// (common when Windows-authored configuration is replayed on a case-sensitive
+// filesystem). Walks component by component, preferring an exact match.
+bool resolve_case_insensitive(const std::string& normalized,
+                              std::string& resolved) {
+    if (normalized.empty()) {
+        return false;
+    }
+    const bool absolute = normalized[0] == '/';
+    std::string current;
+    std::size_t i = absolute ? 1 : 0;
+    bool saw_component = false;
+    while (i < normalized.size()) {
+        std::size_t j = normalized.find('/', i);
+        if (j == std::string::npos) j = normalized.size();
+        const std::string component = normalized.substr(i, j - i);
+        if (!component.empty()) {
+            const std::string candidate =
+                current.empty() ? component
+                                : (current == "/" ? "/" + component
+                                                  : current + "/" + component);
+            struct stat st{};
+            if (::stat(candidate.c_str(), &st) == 0) {
+                current = candidate;
+            } else {
+                const std::string base = current.empty() ? "." : current;
+                DIR* dir = ::opendir(base.c_str());
+                if (dir == nullptr) {
+                    return false;
+                }
+                const std::string needle = lower_ascii(component);
+                bool exact = false;
+                bool found = false;
+                std::string matched;
+                while (const dirent* ent = ::readdir(dir)) {
+                    const std::string name = ent->d_name;
+                    if (name == "." || name == "..") continue;
+                    if (lower_ascii(name) != needle) continue;
+                    if (name == component) {
+                        matched = name;
+                        exact = true;
+                        found = true;
+                        break;
+                    }
+                    if (!found) {
+                        matched = name;
+                        found = true;
+                    }
+                }
+                ::closedir(dir);
+                if (!found) {
+                    return false;
+                }
+                if (current.empty()) {
+                    current = matched;
+                } else if (current == "/") {
+                    current = "/" + matched;
+                } else {
+                    current = current + "/" + matched;
+                }
+            }
+            saw_component = true;
+        }
+        if (j == normalized.size()) break;
+        i = j + 1;
+    }
+    if (!saw_component) {
+        return absolute;
+    }
+    resolved = current;
+    return true;
+}
+
+// Resolves a game path against the filesystem using tolerant fallbacks:
+// direct match, lexical normalization, case-insensitive component matching,
+// and (for archive-like paths) extension discovery.
+std::string resolve_game_path(const std::string& raw) {
+    std::string cleaned = clean_game_path(raw);
+    if (cleaned.empty()) {
+        return cleaned;
+    }
+    cleaned = expand_home_prefix(cleaned);
+    std::string normalized = normalize_game_path(cleaned);
+
+    if (is_regular_file(normalized) || is_directory(normalized)) {
+        return normalized;
+    }
+
+    std::string ci;
+    if (resolve_case_insensitive(normalized, ci) &&
+        (is_regular_file(ci) || is_directory(ci))) {
+        return ci;
+    }
+
+    // If the caller omitted the archive extension, try the known ones.
+    if (!has_archive_extension(normalized)) {
+        for (const char* ext : {".pxp", ".rgssad", ".rgss3a"}) {
+            const std::string with_ext = normalized + ext;
+            if (is_regular_file(with_ext)) {
+                return with_ext;
+            }
+            if (resolve_case_insensitive(with_ext, ci) &&
+                is_regular_file(ci)) {
+                return ci;
+            }
+        }
+    }
+
+    // If the caller used an archive path but only a sibling directory with the
+    // same stem exists, fall back to the directory.
+    if (has_archive_extension(normalized)) {
+        const std::string stem = strip_extension(normalized);
+        if (!stem.empty() && stem != normalized && is_directory(stem)) {
+            return stem;
+        }
+    }
+
+    // Look in the parent directory for an archive sharing the same stem with
+    // any known extension (handles differing extension casing/variants).
+    const std::string parent = parent_dir(normalized);
+    std::string base = normalized;
+    const std::size_t sep = base.find_last_of("/\\");
+    if (sep != std::string::npos) {
+        base = base.substr(sep + 1);
+    }
+    const std::string base_stem = strip_extension(base);
+    if (!base_stem.empty() && DIR* dir = ::opendir(parent.c_str())) {
+        const std::string stem_lower = lower_ascii(base_stem);
+        std::string match;
+        while (const dirent* ent = ::readdir(dir)) {
+            const std::string name = ent->d_name;
+            if (name == "." || name == "..") continue;
+            const std::string full = join_path(parent, name);
+            if (!is_regular_file(full)) continue;
+            if (!has_archive_extension(name)) continue;
+            if (lower_ascii(strip_extension(name)) == stem_lower) {
+                if (match.empty() || name < match) {
+                    match = full;
+                }
+            }
+        }
+        ::closedir(dir);
+        if (!match.empty()) {
+            return match;
+        }
+    }
+    return normalized;
 }
 
 void ensure_parent_dirs(const std::string& file_path) {

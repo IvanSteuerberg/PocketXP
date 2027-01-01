@@ -109,10 +109,20 @@ class << Thread
     def critical
       @__pxp_thread_critical ? true : false
     end
+  end
 
+  unless Thread.respond_to?(:critical=)
     def critical=(value)
       @__pxp_thread_critical = value ? true : false
       value
+    end
+  end
+
+  # Thread.exclusive(date) was the block-oriented companion of the critical
+  # switch in Ruby 1.8; keep it callable as a plain yield.
+  unless Thread.respond_to?(:exclusive)
+    def exclusive
+      yield
     end
   end
 end
