@@ -12,7 +12,48 @@ inline constexpr std::string_view kRgss1PreloadScript = R"PXP_PRELOAD(# SPDX-Lic
 # Loaded before Scripts.rxdata; every definition is guarded so loading this
 # file more than once is safe and user-defined RPG classes are preserved.
 
-MKXP = true unless defined?(MKXP)
+# --- MKXP compatibility module ---------------------------------------------
+# The embedded runtime binds MKXP as a native module before this preload runs;
+# the guarded Ruby definition keeps standalone preload loads and plain CRuby
+# hosts working with the same surface.
+module MKXP
+  unless const_defined?(:VERSION)
+    VERSION = (defined?(System) && System.const_defined?(:VERSION)) ? System::VERSION : 'PocketXP'
+  end
+
+  def self.puts(*args)
+    text = args.map { |arg| arg.to_s }.join("\n")
+    if defined?(PocketXP) && PocketXP.respond_to?(:log)
+      PocketXP.log(text)
+    else
+      Kernel.puts(text)
+    end
+    nil
+  end
+
+  def self.data_directory
+    defined?(System) && System.respond_to?(:data_directory) ? System.data_directory : ''
+  end
+
+  def self.raw_key_states
+    defined?(Input) && Input.respond_to?(:raw_key_states) ? Input.raw_key_states : []
+  end
+
+  def self.desensitize(path)
+    original = path.to_s
+    normalized = original.tr('\\', '/')
+    if defined?(PocketXP::Vfs) && PocketXP::Vfs.respond_to?(:exist?) &&
+       PocketXP::Vfs.exist?(normalized)
+      normalized
+    else
+      original
+    end
+  end
+
+  def self.launch(_cmd, _args = '')
+    nil
+  end
+end unless defined?(MKXP)
 MiniFFI = Win32API if defined?(Win32API) && !defined?(MiniFFI)
 
 # --- Removed class/module predicates ---------------------------------------

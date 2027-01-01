@@ -92,6 +92,67 @@ std::string strip_extension(const std::string& path) {
     return path.substr(0, dot);
 }
 
+// Strips a leading UTF-8 BOM and converts CRLF line endings to LF without
+// changing the number of lines (so backtraces keep their original numbers).
+std::string normalize_script_source(const std::string& source) {
+    std::size_t start = 0;
+    if (source.size() >= 3 &&
+        static_cast<unsigned char>(source[0]) == 0xEF &&
+        static_cast<unsigned char>(source[1]) == 0xBB &&
+        static_cast<unsigned char>(source[2]) == 0xBF) {
+        start = 3;
+    }
+    std::string out;
+    out.reserve(source.size() - start);
+    for (std::size_t i = start; i < source.size(); ++i) {
+        if (source[i] == '\r' && i + 1 < source.size() && source[i + 1] == '\n') {
+            continue;
+        }
+        out.push_back(source[i]);
+    }
+    return out;
+}
+
+bool line_declares_encoding(const std::string& line) {
+    const std::size_t first = line.find_first_not_of(" \t");
+    if (first == std::string::npos || line[first] != '#') {
+        return false;
+    }
+    const std::string lowered = lower_ascii(line);
+    std::size_t pos = 0;
+    while ((pos = lowered.find("coding", pos)) != std::string::npos) {
+        const std::size_t after = pos + 6;
+        if (after < lowered.size() && (lowered[after] == ':' || lowered[after] == '=')) {
+            return true;
+        }
+        pos = after;
+    }
+    return false;
+}
+
+// Mirrors Ruby's magic comment placement: first line, or second line when the
+// first line is a shebang.
+bool has_encoding_magic_comment(const std::string& source) {
+    const std::size_t first_end = source.find('\n');
+    const std::string first_line =
+        source.substr(0, first_end == std::string::npos ? source.size() : first_end);
+    if (line_declares_encoding(first_line)) {
+        return true;
+    }
+    if (first_line.size() >= 2 && first_line[0] == '#' && first_line[1] == '!' &&
+        first_end != std::string::npos) {
+        const std::size_t second_start = first_end + 1;
+        const std::size_t second_end = source.find('\n', second_start);
+        const std::string second_line = source.substr(
+            second_start,
+            second_end == std::string::npos ? std::string::npos : second_end - second_start);
+        if (line_declares_encoding(second_line)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::string basename_no_ext(const std::string& path) {
     const std::size_t sep = path.find_last_of("/\\");
     const std::string base = (sep == std::string::npos) ? path : path.substr(sep + 1);
@@ -558,26 +619,52 @@ bool EngineRuntime::run_single_script(const std::string& name,
                                       const std::string& source,
                                       ScriptRunResult& result) {
     bool hit_max = false;
-    auto ev = vm_->eval_protected(source, name, 1, &hit_max);
+    auto eval_once = [&](const std::string& code, int line) {
+        return vm_->eval_protected(code, name, line, &hit_max);
+    };
+
+    std::string script = normalize_script_source(source);
+    int eval_line = 1;
+    pal::RubyEvalResult ev = eval_once(script, eval_line);
+    bool rewrite_applied = false;
+    bool encoding_applied = false;
+
+    // Legacy RGSS1 scripts often ship with CRLF line endings and Ruby 1.8
+    // regexes such as /[\x7f-\x9f]/ that CRuby 3.1 rejects under UTF-8.
+    // Retry with an ASCII-8BIT magic comment and/or the Ruby 1.8 rewriter,
+    // preserving original line numbers for clear backtraces.
+    for (int attempt = 0;
+         attempt < 4 && !hit_max && !ev.ok && ev.error_class == "SyntaxError";
+         ++attempt) {
+        if (ev.error_message.find("invalid multibyte") != std::string::npos &&
+            !encoding_applied && !has_encoding_magic_comment(script)) {
+            script.insert(0, "# encoding: ascii-8bit\n");
+            if (eval_line > 0) {
+                --eval_line;  // the magic comment occupies line 0
+            }
+            encoding_applied = true;
+            ev = eval_once(script, eval_line);
+            continue;
+        }
+        if (options_.auto_rewrite_ruby18 && !rewrite_applied) {
+            rewrite_applied = true;
+            compat::Ruby18Rewriter rewriter;
+            const auto rewritten = rewriter.rewrite(script);
+            if (rewritten.modified) {
+                script = rewritten.code;
+                ++result.scripts_rewritten;
+                ev = eval_once(script, eval_line);
+                continue;
+            }
+        }
+        break;
+    }
+
     if (hit_max) {
         max_frames_reached_ = true;
         result.max_frames_reached = true;
         result.ok = true;
         return false;  // stop executing further scripts
-    }
-    if (!ev.ok && ev.error_class == "SyntaxError" && options_.auto_rewrite_ruby18) {
-        compat::Ruby18Rewriter rewriter;
-        const auto rewritten = rewriter.rewrite(source);
-        if (rewritten.modified) {
-            ++result.scripts_rewritten;
-            ev = vm_->eval_protected(rewritten.code, name, 1, &hit_max);
-            if (hit_max) {
-                max_frames_reached_ = true;
-                result.max_frames_reached = true;
-                result.ok = true;
-                return false;
-            }
-        }
     }
     if (!ev.ok) {
         result.ok = false;

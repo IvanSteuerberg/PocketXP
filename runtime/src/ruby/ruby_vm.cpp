@@ -187,10 +187,6 @@ void refresh_engine_globals(EngineRuntime* engine) {
         rb_const_remove(rb_cObject, rb_intern("CFG"));
     }
     rb_define_const(rb_cObject, "CFG", g_classes.hSystemConfig);
-
-    if (!rb_const_defined(rb_cObject, rb_intern("MKXP"))) {
-        rb_define_const(rb_cObject, "MKXP", Qtrue);
-    }
 }
 
 }  // namespace detail

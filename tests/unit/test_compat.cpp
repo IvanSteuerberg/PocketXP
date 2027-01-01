@@ -463,6 +463,13 @@ void test_other_dlls(Win32ShimHost& host, Win32ShimDispatcher& dispatcher) {
               std::string(path_buf.c_str()) == "/sdmc/pocketxp/saves",
           "SHGetFolderPathA", "Alias writes NUL-terminated save directory");
 
+    r = dispatcher.dispatch("user32", "RegisterHotKey", {I(0), I(1), I(0), I(0x70)});
+    check(r.matched_shim && r.ret_int == 1, "RegisterHotKey", "Safe stub returns 1");
+    r = dispatcher.dispatch("shell32", "SHGetKnownFolderPath", {S("guid"), I(0), I(0), B(&path_buf)});
+    check(r.matched_shim && r.ret_int == 0, "SHGetKnownFolderPath", "Safe stub returns S_OK");
+    r = dispatcher.dispatch("ole32", "CoTaskMemFree", {I(0)});
+    check(r.matched_shim && r.ret_int == 0, "CoTaskMemFree", "Safe stub returns 0");
+
     std::string buf;
     r = dispatcher.dispatch("msvcrt", "_read", {I(0), B(&buf), I(16)});
     check(r.matched_shim && r.ret_int == 0, "_read", "Safe stub returns 0");
@@ -731,7 +738,7 @@ void test_preload_header_sync() {
         pocketxp::compat::kRgss1PreloadScript;
     check(embedded == contents, "kRgss1PreloadScript == preload file",
           "Embedded preload constant matches runtime/scripts/rgss1_preload.rb");
-    check(embedded.find("MKXP = true unless defined?(MKXP)") !=
+    check(embedded.find("module MKXP") !=
                   std::string_view::npos &&
               embedded.find("MiniFFI = Win32API") != std::string_view::npos &&
               embedded.find("Fixnum = Integer") != std::string_view::npos &&

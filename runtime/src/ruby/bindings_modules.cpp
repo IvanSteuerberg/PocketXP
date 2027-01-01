@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -413,6 +414,58 @@ VALUE sys_launch(int argc, VALUE* argv, VALUE) {
 }
 
 // ============================================================================
+// MKXP compatibility module
+// ============================================================================
+
+VALUE mkxp_puts(int argc, VALUE* argv, VALUE) {
+    std::string text;
+    for (int i = 0; i < argc; ++i) {
+        if (i > 0) text.push_back('\n');
+        text += rb_value_to_utf8_string(argv[i]);
+    }
+    if (EngineRuntime* eng = active_engine()) {
+        eng->log_message(text);
+    } else {
+        std::fwrite(text.data(), 1, text.size(), stdout);
+        std::fputc('\n', stdout);
+        std::fflush(stdout);
+    }
+    return Qnil;
+}
+
+VALUE mkxp_data_directory(VALUE self) { return sys_data_directory(self); }
+
+VALUE mkxp_raw_key_states(VALUE self) { return input_raw_key_states(self); }
+
+VALUE mkxp_desensitize(VALUE, VALUE path) {
+    const std::string original = rb_value_to_utf8_string(path);
+    std::string slashed = original;
+    for (char& ch : slashed) {
+        if (ch == '\\') ch = '/';
+    }
+    std::string norm;
+    if (!slashed.empty() && vfs::normalize_vfs_path(slashed, norm)) {
+        if (EngineRuntime* eng = active_engine()) {
+            vfs::VfsEntry st{};
+            if (eng->vfs().stat(norm, st) == vfs::VfsError::Ok) {
+                VALUE resolved = rb_str_new(st.path.data(), static_cast<long>(st.path.size()));
+                rb_enc_associate(resolved, rb_utf8_encoding());
+                return resolved;
+            }
+        }
+    }
+    VALUE unchanged = rb_str_new(original.data(), static_cast<long>(original.size()));
+    rb_enc_associate(unchanged, rb_utf8_encoding());
+    return unchanged;
+}
+
+VALUE mkxp_launch(int argc, VALUE* argv, VALUE) {
+    (void)argc;
+    (void)argv;
+    return Qnil;
+}
+
+// ============================================================================
 // Win32API / MiniFFI
 // ============================================================================
 
@@ -744,7 +797,8 @@ void init_module_bindings() {
     // System
     cls.mSystem = rb_define_module("System");
     const std::string ver = std::string(pocketxp::kProjectName) + " " + pocketxp::kVersionString;
-    rb_define_const(cls.mSystem, "VERSION", rb_str_new_cstr(ver.c_str()));
+    VALUE version_value = rb_str_new_cstr(ver.c_str());
+    rb_define_const(cls.mSystem, "VERSION", version_value);
     pxp_define_module_function(cls.mSystem, "uptime", sys_uptime, 0);
     pxp_define_module_function(cls.mSystem, "real_uptime", sys_uptime, 0);
     pxp_define_module_function(cls.mSystem, "unscaled_uptime", sys_uptime, 0);
@@ -765,6 +819,15 @@ void init_module_bindings() {
     pxp_define_module_function(cls.mSystem, "mount", sys_mount, -1);
     pxp_define_module_function(cls.mSystem, "reload_cache", sys_reload_cache, 0);
     pxp_define_module_function(cls.mSystem, "launch", sys_launch, -1);
+
+    // MKXP compatibility module (mkxp-z exposes MKXP as a Module, not a boolean)
+    VALUE mMKXP = rb_define_module("MKXP");
+    rb_define_const(mMKXP, "VERSION", version_value);
+    pxp_define_module_function(mMKXP, "puts", mkxp_puts, -1);
+    pxp_define_module_function(mMKXP, "data_directory", mkxp_data_directory, 0);
+    pxp_define_module_function(mMKXP, "raw_key_states", mkxp_raw_key_states, 0);
+    pxp_define_module_function(mMKXP, "desensitize", mkxp_desensitize, 1);
+    pxp_define_module_function(mMKXP, "launch", mkxp_launch, -1);
 
     // Win32API / MiniFFI
     cls.cWin32API = rb_define_class("Win32API", rb_cObject);

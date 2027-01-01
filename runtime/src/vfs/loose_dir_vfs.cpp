@@ -32,6 +32,13 @@ std::string join_os_path(const std::string& base, const std::string& name) {
 }  // namespace
 
 VfsEntry LooseDirVfs::make_entry(const std::string& norm_path, const FileInfo& info) {
+    if (!info.size_known) {
+        struct stat st;
+        if (::stat(info.real_path.c_str(), &st) == 0 && st.st_size > 0) {
+            info.size = static_cast<std::uint64_t>(st.st_size);
+        }
+        info.size_known = true;
+    }
     VfsEntry entry;
     entry.path = norm_path;
     entry.size = info.size;
@@ -79,42 +86,71 @@ void LooseDirVfs::scan_dir(const std::string& real_dir, const std::string& logic
     if (dir == nullptr) {
         return;
     }
-    // Collect and sort child names so that insertion into the case-insensitive
-    // index is deterministic regardless of readdir() order.
-    std::vector<std::string> names;
+    // Collect and sort child names + d_type so insertion into the
+    // case-insensitive index is deterministic and avoids per-file stat() calls
+    // on large directories when dirent::d_type is populated.
+    struct DirItem {
+        std::string name;
+        unsigned char d_type = 0;
+    };
+    std::vector<DirItem> items;
     struct dirent* ent = nullptr;
     while ((ent = readdir(dir)) != nullptr) {
         const char* name = ent->d_name;
         if (name == nullptr || std::strcmp(name, ".") == 0 || std::strcmp(name, "..") == 0) {
             continue;
         }
-        names.emplace_back(name);
+        DirItem item;
+        item.name = name;
+#if defined(_DIRENT_HAVE_D_TYPE) || defined(DT_DIR)
+        item.d_type = ent->d_type;
+#endif
+        items.push_back(std::move(item));
     }
     closedir(dir);
-    std::sort(names.begin(), names.end());
+    std::sort(items.begin(), items.end(),
+              [](const DirItem& a, const DirItem& b) { return a.name < b.name; });
 
-    for (const std::string& name : names) {
-        const std::string real_child = join_os_path(real_dir, name);
-        struct stat st;
-        if (::stat(real_child.c_str(), &st) != 0) {
-            continue;
+    for (const DirItem& item : items) {
+        const std::string real_child = join_os_path(real_dir, item.name);
+        bool is_dir = false;
+        bool is_reg = false;
+        std::uint64_t known_size = 0;
+        bool size_known = false;
+
+#if defined(DT_DIR) && defined(DT_REG)
+        if (item.d_type == DT_DIR) {
+            is_dir = true;
+        } else if (item.d_type == DT_REG) {
+            is_reg = true;
+        } else
+#endif
+        {
+            struct stat st;
+            if (::stat(real_child.c_str(), &st) != 0) {
+                continue;
+            }
+            is_dir = S_ISDIR(st.st_mode);
+            is_reg = S_ISREG(st.st_mode);
+            known_size = st.st_size > 0 ? static_cast<std::uint64_t>(st.st_size) : 0;
+            size_known = true;
         }
+
         const std::string logical =
-            logical_prefix.empty() ? std::string(name) : logical_prefix + "/" + name;
+            logical_prefix.empty() ? item.name : logical_prefix + "/" + item.name;
         std::string norm;
         if (!normalize_vfs_path(logical, norm)) {
             continue;
         }
-        if (S_ISDIR(st.st_mode)) {
+        if (is_dir) {
             if (depth < kMaxScanDepth) {
                 scan_dir(real_child, norm, depth + 1);
             }
-        } else if (S_ISREG(st.st_mode)) {
+        } else if (is_reg) {
             FileInfo info;
             info.real_path = real_child;
-            info.size = st.st_size > 0 ? static_cast<std::uint64_t>(st.st_size) : 0;
-            // Names are visited in sorted order, so the first match for
-            // duplicate case-insensitive names is deterministic.
+            info.size = known_size;
+            info.size_known = size_known;
             files_.emplace(std::move(norm), std::move(info));
         }
     }
