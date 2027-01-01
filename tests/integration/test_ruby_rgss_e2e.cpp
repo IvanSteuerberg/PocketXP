@@ -247,6 +247,77 @@ main_src = <<~'MAIN'
   opened_txt = File.open('Game.ini', 'rb') { |f| f.read }
   raise 'File.open block failed' unless opened_txt.include?('SyntheticE2E')
 
+  # Ruby 1.8 IO#getc / IO#readchar return Integer bytes (RGSS1 semantics)
+  vfs_getc = File.open('Game.ini', 'rb') do |f|
+    first = f.getc
+    second = f.readchar
+    raise 'VFS File#getc not Integer' unless first.is_a?(Integer)
+    rest = f.read
+    eof_getc = f.getc
+    eof_readchar = begin
+      f.readchar
+      false
+    rescue EOFError
+      true
+    end
+    [first, second, rest, eof_getc, eof_readchar]
+  end
+  raise 'VFS getc mismatch' unless vfs_getc[0] == '['.ord && vfs_getc[1] == 'G'.ord
+  raise 'VFS getc consumed wrong bytes' unless vfs_getc[2].start_with?('ame]')
+  raise 'VFS getc EOF mismatch' unless vfs_getc[3].nil? && vfs_getc[4]
+
+  sio = StringIO.new("\x01\x02\xff")
+  raise 'StringIO#getc not Integer' unless sio.getc == 1
+  raise 'StringIO#readchar not Integer' unless sio.readchar == 2
+  raise 'StringIO#getc high byte' unless sio.getc == 255
+  raise 'StringIO#getc EOF' unless sio.getc.nil?
+  sio_eof = begin
+    sio.readchar
+    false
+  rescue EOFError
+    true
+  end
+  raise 'StringIO#readchar EOFError' unless sio_eof
+
+  rd, wr = IO.pipe
+  wr.write("\x03\x04")
+  wr.close
+  raise 'IO#getc not Integer' unless rd.getc == 3
+  raise 'IO#readchar not Integer' unless rd.readchar == 4
+  raise 'IO#getc EOF' unless rd.getc.nil?
+  io_eof = begin
+    rd.readchar
+    false
+  rescue EOFError
+    true
+  end
+  rd.close
+  raise 'IO#readchar EOFError' unless io_eof
+
+  # Header-parser idiom: numeric byte drives Integer#times over segment table
+  hdr = StringIO.new("\x00\x00\x00\x00\x03\x0a\x14\x1e")
+  hdr.read(4)
+  seg_count = hdr.getc
+  raise 'header segment count not Integer' unless seg_count == 3
+  seg_sum = 0
+  seg_count.times { seg_sum += hdr.getc }
+  raise 'header segment loop mismatch' unless seg_sum == 60
+
+  # Legacy RGSS1 warning noise filter with genuine warnings preserved
+  warn_saved = $stderr
+  warn_capture = StringIO.new
+  $stderr = warn_capture
+  begin
+    Warning.warn("Legacy.rb:1: warning: already initialized constant Legacy::X\n")
+    Warning.warn("Legacy.rb:2: warning: previous definition of X was here\n")
+    Warning.warn("Legacy.rb:3: warning: found `= literal' in conditional, should be ==\n")
+    raise 'legacy warning noise leaked' unless warn_capture.string.empty?
+    Warning.warn("Legacy.rb:4: warning: genuine diagnostic\n")
+    raise 'genuine warning dropped' unless warn_capture.string.include?('genuine diagnostic')
+  ensure
+    $stderr = warn_saved
+  end
+
   # Bitmap API checks
   b_tmp = Bitmap.new(16, 16)
   b_tmp.fill_rect(0, 0, 16, 16, Color.new(255, 0, 0, 255))

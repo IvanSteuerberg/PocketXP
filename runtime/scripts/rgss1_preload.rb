@@ -124,6 +124,41 @@ class Object
   end
 end
 
+# --- Ruby 1.8 byte-oriented stream reads -----------------------------------
+# RGSS1 ran on Ruby 1.8, where IO#getc and IO#readchar returned a byte as an
+# Integer (0..255) instead of a one-character String. Binary parsers written
+# for RGSS1 consume the result arithmetically (for example `count = io.getc`
+# followed by `count.times`), so restore the 1.8 contract for real files,
+# pipes, and the StringIO buffers used by the VFS transparency shim.
+begin
+  require 'stringio'
+rescue LoadError
+end
+
+[IO, (StringIO if defined?(StringIO))].compact.each do |klass|
+  next if klass.method_defined?(:__pxp_orig_getc)
+  klass.class_eval do
+    alias_method :__pxp_orig_getc, :getc
+    alias_method :__pxp_orig_readchar, :readchar
+
+    def getc
+      if respond_to?(:getbyte)
+        getbyte
+      else
+        ch = __pxp_orig_getc
+        ch.nil? ? nil : ch.getbyte(0)
+      end
+    end
+
+    def readchar
+      byte = getc
+      # Delegate EOF to the original implementation so it raises EOFError.
+      __pxp_orig_readchar if byte.nil?
+      byte
+    end
+  end
+end
+
 # --- Removed Ruby 1.8 global thread-critical switch -------------------------
 # Ruby 1.8 exposed Thread.critical / Thread.critical= to guard shared state
 # (legacy cache helpers still toggle it around updates). CRuby 3.x removed
