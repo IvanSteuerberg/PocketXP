@@ -51,14 +51,22 @@ if(NOT _pocketxp_build_type)
     set(_pocketxp_build_type "Unspecified")
 endif()
 
-add_library(pocketxp_core INTERFACE)
-target_include_directories(pocketxp_core INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include")
-target_compile_definitions(pocketxp_core INTERFACE
+add_library(pocketxp_core STATIC
+    runtime/src/rgss/table.cpp
+    runtime/src/rgss/color.cpp
+    runtime/src/rgss/tone.cpp
+    runtime/src/rgss/rect.cpp
+    runtime/src/rgss/font.cpp
+    runtime/src/config/mkxp_config.cpp
+)
+target_include_directories(pocketxp_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include")
+target_compile_definitions(pocketxp_core PUBLIC
     POCKETXP_BUILD_TYPE="${_pocketxp_build_type}"
 )
+pocketxp_set_warnings(pocketxp_core)
 
 if(POCKETXP_TARGET STREQUAL "3ds")
-    target_compile_definitions(pocketxp_core INTERFACE POCKETXP_TARGET_3DS=1)
+    target_compile_definitions(pocketxp_core PUBLIC POCKETXP_TARGET_3DS=1)
 
     add_executable(pocketxp runtime/src/main_3ds.cpp)
     target_link_libraries(pocketxp PRIVATE pocketxp_core)
@@ -70,7 +78,7 @@ if(POCKETXP_TARGET STREQUAL "3ds")
         AUTHOR "PocketXP Contributors"
     )
 else()
-    target_compile_definitions(pocketxp_core INTERFACE POCKETXP_TARGET_HOST=1)
+    target_compile_definitions(pocketxp_core PUBLIC POCKETXP_TARGET_HOST=1)
 
     add_executable(pocketxp runtime/src/main_host.cpp)
     target_link_libraries(pocketxp PRIVATE pocketxp_core)
@@ -82,7 +90,17 @@ else()
         target_link_libraries(pocketxp_smoke_test PRIVATE pocketxp_core)
         pocketxp_set_warnings(pocketxp_smoke_test)
 
+        add_executable(pocketxp_rgss_values_test tests/unit/test_rgss_values.cpp)
+        target_link_libraries(pocketxp_rgss_values_test PRIVATE pocketxp_core)
+        pocketxp_set_warnings(pocketxp_rgss_values_test)
+
+        add_executable(pocketxp_mkxp_config_test tests/unit/test_mkxp_config.cpp)
+        target_link_libraries(pocketxp_mkxp_config_test PRIVATE pocketxp_core)
+        pocketxp_set_warnings(pocketxp_mkxp_config_test)
+
         add_test(NAME pocketxp_version_smoke COMMAND pocketxp_smoke_test)
         add_test(NAME pocketxp_host_cli_smoke COMMAND pocketxp --smoke-test)
+        add_test(NAME pocketxp_rgss_values COMMAND pocketxp_rgss_values_test)
+        add_test(NAME pocketxp_mkxp_config COMMAND pocketxp_mkxp_config_test)
     endif()
 endif()
