@@ -153,6 +153,101 @@ bool has_encoding_magic_comment(const std::string& source) {
     return false;
 }
 
+// Extracts N from a Ruby SyntaxError message shaped like "...:<N>: Invalid next".
+bool extract_invalid_next_line(const std::string& message, int& out_line) {
+    const std::string marker = ": Invalid next";
+    const std::size_t marker_pos = message.find(marker);
+    if (marker_pos == std::string::npos) {
+        return false;
+    }
+    std::size_t begin = marker_pos;
+    while (begin > 0 && std::isdigit(static_cast<unsigned char>(message[begin - 1]))) {
+        --begin;
+    }
+    if (begin == marker_pos || begin == 0 || message[begin - 1] != ':') {
+        return false;
+    }
+    int value = 0;
+    for (std::size_t i = begin; i < marker_pos; ++i) {
+        if (value > 100000000) {
+            return false;
+        }
+        value = value * 10 + (message[i] - '0');
+    }
+    if (value <= 0) {
+        return false;
+    }
+    out_line = value;
+    return true;
+}
+
+// Rewrites the first standalone `next` keyword on 1-based `line_number` into
+// `return`, skipping string literals and trailing comments. Used as a fallback
+// for Ruby 1.8-3.0 scripts that call `next` inside a `def` outside a loop.
+bool rewrite_invalid_next_on_line(std::string& script, int line_number) {
+    if (line_number <= 0) {
+        return false;
+    }
+    std::size_t line_start = 0;
+    int current = 1;
+    while (current < line_number) {
+        const std::size_t nl = script.find('\n', line_start);
+        if (nl == std::string::npos) {
+            return false;
+        }
+        line_start = nl + 1;
+        ++current;
+    }
+    const std::size_t nl = script.find('\n', line_start);
+    const std::size_t line_end = (nl == std::string::npos) ? script.size() : nl;
+
+    char quote = 0;
+    std::size_t i = line_start;
+    while (i < line_end) {
+        const char c = script[i];
+        if (quote != 0) {
+            if (c == '\\' && i + 1 < line_end) {
+                i += 2;
+                continue;
+            }
+            if (c == quote) {
+                quote = 0;
+            }
+            ++i;
+            continue;
+        }
+        if (c == '#') {
+            break;  // rest of the line is a comment
+        }
+        if (c == '"' || c == '\'' || c == '`') {
+            quote = c;
+            ++i;
+            continue;
+        }
+        if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') {
+            std::size_t j = i + 1;
+            while (j < line_end &&
+                   (std::isalnum(static_cast<unsigned char>(script[j])) || script[j] == '_')) {
+                ++j;
+            }
+            const bool is_next = (j - i == 4) && script.compare(i, 4, "next") == 0;
+            const char prev = (i > line_start) ? script[i - 1] : '\0';
+            const char following = (j < line_end) ? script[j] : '\0';
+            const bool receiver_or_symbol =
+                (prev == '.' || prev == ':' || prev == '@' || prev == '$');
+            const bool method_suffix = (following == '?' || following == '!' || following == ':');
+            if (is_next && !receiver_or_symbol && !method_suffix) {
+                script.replace(i, 4, "return");
+                return true;
+            }
+            i = j;
+            continue;
+        }
+        ++i;
+    }
+    return false;
+}
+
 std::string basename_no_ext(const std::string& path) {
     const std::size_t sep = path.find_last_of("/\\");
     const std::string base = (sep == std::string::npos) ? path : path.substr(sep + 1);
@@ -628,13 +723,16 @@ bool EngineRuntime::run_single_script(const std::string& name,
     pal::RubyEvalResult ev = eval_once(script, eval_line);
     bool rewrite_applied = false;
     bool encoding_applied = false;
+    int invalid_next_retries = 0;
 
     // Legacy RGSS1 scripts often ship with CRLF line endings and Ruby 1.8
     // regexes such as /[\x7f-\x9f]/ that CRuby 3.1 rejects under UTF-8.
     // Retry with an ASCII-8BIT magic comment and/or the Ruby 1.8 rewriter,
-    // preserving original line numbers for clear backtraces.
+    // preserving original line numbers for clear backtraces. Scripts written
+    // for Ruby 1.8-3.0 may also use `next` inside a `def` outside a loop,
+    // which CRuby 3.1 rejects; rewrite that token to `return` in place.
     for (int attempt = 0;
-         attempt < 4 && !hit_max && !ev.ok && ev.error_class == "SyntaxError";
+         attempt < 32 && !hit_max && !ev.ok && ev.error_class == "SyntaxError";
          ++attempt) {
         if (ev.error_message.find("invalid multibyte") != std::string::npos &&
             !encoding_applied && !has_encoding_magic_comment(script)) {
@@ -645,6 +743,21 @@ bool EngineRuntime::run_single_script(const std::string& name,
             encoding_applied = true;
             ev = eval_once(script, eval_line);
             continue;
+        }
+        if (options_.auto_rewrite_ruby18 &&
+            ev.error_message.find("Invalid next") != std::string::npos &&
+            invalid_next_retries < 16) {
+            int reported_line = 0;
+            if (extract_invalid_next_line(ev.error_message, reported_line)) {
+                // Convert the file line reported by Ruby back to the 1-based
+                // line index in `script` (accounts for a prepended magic line).
+                const int script_line = reported_line - eval_line + 1;
+                if (rewrite_invalid_next_on_line(script, script_line)) {
+                    ++invalid_next_retries;
+                    ev = eval_once(script, eval_line);
+                    continue;
+                }
+            }
         }
         if (options_.auto_rewrite_ruby18 && !rewrite_applied) {
             rewrite_applied = true;

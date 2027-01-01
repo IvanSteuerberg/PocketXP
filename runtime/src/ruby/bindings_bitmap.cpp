@@ -303,12 +303,19 @@ VALUE bitmap_mega_p(VALUE self) {
     return check_bitmap_not_disposed(self)->mega() ? Qtrue : Qfalse;
 }
 
+VALUE bitmap_max_size(VALUE) {
+    // Internal 2D page table supports arbitrary dimensions, but we report the
+    // conventional 4096 limit expected by modern tileset/bitmap wrappers.
+    return INT2NUM(4096);
+}
+
 }  // namespace
 
 void init_bitmap_bindings() {
     auto& cls = classes();
     cls.cBitmap = rb_define_class("Bitmap", rb_cObject);
     pxp_define_alloc_func(cls.cBitmap, bitmap_alloc);
+    rb_define_singleton_method(cls.cBitmap, "max_size", bitmap_max_size, 0);
     pxp_define_method(cls.cBitmap, "initialize", bitmap_initialize, -1);
     pxp_define_method(cls.cBitmap, "initialize_copy", bitmap_initialize_copy, 1);
     pxp_define_method(cls.cBitmap, "width", bitmap_width, 0);

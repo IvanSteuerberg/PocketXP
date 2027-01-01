@@ -169,16 +169,40 @@ legacy18_src = <<~'SRC18'
   end
 SRC18
 
+# CRLF legacy script with an ASCII-range regex that CRuby 3.1 rejects under
+# UTF-8 ("invalid multibyte escape"); must be retried under ASCII-8BIT.
+legacy_multibyte_src = [
+  'class LegacyPatternHolder',
+  '  PATTERN = /[\x00-\x1f\x7f-\x9f]/',
+  '  def self.control?(s)',
+  '    !(s =~ PATTERN).nil?',
+  '  end',
+  'end',
+  'LEGACY_MULTIBYTE_OK = true'
+].join("\r\n") + "\r\n"
+
+# Ruby 1.8-3.0 accepted `next` inside a `def` outside a loop; the runtime
+# rewrites it to `return` when CRuby 3.1 rejects it.
+legacy_early_exit_src = "def legacy_early_exit(flag); if flag; next; end; 42; end\n"
+
 main_src = <<~'MAIN'
   raise 'MKXP missing' unless defined?(MKXP) && MKXP.is_a?(Module) && MKXP.respond_to?(:puts)
   MKXP.puts('PocketXP E2E MKXP.puts check')
   raise 'CFG mismatch' unless CFG.equal?(System::CONFIG)
   raise 'MiniFFI missing' unless MiniFFI == Win32API
   raise 'customKey missing' unless System::CONFIG['customKey'] == 'pxp-e2e'
-  raise 'System::VERSION empty' unless System::VERSION.include?('PocketXP')
+  raise 'System::VERSION semver mismatch' unless System::VERSION.start_with?('2.4.2')
+  raise 'System::VERSION tag missing' unless System::VERSION.include?('pocketxp')
+  raise 'MKXP::VERSION semver mismatch' unless MKXP::VERSION.start_with?('2.4.2')
+  raise 'PocketXP::VERSION mismatch' unless PocketXP::VERSION == '0.1.0'
+  raise 'Bitmap.max_size invalid' unless Bitmap.max_size >= 1024
   raise 'uptime invalid' unless System.uptime >= 0.0
   raise 'is_really_windows?' unless System.is_really_windows? == false
   raise 'Ruby 1.8 rewrite failed' unless test_legacy_case(1) == 'matched_one'
+  raise 'legacy multibyte script not loaded' unless defined?(LEGACY_MULTIBYTE_OK)
+  raise 'legacy regex pattern not loaded' unless LegacyPatternHolder.control?("\x01")
+  raise 'legacy_early_exit(true) failed' unless legacy_early_exit(true).nil?
+  raise 'legacy_early_exit(false) failed' unless legacy_early_exit(false) == 42
 
   # Marshal round-trips for all RGSS1 value classes
   t = Table.new(4, 3, 2)
@@ -325,7 +349,9 @@ MAIN
 
 entries = [
   [100, 'Legacy18', Zlib::Deflate.deflate(legacy18_src)],
-  [101, 'Main', Zlib::Deflate.deflate(main_src)]
+  [101, 'LegacyMultibyte', Zlib::Deflate.deflate(legacy_multibyte_src)],
+  [102, 'LegacyEarlyExit', Zlib::Deflate.deflate(legacy_early_exit_src)],
+  [103, 'Main', Zlib::Deflate.deflate(main_src)]
 ]
 File.binwrite('__DEST_PATH__', Marshal.dump(entries))
 'ok'
