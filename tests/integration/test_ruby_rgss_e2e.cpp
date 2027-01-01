@@ -305,7 +305,7 @@ main_src = <<~'MAIN'
 
   # Ruby 1.8 byte-oriented String#[] indexing (RGSS1 binary parser idiom)
   page_header = 'OggS' + ("\x00" * 22) + "\x01"
-  raise 'page header size' unless page_header.bytesize == 28
+  raise 'page header size' unless page_header.bytesize == 27
   page_segments = page_header[26]
   raise 'String#[] must stay String-compatible' unless page_segments.is_a?(String)
   raise 'String#[] string equality' unless page_header[0] == 'O' && page_header[0, 4] == 'OggS'
@@ -313,6 +313,21 @@ main_src = <<~'MAIN'
   times_seen = 0
   page_segments.times { |i| times_seen += i + 1 }
   raise 'String#[] Integer#times' unless times_seen == 1
+  # Ensure monkey-patching String#getbyte -> self[i] (common Ruby 1.8 shim) never recurses
+  String.class_eval do
+    alias_method :__e2e_saved_getbyte, :getbyte
+    def getbyte(idx); self[idx]; end
+  end
+  begin
+    patched_loops = 0
+    page_header[26].times { patched_loops += 1 }
+    raise 'String#getbyte monkey-patch recursion guard failed' unless patched_loops == 1 && (0 < page_header[26])
+  ensure
+    String.class_eval do
+      alias_method :getbyte, :__e2e_saved_getbyte
+      remove_method :__e2e_saved_getbyte
+    end
+  end
   raise 'String#[] slice' unless page_header.slice(0) == 'O' && page_header.slice(26) == 1
   raise 'String#[] nil bounds' unless 'abc'[9].nil?
 

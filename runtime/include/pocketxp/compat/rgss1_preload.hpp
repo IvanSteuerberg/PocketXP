@@ -155,7 +155,7 @@ end
         getbyte
       else
         ch = __pxp_orig_getc
-        ch.nil? ? nil : ch.getbyte(0)
+        ch.nil? ? nil : (ch.respond_to?(:__pxp_orig_getbyte) ? ch.__pxp_orig_getbyte(0) : ch.getbyte(0))
       end
     end
 
@@ -179,6 +179,12 @@ end
 module PocketXP
 end unless defined?(PocketXP)
 
+class String
+  unless method_defined?(:__pxp_orig_getbyte)
+    alias_method :__pxp_orig_getbyte, :getbyte
+  end
+end
+
 unless defined?(PocketXP::LegacyByte)
   class PocketXP::LegacyByte < String
     def self.__pxp_wrap(value)
@@ -188,7 +194,7 @@ unless defined?(PocketXP::LegacyByte)
     end
 
     def __pxp_byte
-      getbyte(0) || 0
+      __pxp_orig_getbyte(0) || 0
     end
 
     def __pxp_int(value)
