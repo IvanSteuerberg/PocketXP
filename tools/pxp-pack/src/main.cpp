@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: MIT
+#include <cstdlib>
+#include <iomanip>
+#include <iostream>
+#include <string>
+#include <string_view>
+
+#include "pxp_writer.hpp"
+
+namespace {
+
+void print_usage(std::ostream& os) {
+    os << "Usage:\n"
+       << "  pxp-pack <input_dir_or_rgssad> -o <output.pxp> [options]\n\n"
+       << "Options:\n"
+       << "  -o, --output <path>        Output .pxp archive path (required)\n"
+       << "  --threads <N>              Worker threads (default: auto)\n"
+       << "  --tex-format <fmt>         auto|rgba5551|rgba4444|rgba8888|etc1a4 (default: auto)\n"
+       << "  --audio-mode <mode>        adpcm|raw (default: adpcm)\n"
+       << "  --compress-raw <codec>     lz4|none (default: lz4)\n"
+       << "  --rewrite-ruby18           Emit SCRIPT_PATCH overlays for Ruby 1.8 syntax\n"
+       << "  --report <json>            Write summary report JSON to path\n"
+       << "  -h, --help                 Show this help message\n";
+}
+
+bool parse_tex_format(std::string_view v, pxp_pack::TexFormatOption& out) {
+    if (v == "auto") { out = pxp_pack::TexFormatOption::Auto; return true; }
+    if (v == "rgba5551") { out = pxp_pack::TexFormatOption::Rgba5551; return true; }
+    if (v == "rgba4444") { out = pxp_pack::TexFormatOption::Rgba4444; return true; }
+    if (v == "rgba8888") { out = pxp_pack::TexFormatOption::Rgba8888; return true; }
+    if (v == "etc1a4") { out = pxp_pack::TexFormatOption::Etc1a4; return true; }
+    return false;
+}
+
+bool parse_audio_mode(std::string_view v, pxp_pack::AudioModeOption& out) {
+    if (v == "adpcm") { out = pxp_pack::AudioModeOption::Adpcm; return true; }
+    if (v == "raw") { out = pxp_pack::AudioModeOption::Raw; return true; }
+    return false;
+}
+
+bool parse_compress_raw(std::string_view v, pxp_pack::CompressionType& out) {
+    if (v == "lz4") { out = pxp_pack::CompressionType::Lz4; return true; }
+    if (v == "none") { out = pxp_pack::CompressionType::None; return true; }
+    return false;
+}
+
+bool parse_size_arg(const char* s, std::size_t& out) {
+    if (s == nullptr || s[0] == '\0' || s[0] == '-') {
+        return false;
+    }
+    char* end = nullptr;
+    const unsigned long long val = std::strtoull(s, &end, 10);
+    if (end == s || *end != '\0') {
+        return false;
+    }
+    out = static_cast<std::size_t>(val);
+    return true;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    pxp_pack::PackOptions opts;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "-h" || arg == "--help") {
+            print_usage(std::cout);
+            return 0;
+        }
+        if (arg == "-o" || arg == "--output") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: missing value for " << arg << "\n";
+                return 2;
+            }
+            opts.output_path = argv[++i];
+        } else if (arg == "--threads") {
+            if (i + 1 >= argc || !parse_size_arg(argv[++i], opts.threads)) {
+                std::cerr << "error: invalid value for --threads\n";
+                return 2;
+            }
+        } else if (arg == "--tex-format") {
+            if (i + 1 >= argc || !parse_tex_format(argv[++i], opts.tex_format)) {
+                std::cerr << "error: invalid value for --tex-format\n";
+                return 2;
+            }
+        } else if (arg == "--audio-mode") {
+            if (i + 1 >= argc || !parse_audio_mode(argv[++i], opts.audio_mode)) {
+                std::cerr << "error: invalid value for --audio-mode\n";
+                return 2;
+            }
+        } else if (arg == "--compress-raw") {
+            if (i + 1 >= argc || !parse_compress_raw(argv[++i], opts.compress_raw)) {
+                std::cerr << "error: invalid value for --compress-raw\n";
+                return 2;
+            }
+        } else if (arg == "--rewrite-ruby18") {
+            opts.rewrite_ruby18 = true;
+        } else if (arg == "--report") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: missing value for --report\n";
+                return 2;
+            }
+            opts.report_json_path = argv[++i];
+        } else if (!arg.empty() && arg[0] == '-') {
+            std::cerr << "error: unknown option: " << arg << "\n";
+            print_usage(std::cerr);
+            return 2;
+        } else if (opts.input_path.empty()) {
+            opts.input_path = std::string(arg);
+        } else {
+            std::cerr << "error: unexpected positional argument: " << arg << "\n";
+            return 2;
+        }
+    }
+
+    if (opts.input_path.empty() || opts.output_path.empty()) {
+        print_usage(std::cerr);
+        return 2;
+    }
+
+    pxp_pack::PackStats stats;
+    std::string error;
+    if (!pxp_pack::pack_to_pxp(opts, stats, &error)) {
+        std::cerr << "pxp-pack failed: " << error << "\n";
+        return 1;
+    }
+
+    const double in_mb = static_cast<double>(stats.input_bytes) / (1024.0 * 1024.0);
+    const double out_mb = static_cast<double>(stats.output_bytes) / (1024.0 * 1024.0);
+    std::cout << std::fixed << std::setprecision(2)
+              << "pxp-pack complete in " << stats.elapsed_ms << " ms\n"
+              << "  input:    " << stats.files_packed << " packed, "
+              << stats.files_skipped_junk << " skipped (" << in_mb << " MB)\n"
+              << "  output:   " << opts.output_path << " (" << out_mb << " MB)\n"
+              << "  textures: " << stats.tex_count << " (" << stats.tex_pages_total << " pages, "
+              << stats.tex_paginated_count << " paginated)"
+              << " [ETC1=" << stats.tex_etc1_count
+              << " ETC1A4=" << stats.tex_etc1a4_count
+              << " RGBA5551=" << stats.tex_rgba5551_count
+              << " RGBA4444=" << stats.tex_rgba4444_count
+              << " RGBA8888=" << stats.tex_rgba8888_count << "]\n"
+              << "  audio:    " << stats.aud_adpcm_count << " ADPCM, "
+              << stats.aud_raw_fallback_count << " raw fallback\n"
+              << "  raw:      " << stats.raw_count << " (" << stats.raw_compressed_count << " LZ4)"
+              << " | script patches: " << stats.script_patch_count << "\n"
+              << "  warnings: " << stats.warning_count << "\n";
+    if (!stats.warnings_summary.empty()) {
+        std::cout << stats.warnings_summary << "\n";
+    }
+    return 0;
+}
