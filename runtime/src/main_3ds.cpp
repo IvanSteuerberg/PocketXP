@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: MIT
 #include <3ds.h>
 #include <dirent.h>
+#include <malloc.h>
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <cstdarg>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -20,28 +26,205 @@
 
 // Enlarge main thread stack for CRuby recursion and Marshal.load on 3DS.
 u32 __stacksize__ = 4 * 1024 * 1024;
+// Reserve 20 MiB for linearAlloc (swizzled textures, VBO, HUD, ndsp audio) so CRuby
+// receives the remaining application FCRAM instead of losing 32 MiB to libctru's default cap.
+u32 __ctru_linear_heap_size = 20 * 1024 * 1024;
 #endif
 
 namespace {
 
-#if defined(POCKETXP_HAS_RUBY) && POCKETXP_HAS_RUBY
+constexpr const char* kLogPath = "sdmc:/pocketxp_3ds.log";
+constexpr const char* kAutorunPath = "sdmc:/pocketxp_3ds_autorun";
+constexpr const char* kDefaultScreenshotPath = "sdmc:/pocketxp_3ds_frame.png";
+constexpr const char* kBaseDir = "sdmc:/3ds/pocketxp";
 constexpr const char* kBootPxpPath = "sdmc:/3ds/pocketxp/boot.pxp";
 constexpr const char* kGamesDir = "sdmc:/3ds/pocketxp/games";
 constexpr const char* kSavesDir = "sdmc:/3ds/pocketxp/saves";
 
-std::string lower_ext(const std::string& name) {
-    const std::size_t dot = name.find_last_of('.');
-    if (dot == std::string::npos) return {};
-    std::string ext = name.substr(dot);
-    for (char& c : ext) {
+class DeviceLogger {
+public:
+    DeviceLogger() : boot_ms_(osGetTime()) {}
+    ~DeviceLogger() { close(); }
+
+    DeviceLogger(const DeviceLogger&) = delete;
+    DeviceLogger& operator=(const DeviceLogger&) = delete;
+
+    void open(const char* path) {
+        close();
+        fp_ = std::fopen(path, "wb");
+    }
+
+    void close() {
+        if (fp_) {
+            std::fflush(fp_);
+            std::fclose(fp_);
+            fp_ = nullptr;
+        }
+    }
+
+    void logf(const char* fmt, ...) {
+        char msg[1024];
+        va_list ap;
+        va_start(ap, fmt);
+        std::vsnprintf(msg, sizeof(msg), fmt, ap);
+        va_end(ap);
+        write_raw(msg);
+    }
+
+    void log_line(const std::string& msg) {
+        write_raw(msg.c_str());
+    }
+
+private:
+    void write_raw(const char* msg) {
+        const unsigned long long elapsed =
+            static_cast<unsigned long long>(osGetTime() - boot_ms_);
+        char line[1152];
+        const int n = std::snprintf(line, sizeof(line), "[+%llums] %s\n", elapsed, msg ? msg : "");
+        if (n <= 0) return;
+        const std::size_t len = std::min<std::size_t>(static_cast<std::size_t>(n), sizeof(line) - 1);
+        svcOutputDebugString(line, static_cast<s32>(len));
+        if (fp_) {
+            std::fwrite(line, 1, len, fp_);
+            std::fflush(fp_);
+        }
+    }
+
+    u64 boot_ms_ = 0;
+    std::FILE* fp_ = nullptr;
+};
+
+#if defined(POCKETXP_HAS_RUBY) && POCKETXP_HAS_RUBY
+void ensure_dir(const char* path) {
+    ::mkdir(path, 0755);
+}
+
+std::string lower_ascii(std::string s) {
+    for (char& c : s) {
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     }
-    return ext;
+    return s;
+}
+
+std::string trim_ascii(const std::string& s) {
+    std::size_t b = 0;
+    std::size_t e = s.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+    return s.substr(b, e - b);
+}
+
+std::string lower_ext(const std::string& name) {
+    const std::size_t dot = name.find_last_of('.');
+    const std::size_t sep = name.find_last_of("/\\");
+    if (dot == std::string::npos || (sep != std::string::npos && dot < sep)) return {};
+    return lower_ascii(name.substr(dot));
 }
 
 bool file_exists(const char* path) {
     struct stat st{};
     return ::stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+unsigned long long file_size_bytes(const std::string& path) {
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) return 0;
+    return static_cast<unsigned long long>(st.st_size);
+}
+
+std::string sanitize_game_slug(const std::string& game_path) {
+    std::string base = game_path;
+    while (!base.empty() && (base.back() == '/' || base.back() == '\\')) {
+        base.pop_back();
+    }
+    const std::size_t sep = base.find_last_of("/\\");
+    if (sep != std::string::npos) {
+        base = base.substr(sep + 1);
+    }
+    const std::string ext = lower_ext(base);
+    if (ext == ".pxp" || ext == ".rgssad" || ext == ".rgss2a" || ext == ".rgss3a") {
+        base = base.substr(0, base.size() - ext.size());
+    }
+    std::string slug;
+    slug.reserve(base.size());
+    bool last_underscore = false;
+    for (char ch : base) {
+        const unsigned char uc = static_cast<unsigned char>(ch);
+        if (std::isalnum(uc)) {
+            slug.push_back(static_cast<char>(std::tolower(uc)));
+            last_underscore = false;
+        } else if (ch == '-' || ch == '_') {
+            if (!slug.empty() && !last_underscore) {
+                slug.push_back(ch);
+                last_underscore = (ch == '_');
+            }
+        } else if (!slug.empty() && !last_underscore) {
+            slug.push_back('_');
+            last_underscore = true;
+        }
+        if (slug.size() >= 40) break;
+    }
+    while (!slug.empty() && (slug.back() == '_' || slug.back() == '-')) {
+        slug.pop_back();
+    }
+    if (slug.empty()) {
+        return "default";
+    }
+    return slug;
+}
+
+std::size_t query_heap_used_bytes() {
+    const struct mallinfo mi = ::mallinfo();
+    return static_cast<std::size_t>(static_cast<unsigned int>(mi.uordblks));
+}
+
+bool heap_looks_sane(std::size_t heap_used) noexcept {
+    // Standard New 3DS app FCRAM is 124 MiB (178 MiB extended). Values above 256 MiB indicate corruption.
+    return heap_used <= (256ULL * 1024ULL * 1024ULL);
+}
+
+struct AutorunConfig {
+    bool enabled = false;
+    std::uint64_t max_frames = 60;
+    std::string game_path = kBootPxpPath;
+    std::string screenshot_path = kDefaultScreenshotPath;
+    bool hud_expanded = true;
+    bool stretch_top_screen = false;
+    bool smooth_scaling = true;
+};
+
+AutorunConfig load_autorun_config() {
+    AutorunConfig cfg;
+    std::FILE* fp = std::fopen(kAutorunPath, "rb");
+    if (!fp) {
+        return cfg;
+    }
+    cfg.enabled = true;
+    char line_buf[512];
+    while (std::fgets(line_buf, sizeof(line_buf), fp)) {
+        std::string line = trim_ascii(line_buf);
+        if (line.empty() || line[0] == '#') continue;
+        const std::size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string key = lower_ascii(trim_ascii(line.substr(0, eq)));
+        const std::string val = trim_ascii(line.substr(eq + 1));
+        if (key == "max_frames" && !val.empty()) {
+            const unsigned long long parsed = std::strtoull(val.c_str(), nullptr, 10);
+            if (parsed > 0) cfg.max_frames = static_cast<std::uint64_t>(parsed);
+        } else if (key == "game" && !val.empty()) {
+            cfg.game_path = val;
+        } else if (key == "screenshot" && !val.empty()) {
+            cfg.screenshot_path = val;
+        } else if (key == "hud" && !val.empty()) {
+            cfg.hud_expanded = (val != "0" && lower_ascii(val) != "false");
+        } else if (key == "stretch" && !val.empty()) {
+            cfg.stretch_top_screen = (val == "1" || lower_ascii(val) == "true");
+        } else if (key == "smooth" && !val.empty()) {
+            cfg.smooth_scaling = (val != "0" && lower_ascii(val) != "false");
+        }
+    }
+    std::fclose(fp);
+    return cfg;
 }
 
 struct GameEntry {
@@ -62,7 +245,7 @@ std::vector<GameEntry> scan_games_dir(const char* dir_path) {
         if (::stat(full.c_str(), &st) != 0) continue;
         if (S_ISREG(st.st_mode)) {
             const std::string ext = lower_ext(name);
-            if (ext == ".pxp" || ext == ".rgssad" || ext == ".rgss3a") {
+            if (ext == ".pxp" || ext == ".rgssad" || ext == ".rgss2a" || ext == ".rgss3a") {
                 entries.push_back({name, full, true});
             }
         } else if (S_ISDIR(st.st_mode)) {
@@ -75,10 +258,13 @@ std::vector<GameEntry> scan_games_dir(const char* dir_path) {
     return entries;
 }
 
-std::string run_game_picker(const std::vector<GameEntry>& entries) {
+std::string run_game_picker(const std::vector<GameEntry>& entries,
+                            const char* model_name,
+                            unsigned long long linear_free_bytes) {
     consoleInit(GFX_TOP, nullptr);
     std::size_t selected = 0;
     bool dirty = true;
+    const double linear_mib = static_cast<double>(linear_free_bytes) / (1024.0 * 1024.0);
 
     while (aptMainLoop()) {
         hidScanInput();
@@ -102,13 +288,15 @@ std::string run_game_picker(const std::vector<GameEntry>& entries) {
 
         if (dirty) {
             std::printf("\x1b[2J\x1b[H");
-            std::printf("========================================\n");
-            std::printf("  %s %s (%s)\n",
+            std::printf("==============================================\n");
+            std::printf("  %s %s (%s) - %s (%.1f MiB lin)\n",
                         pocketxp::kProjectName,
                         pocketxp::kVersionString,
-                        pocketxp::kMilestone);
+                        pocketxp::kMilestone,
+                        model_name,
+                        linear_mib);
             std::printf("  D-Pad: Select   A: Launch   START: Exit\n");
-            std::printf("========================================\n\n");
+            std::printf("==============================================\n\n");
             if (entries.empty()) {
                 std::printf("No games found in:\n  %s\n\n", kGamesDir);
                 std::printf("Copy a .pxp archive or game folder there,\n");
@@ -130,7 +318,319 @@ std::string run_game_picker(const std::vector<GameEntry>& entries) {
     }
     return {};
 }
-#endif
+
+// ============================================================================
+// Self-contained clean-room 5x7 ASCII font & 320x240 bottom-screen HUD deck
+// ============================================================================
+
+struct Glyph5x7 {
+    std::array<std::uint8_t, 7> rows;
+};
+
+Glyph5x7 lookup_glyph5x7(char c) noexcept {
+    const unsigned char uc = static_cast<unsigned char>(c);
+    const char up = static_cast<char>(std::toupper(uc));
+    switch (up) {
+        case '0': return {{0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E}};
+        case '1': return {{0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E}};
+        case '2': return {{0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F}};
+        case '3': return {{0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E}};
+        case '4': return {{0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02}};
+        case '5': return {{0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E}};
+        case '6': return {{0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E}};
+        case '7': return {{0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08}};
+        case '8': return {{0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E}};
+        case '9': return {{0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C}};
+        case 'A': return {{0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}};
+        case 'B': return {{0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E}};
+        case 'C': return {{0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E}};
+        case 'D': return {{0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C}};
+        case 'E': return {{0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F}};
+        case 'F': return {{0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10}};
+        case 'G': return {{0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F}};
+        case 'H': return {{0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11}};
+        case 'I': return {{0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E}};
+        case 'J': return {{0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C}};
+        case 'K': return {{0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11}};
+        case 'L': return {{0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F}};
+        case 'M': return {{0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11}};
+        case 'N': return {{0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11}};
+        case 'O': return {{0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E}};
+        case 'P': return {{0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10}};
+        case 'Q': return {{0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D}};
+        case 'R': return {{0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11}};
+        case 'S': return {{0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E}};
+        case 'T': return {{0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04}};
+        case 'U': return {{0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E}};
+        case 'V': return {{0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04}};
+        case 'W': return {{0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11}};
+        case 'X': return {{0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11}};
+        case 'Y': return {{0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04}};
+        case 'Z': return {{0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F}};
+        case '.': return {{0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C}};
+        case ':': return {{0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00}};
+        case '-': return {{0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00}};
+        case '_': return {{0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F}};
+        case '/': return {{0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10}};
+        case '+': return {{0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00}};
+        case '=': return {{0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00}};
+        case '|': return {{0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04}};
+        case '%': return {{0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03}};
+        case '(': return {{0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02}};
+        case ')': return {{0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08}};
+        case '[': return {{0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E}};
+        case ']': return {{0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E}};
+        case '>': return {{0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08}};
+        case '<': return {{0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02}};
+        case '!': return {{0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04}};
+        case '?': return {{0x0E, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04}};
+        case ' ': return {{0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
+        default:  return {{0x00, 0x00, 0x0E, 0x0E, 0x0E, 0x00, 0x00}};
+    }
+}
+
+struct HudSnapshot {
+    const char* model_short = "3DS";
+    std::string game_slug;
+    std::uint64_t frame_index = 0;
+    double fps = 0.0;
+    double frame_ms = 0.0;
+    std::uint32_t draw_calls = 0;
+    std::uint32_t virtual_w = 640;
+    std::uint32_t virtual_h = 480;
+    std::size_t linear_free = 0;
+    std::size_t heap_used = 0;
+    std::size_t vram_free = 0;
+    std::uint32_t tex_count = 0;
+    std::size_t tex_used = 0;
+    std::size_t tex_budget = 0;
+    std::uint64_t tex_evictions = 0;
+    std::uint64_t vbo_overflows = 0;
+    bool audio_ready = false;
+    int audio_core = -1;
+    std::size_t se_cache_used = 0;
+    std::uint32_t se_active = 0;
+    bool stream_playing = false;
+    bool stretch_top = false;
+    bool smooth_scaling = true;
+    pocketxp::pal::TouchMouseMode touch_mode = pocketxp::pal::TouchMouseMode::Absolute;
+    bool expanded = true;
+};
+
+struct HudButtonRect {
+    int x = 0;
+    int y = 0;
+    int w = 0;
+    int h = 0;
+    bool contains(int px, int py) const noexcept {
+        return px >= x && px < x + w && py >= y && py < y + h;
+    }
+};
+
+constexpr HudButtonRect kBtnScale{6, 194, 70, 40};
+constexpr HudButtonRect kBtnFilter{81, 194, 70, 40};
+constexpr HudButtonRect kBtnTouch{156, 194, 70, 40};
+constexpr HudButtonRect kBtnHide{231, 194, 40, 40};
+constexpr HudButtonRect kBtnExit{276, 194, 38, 40};
+constexpr int kHudDeckMinY = 192;
+
+class BottomHudRenderer {
+public:
+    static constexpr int kW = 320;
+    static constexpr int kH = 240;
+
+    BottomHudRenderer() : pixels_(static_cast<std::size_t>(kW) * kH * 4U, 0) {}
+
+    const std::uint8_t* data() const noexcept { return pixels_.data(); }
+
+    void render(const HudSnapshot& s) {
+        // Palette: RGBA8888 (clean dark slate + cyan/emerald/amber/crimson accents).
+        const std::uint32_t c_bg = 0x0E1525FFU;
+        const std::uint32_t c_hdr = 0x111E36FFU;
+        const std::uint32_t c_card = 0x18243EFFU;
+        const std::uint32_t c_border = 0x2A3D66FFU;
+        const std::uint32_t c_cyan = 0x38BDF8FFU;
+        const std::uint32_t c_green = 0x34D399FFU;
+        const std::uint32_t c_amber = 0xFBBF24FFU;
+        const std::uint32_t c_red = 0xEF4444FFU;
+        const std::uint32_t c_red_bg = 0x5C1A24FFU;
+        const std::uint32_t c_btn_bg = 0x1E2F52FFU;
+        const std::uint32_t c_btn_border = 0x4A6FA5FFU;
+        const std::uint32_t c_white = 0xF8FAFCFFU;
+        const std::uint32_t c_dim = 0x94A3B8FFU;
+
+        fill_rect(0, 0, kW, kH, c_bg);
+
+        if (!s.expanded) {
+            draw_box(6, 6, kW - 12, 204, c_card, c_border);
+            draw_text(70, 96, "TOUCH TRACKPAD", 1, c_dim);
+            draw_text(42, 112, s.touch_mode == pocketxp::pal::TouchMouseMode::Absolute
+                                   ? "MODE: ABSOLUTE POINTER"
+                                   : "MODE: RELATIVE POINTER",
+                      1, c_cyan);
+            fill_rect(0, 216, kW, 24, c_hdr);
+            fill_rect(0, 216, kW, 2, c_cyan);
+            char bar[64];
+            std::snprintf(bar, sizeof(bar), "FPS %.1f  LIN %.1fM  SEL:HUD",
+                          s.fps, static_cast<double>(s.linear_free) / (1024.0 * 1024.0));
+            draw_text(10, 224, bar, 1, c_white);
+            return;
+        }
+
+        // Header bar.
+        fill_rect(0, 0, kW, 24, c_hdr);
+        fill_rect(0, 22, kW, 2, c_cyan);
+        char title[48];
+        std::snprintf(title, sizeof(title), "POCKETXP %s", pocketxp::kVersionString);
+        draw_text(8, 8, title, 1, c_white);
+        draw_text(276, 8, s.model_short, 1, c_green);
+
+        char slug_line[56];
+        std::string slug_disp = s.game_slug.substr(0, 32);
+        std::snprintf(slug_line, sizeof(slug_line), "GAME: %s", slug_disp.c_str());
+        draw_text(8, 29, slug_line, 1, c_cyan);
+
+        // Card 1: Frame timing.
+        draw_box(6, 42, 150, 44, c_card, c_border);
+        draw_text(12, 48, "FRAME RATE", 1, c_dim);
+        char fps_buf[24];
+        std::snprintf(fps_buf, sizeof(fps_buf), "%.1f", s.fps);
+        draw_text(12, 62, fps_buf, 2, (s.fps >= 45.0) ? c_green : (s.fps >= 25.0 ? c_amber : c_red));
+        char ms_buf[32];
+        std::snprintf(ms_buf, sizeof(ms_buf), "%.1fMS", s.frame_ms);
+        draw_text(98, 60, ms_buf, 1, c_white);
+        char drw_buf[32];
+        std::snprintf(drw_buf, sizeof(drw_buf), "DRW:%u", static_cast<unsigned int>(s.draw_calls));
+        draw_text(98, 72, drw_buf, 1, c_dim);
+
+        // Card 2: Memory.
+        draw_box(164, 42, 150, 44, c_card, c_border);
+        const double lin_mib = static_cast<double>(s.linear_free) / (1024.0 * 1024.0);
+        const double heap_mib = static_cast<double>(s.heap_used) / (1024.0 * 1024.0);
+        const double vram_mib = static_cast<double>(s.vram_free) / (1024.0 * 1024.0);
+        char mem1[36];
+        std::snprintf(mem1, sizeof(mem1), "LIN FREE: %5.1fM", lin_mib);
+        draw_text(170, 49, mem1, 1, (lin_mib >= 12.0) ? c_green : c_amber);
+        char mem2[36];
+        if (heap_looks_sane(s.heap_used)) {
+            std::snprintf(mem2, sizeof(mem2), "HEAP USE: %5.1fM", heap_mib);
+            draw_text(170, 61, mem2, 1, c_white);
+        } else {
+            draw_text(170, 61, "HEAP USE: CORRUPT", 1, c_red);
+        }
+        char mem3[36];
+        std::snprintf(mem3, sizeof(mem3), "VRAM FRE: %5.1fM", vram_mib);
+        draw_text(170, 73, mem3, 1, c_cyan);
+
+        // Card 3: Texture LRU + Audio.
+        draw_box(6, 92, 308, 44, c_card, c_border);
+        char tex_line[64];
+        std::snprintf(tex_line, sizeof(tex_line), "TEX %u  %.1f/%.1fM  EV:%llu  OV:%llu",
+                      static_cast<unsigned int>(s.tex_count),
+                      static_cast<double>(s.tex_used) / (1024.0 * 1024.0),
+                      static_cast<double>(s.tex_budget) / (1024.0 * 1024.0),
+                      static_cast<unsigned long long>(s.tex_evictions),
+                      static_cast<unsigned long long>(s.vbo_overflows));
+        draw_text(12, 100, tex_line, 1, c_white);
+
+        char aud_line[64];
+        std::snprintf(aud_line, sizeof(aud_line), "AUD %s C%d  SE:%uK(%u)  STR:%s",
+                      s.audio_ready ? "OK" : "OFF",
+                      s.audio_core,
+                      static_cast<unsigned int>(s.se_cache_used / 1024U),
+                      static_cast<unsigned int>(s.se_active),
+                      s.stream_playing ? "ON" : "-");
+        draw_text(12, 118, aud_line, 1, s.audio_ready ? c_green : c_amber);
+
+        // Card 4: Mode & shortcuts.
+        draw_box(6, 142, 308, 44, c_card, c_border);
+        char mode_line[64];
+        std::snprintf(mode_line, sizeof(mode_line), "%s | %s | %s | %ux%u",
+                      s.stretch_top ? "FULL" : "FIT",
+                      s.smooth_scaling ? "SMOOTH" : "SHARP",
+                      s.touch_mode == pocketxp::pal::TouchMouseMode::Absolute ? "ABS" : "REL",
+                      static_cast<unsigned int>(s.virtual_w),
+                      static_cast<unsigned int>(s.virtual_h));
+        draw_text(12, 150, mode_line, 1, c_cyan);
+        char frm_line[64];
+        std::snprintf(frm_line, sizeof(frm_line), "F:%llu  L+R+SEL:SCALE  L+R+STA:EXIT",
+                      static_cast<unsigned long long>(s.frame_index));
+        draw_text(12, 168, frm_line, 1, c_dim);
+
+        // Bottom control deck buttons.
+        draw_button(kBtnScale, s.stretch_top ? "FULL" : "FIT", c_btn_bg, c_btn_border, c_white);
+        draw_button(kBtnFilter, s.smooth_scaling ? "SMOOTH" : "SHARP", c_btn_bg, c_btn_border, c_white);
+        draw_button(kBtnTouch,
+                    s.touch_mode == pocketxp::pal::TouchMouseMode::Absolute ? "T:ABS" : "T:REL",
+                    c_btn_bg, c_btn_border, c_white);
+        draw_button(kBtnHide, "HIDE", c_btn_bg, c_btn_border, c_cyan);
+        draw_button(kBtnExit, "EXIT", c_red_bg, c_red, c_white);
+    }
+
+private:
+    void set_px(int x, int y, std::uint32_t rgba) noexcept {
+        if (x < 0 || x >= kW || y < 0 || y >= kH) return;
+        const std::size_t off = (static_cast<std::size_t>(y) * kW + x) * 4U;
+        pixels_[off + 0] = static_cast<std::uint8_t>((rgba >> 24U) & 0xFFU);
+        pixels_[off + 1] = static_cast<std::uint8_t>((rgba >> 16U) & 0xFFU);
+        pixels_[off + 2] = static_cast<std::uint8_t>((rgba >> 8U) & 0xFFU);
+        pixels_[off + 3] = static_cast<std::uint8_t>(rgba & 0xFFU);
+    }
+
+    void fill_rect(int x, int y, int w, int h, std::uint32_t rgba) noexcept {
+        const int x0 = std::max(0, x);
+        const int y0 = std::max(0, y);
+        const int x1 = std::min(kW, x + w);
+        const int y1 = std::min(kH, y + h);
+        for (int py = y0; py < y1; ++py) {
+            for (int px = x0; px < x1; ++px) {
+                set_px(px, py, rgba);
+            }
+        }
+    }
+
+    void draw_box(int x, int y, int w, int h, std::uint32_t fill, std::uint32_t border) noexcept {
+        fill_rect(x, y, w, h, fill);
+        fill_rect(x, y, w, 1, border);
+        fill_rect(x, y + h - 1, w, 1, border);
+        fill_rect(x, y, 1, h, border);
+        fill_rect(x + w - 1, y, 1, h, border);
+    }
+
+    void draw_text(int x, int y, const char* text, int scale, std::uint32_t rgba) noexcept {
+        if (!text || scale <= 0) return;
+        int cx = x;
+        for (const char* p = text; *p; ++p) {
+            const Glyph5x7 g = lookup_glyph5x7(*p);
+            for (int row = 0; row < 7; ++row) {
+                const std::uint8_t bits = g.rows[row];
+                for (int col = 0; col < 5; ++col) {
+                    if ((bits >> (4 - col)) & 1U) {
+                        fill_rect(cx + col * scale, y + row * scale, scale, scale, rgba);
+                    }
+                }
+            }
+            cx += 6 * scale;
+            if (cx >= kW) break;
+        }
+    }
+
+    void draw_button(const HudButtonRect& r,
+                     const char* label,
+                     std::uint32_t bg,
+                     std::uint32_t border,
+                     std::uint32_t fg) noexcept {
+        draw_box(r.x, r.y, r.w, r.h, bg, border);
+        const int text_w = static_cast<int>(std::strlen(label)) * 6 - 1;
+        const int tx = r.x + (r.w - text_w) / 2;
+        const int ty = r.y + (r.h - 7) / 2;
+        draw_text(tx, ty, label, 1, fg);
+    }
+
+    std::vector<std::uint8_t> pixels_;
+};
+
+#endif  // POCKETXP_HAS_RUBY
 
 }  // namespace
 
@@ -141,22 +641,100 @@ int main(int argc, char* argv[]) {
     osSetSpeedupEnable(true);
     gfxInitDefault();
 
-#if defined(POCKETXP_HAS_RUBY) && POCKETXP_HAS_RUBY
-    ::mkdir("sdmc:/3ds/pocketxp", 0755);
-    ::mkdir(kGamesDir, 0755);
-    ::mkdir(kSavesDir, 0755);
+    DeviceLogger logger;
+    logger.open(kLogPath);
 
+    bool is_new_3ds = false;
+    const Result model_res = APT_CheckNew3DS(&is_new_3ds);
+    const char* model_name = R_SUCCEEDED(model_res)
+                                 ? (is_new_3ds ? "New 3DS" : "Old 3DS")
+                                 : "Unknown";
+    const char* model_short = R_SUCCEEDED(model_res)
+                                  ? (is_new_3ds ? "N3DS" : "O3DS")
+                                  : "3DS";
+    (void)model_short;
+
+    const unsigned long long boot_lin_free =
+        static_cast<unsigned long long>(linearSpaceFree());
+    const unsigned long long boot_vram_free =
+        static_cast<unsigned long long>(vramSpaceFree());
+
+    logger.logf("=== PocketXP %s (%s) target=%s build=%s ===",
+                pocketxp::kVersionString,
+                pocketxp::kMilestone,
+                pocketxp::kBuildTarget,
+                pocketxp::kBuildType);
+    logger.logf("model=%s linear_free=%llu (%.2f MiB) vram_free=%llu (%.2f MiB)",
+                model_name,
+                boot_lin_free,
+                static_cast<double>(boot_lin_free) / (1024.0 * 1024.0),
+                boot_vram_free,
+                static_cast<double>(boot_vram_free) / (1024.0 * 1024.0));
+
+#if defined(POCKETXP_HAS_RUBY) && POCKETXP_HAS_RUBY
+    const std::size_t boot_heap_used = query_heap_used_bytes();
+    const struct mallinfo boot_mi = ::mallinfo();
+    logger.logf("ruby_vm=enabled stack_bytes=%u app_mem=%lu heap_cfg=%lu lin_cfg=%lu "
+                "arena=%lu fordblks=%lu heap_used=%lu (0x%lx)",
+                static_cast<unsigned int>(__stacksize__),
+                static_cast<unsigned long>(osGetMemRegionSize(MEMREGION_APPLICATION)),
+                static_cast<unsigned long>(envGetHeapSize()),
+                static_cast<unsigned long>(envGetLinearHeapSize()),
+                static_cast<unsigned long>(static_cast<unsigned int>(boot_mi.arena)),
+                static_cast<unsigned long>(static_cast<unsigned int>(boot_mi.fordblks)),
+                static_cast<unsigned long>(boot_heap_used),
+                static_cast<unsigned long>(boot_heap_used));
+
+    ensure_dir(kBaseDir);
+    ensure_dir(kGamesDir);
+    ensure_dir(kSavesDir);
+
+    const AutorunConfig autorun = load_autorun_config();
     std::string chosen_game;
-    if (file_exists(kBootPxpPath)) {
+    if (autorun.enabled) {
+        logger.logf("autorun=1 max_frames=%llu game=%s screenshot=%s hud=%d stretch=%d smooth=%d",
+                    static_cast<unsigned long long>(autorun.max_frames),
+                    autorun.game_path.c_str(),
+                    autorun.screenshot_path.c_str(),
+                    autorun.hud_expanded ? 1 : 0,
+                    autorun.stretch_top_screen ? 1 : 0,
+                    autorun.smooth_scaling ? 1 : 0);
+        if (file_exists(autorun.game_path.c_str())) {
+            chosen_game = autorun.game_path;
+        } else if (file_exists(kBootPxpPath)) {
+            chosen_game = kBootPxpPath;
+        } else {
+            const auto games = scan_games_dir(kGamesDir);
+            if (!games.empty()) {
+                chosen_game = games.front().path;
+            }
+        }
+        if (chosen_game.empty()) {
+            logger.logf("ERROR: autorun could not locate any game archive");
+            logger.logf("=== POCKETXP_3DS_LIVE_DONE ok=0 frames=0 fps=0.0 linear_free=%llu heap_used=%lu vram_free=%llu tex_count=0 tex_used=0 ===",
+                        static_cast<unsigned long long>(linearSpaceFree()),
+                        static_cast<unsigned long>(query_heap_used_bytes()),
+                        static_cast<unsigned long long>(vramSpaceFree()));
+            gfxExit();
+            return 1;
+        }
+    } else if (file_exists(kBootPxpPath)) {
         chosen_game = kBootPxpPath;
     } else {
         const auto games = scan_games_dir(kGamesDir);
-        chosen_game = run_game_picker(games);
+        chosen_game = run_game_picker(games, model_name, boot_lin_free);
         if (chosen_game.empty()) {
+            logger.logf("picker cancelled by user");
             gfxExit();
             return 0;
         }
     }
+
+    const std::string game_slug = sanitize_game_slug(chosen_game);
+    const std::string game_save_dir = std::string(kSavesDir) + "/" + game_slug;
+    ensure_dir(game_save_dir.c_str());
+    logger.logf("selected_game=%s slug=%s save_dir=%s",
+                chosen_game.c_str(), game_slug.c_str(), game_save_dir.c_str());
 
     // Tear down console framebuffer cleanly before citro3d takes over display outputs.
     gfxExit();
@@ -166,20 +744,211 @@ int main(int argc, char* argv[]) {
     pocketxp::platform3ds::AudioNdsp audio;
     pocketxp::platform3ds::Input3ds input;
 
+    bool hud_expanded = autorun.enabled ? autorun.hud_expanded : true;
+    bool hud_dirty = true;
+    bool user_exit_requested = false;
+    u32 prev_held = 0;
+    u64 last_frame_tick_ms = osGetTime();
+    double smoothed_fps = 0.0;
+    double last_frame_ms = 0.0;
+    BottomHudRenderer hud_renderer;
+
+    gfx.set_stretch_top_screen(autorun.enabled ? autorun.stretch_top_screen : false);
+    gfx.set_smooth_scaling(autorun.enabled ? autorun.smooth_scaling : true);
+
+    pocketxp::ruby::EngineRuntime* engine_ptr = nullptr;
+    auto push_hud = [&](std::uint64_t frame_idx) {
+        const auto m = gfx.metrics();
+        HudSnapshot snap;
+        snap.model_short = model_short;
+        snap.game_slug = game_slug;
+        snap.frame_index = frame_idx;
+        snap.fps = smoothed_fps;
+        snap.frame_ms = last_frame_ms;
+        snap.draw_calls = m.draw_calls;
+        if (engine_ptr && engine_ptr->is_initialized()) {
+            snap.virtual_w = engine_ptr->graphics_context().width();
+            snap.virtual_h = engine_ptr->graphics_context().height();
+        }
+        snap.linear_free = static_cast<std::size_t>(linearSpaceFree());
+        snap.heap_used = query_heap_used_bytes();
+        snap.vram_free = static_cast<std::size_t>(vramSpaceFree());
+        snap.tex_count = m.texture_count;
+        snap.tex_used = m.texture_bytes_used;
+        snap.tex_budget = m.texture_bytes_budget;
+        snap.tex_evictions = m.texture_evictions;
+        snap.vbo_overflows = gfx.vbo_overflow_count();
+        snap.audio_ready = audio.is_hardware_ready();
+        snap.audio_core = audio.worker_core_id();
+        snap.se_cache_used = audio.se_cache_bytes_used();
+        snap.se_active = audio.active_se_voices();
+        snap.stream_playing = audio.any_stream_playing();
+        snap.stretch_top = gfx.stretch_top_screen();
+        snap.smooth_scaling = gfx.smooth_scaling();
+        snap.touch_mode = input.touch_mouse_mode();
+        snap.expanded = hud_expanded;
+        hud_renderer.render(snap);
+        gfx.set_bottom_hud_rgba(hud_renderer.data(),
+                                BottomHudRenderer::kW,
+                                BottomHudRenderer::kH);
+        hud_dirty = false;
+    };
+
+    auto log_telemetry = [&](const char* tag, std::uint64_t frame_idx) {
+        const auto m = gfx.metrics();
+        const unsigned long long lin_free = static_cast<unsigned long long>(linearSpaceFree());
+        const unsigned long long vram_free = static_cast<unsigned long long>(vramSpaceFree());
+        const struct mallinfo cur_mi = ::mallinfo();
+        const std::size_t heap_used = static_cast<std::size_t>(static_cast<unsigned int>(cur_mi.uordblks));
+        const std::size_t heap_arena = static_cast<std::size_t>(static_cast<unsigned int>(cur_mi.arena));
+        const std::size_t heap_free = static_cast<std::size_t>(static_cast<unsigned int>(cur_mi.fordblks));
+        logger.logf("%s f=%llu fps=%.2f ms=%.2f draws=%u lin_free=%llu (%.2fM) "
+                    "heap=%lu/%lu free=%lu (0x%lx%s) vram_free=%llu (%.2fM) "
+                    "tex=%u %.2f/%.2fM ev=%llu vbo_ovf=%llu "
+                    "aud=%d c=%d se=%luK(%u) str=%d",
+                    tag,
+                    static_cast<unsigned long long>(frame_idx),
+                    smoothed_fps,
+                    last_frame_ms,
+                    static_cast<unsigned int>(m.draw_calls),
+                    lin_free,
+                    static_cast<double>(lin_free) / (1024.0 * 1024.0),
+                    static_cast<unsigned long>(heap_used),
+                    static_cast<unsigned long>(heap_arena),
+                    static_cast<unsigned long>(heap_free),
+                    static_cast<unsigned long>(heap_used),
+                    heap_looks_sane(heap_used) ? "" : " CORRUPT!",
+                    vram_free,
+                    static_cast<double>(vram_free) / (1024.0 * 1024.0),
+                    static_cast<unsigned int>(m.texture_count),
+                    static_cast<double>(m.texture_bytes_used) / (1024.0 * 1024.0),
+                    static_cast<double>(m.texture_bytes_budget) / (1024.0 * 1024.0),
+                    static_cast<unsigned long long>(m.texture_evictions),
+                    static_cast<unsigned long long>(gfx.vbo_overflow_count()),
+                    audio.is_hardware_ready() ? 1 : 0,
+                    audio.worker_core_id(),
+                    static_cast<unsigned long>(audio.se_cache_bytes_used() / 1024U),
+                    static_cast<unsigned int>(audio.active_se_voices()),
+                    audio.any_stream_playing() ? 1 : 0);
+    };
+
     pocketxp::ruby::EngineOptions opts;
     opts.game_path = chosen_game;
-    opts.save_dir = kSavesDir;
+    opts.save_dir = game_save_dir;
     opts.argv0 = "pocketxp";
-    opts.on_frame = [](std::uint64_t) {
+    if (autorun.enabled) {
+        opts.max_frames = autorun.max_frames;
+    }
+    opts.on_log = [&logger](const std::string& msg) {
+        logger.log_line(msg);
+    };
+    opts.on_frame = [&](std::uint64_t frame_idx) {
+        const u64 now_ms = osGetTime();
+        if (frame_idx > 0 && now_ms > last_frame_tick_ms) {
+            last_frame_ms = static_cast<double>(now_ms - last_frame_tick_ms);
+            const double inst_fps = 1000.0 / last_frame_ms;
+            smoothed_fps = (smoothed_fps <= 0.0) ? inst_fps : (smoothed_fps * 0.85 + inst_fps * 0.15);
+        }
+        last_frame_tick_ms = now_ms;
+
         if (!aptMainLoop()) {
-            std::exit(0);
+            user_exit_requested = true;
+            if (engine_ptr) {
+                engine_ptr->options().max_frames = std::max<std::uint64_t>(1, frame_idx);
+            }
+            return;
+        }
+
+        hidScanInput();
+        const u32 held = hidKeysHeld();
+        const u32 down = held & ~prev_held;
+        prev_held = held;
+
+        // Hardware shortcut combos.
+        if ((held & KEY_L) && (held & KEY_R) && (down & KEY_START)) {
+            logger.logf("hotkey L+R+START -> clean exit requested at frame %llu",
+                        static_cast<unsigned long long>(frame_idx));
+            user_exit_requested = true;
+            if (engine_ptr) {
+                engine_ptr->options().max_frames = std::max<std::uint64_t>(1, frame_idx);
+            }
+            return;
+        }
+        if ((held & KEY_L) && (held & KEY_R) && (down & KEY_SELECT)) {
+            gfx.set_stretch_top_screen(!gfx.stretch_top_screen());
+            logger.logf("hotkey L+R+SELECT -> scaling=%s",
+                        gfx.stretch_top_screen() ? "Full" : "Aspect-Fit");
+            hud_dirty = true;
+        } else if (!(held & (KEY_L | KEY_R)) && (down & KEY_SELECT)) {
+            hud_expanded = !hud_expanded;
+            input.set_touch_blocked_rect(hud_expanded, 0, kHudDeckMinY, 320, 240 - kHudDeckMinY);
+            logger.logf("hotkey SELECT -> hud=%s", hud_expanded ? "expanded" : "collapsed");
+            hud_dirty = true;
+        }
+
+        // Bottom-screen control deck touch hit-testing.
+        if (hud_expanded && (down & KEY_TOUCH)) {
+            touchPosition tp{};
+            hidTouchRead(&tp);
+            const int tx = static_cast<int>(tp.px);
+            const int ty = static_cast<int>(tp.py);
+            if (kBtnScale.contains(tx, ty)) {
+                gfx.set_stretch_top_screen(!gfx.stretch_top_screen());
+                logger.logf("hud_btn -> scaling=%s", gfx.stretch_top_screen() ? "Full" : "Aspect-Fit");
+                hud_dirty = true;
+            } else if (kBtnFilter.contains(tx, ty)) {
+                gfx.set_smooth_scaling(!gfx.smooth_scaling());
+                logger.logf("hud_btn -> filter=%s", gfx.smooth_scaling() ? "Smooth" : "Sharp");
+                hud_dirty = true;
+            } else if (kBtnTouch.contains(tx, ty)) {
+                const auto next_mode =
+                    (input.touch_mouse_mode() == pocketxp::pal::TouchMouseMode::Absolute)
+                        ? pocketxp::pal::TouchMouseMode::Relative
+                        : pocketxp::pal::TouchMouseMode::Absolute;
+                input.set_touch_mouse_mode(next_mode);
+                logger.logf("hud_btn -> touch=%s",
+                            next_mode == pocketxp::pal::TouchMouseMode::Absolute ? "Absolute" : "Relative");
+                hud_dirty = true;
+            } else if (kBtnHide.contains(tx, ty)) {
+                hud_expanded = false;
+                input.set_touch_blocked_rect(false, 0, 0, 0, 0);
+                logger.logf("hud_btn -> hud=collapsed");
+                hud_dirty = true;
+            } else if (kBtnExit.contains(tx, ty)) {
+                logger.logf("hud_btn -> EXIT requested at frame %llu",
+                            static_cast<unsigned long long>(frame_idx));
+                user_exit_requested = true;
+                if (engine_ptr) {
+                    engine_ptr->options().max_frames = std::max<std::uint64_t>(1, frame_idx);
+                }
+                return;
+            }
+        }
+
+        if (hud_dirty || frame_idx == 0 || (frame_idx % 15ULL) == 0ULL) {
+            push_hud(frame_idx);
+        }
+        if (frame_idx == 1 || (frame_idx > 0 && (frame_idx % 60ULL) == 0ULL)) {
+            log_telemetry("telemetry", frame_idx);
         }
     };
 
     pocketxp::ruby::CRubyVm vm;
     pocketxp::ruby::EngineRuntime engine(gfx, audio, input, std::move(opts));
+    engine_ptr = &engine;
+
+    logger.logf("initializing engine (shbin=%u bytes)...", static_cast<unsigned int>(kSprite2dShbin_size));
     std::string err;
     if (!engine.init(vm, &err)) {
+        logger.logf("ERROR: EngineRuntime::init failed: %s", err.c_str());
+        if (autorun.enabled) {
+            logger.logf("=== POCKETXP_3DS_LIVE_DONE ok=0 frames=0 fps=0.0 linear_free=%llu heap_used=%lu vram_free=%llu tex_count=0 tex_used=0 ===",
+                        static_cast<unsigned long long>(linearSpaceFree()),
+                        static_cast<unsigned long>(query_heap_used_bytes()),
+                        static_cast<unsigned long long>(vramSpaceFree()));
+            gfxExit();
+            return 1;
+        }
         gfxExit();
         gfxInitDefault();
         consoleInit(GFX_TOP, nullptr);
@@ -195,8 +964,71 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    input.set_touch_blocked_rect(hud_expanded, 0, kHudDeckMinY, 320, 240 - kHudDeckMinY);
+    logger.logf("init_ok title='%s' vres=%ux%u tex_budget=%.2fM audio_hw=%d audio_core=%d se_budget=%.2fM",
+                engine.window_title().c_str(),
+                static_cast<unsigned int>(engine.graphics_context().width()),
+                static_cast<unsigned int>(engine.graphics_context().height()),
+                static_cast<double>(gfx.texture_budget_bytes()) / (1024.0 * 1024.0),
+                audio.is_hardware_ready() ? 1 : 0,
+                audio.worker_core_id(),
+                static_cast<double>(audio.se_cache_budget_bytes()) / (1024.0 * 1024.0));
+    log_telemetry("post_init", 0);
+    push_hud(0);
+
     const auto run = engine.boot_and_run_scripts();
+    const std::uint64_t final_frames = engine.frame_index();
+    const auto final_m = gfx.metrics();
+    const unsigned long long final_lin = static_cast<unsigned long long>(linearSpaceFree());
+    const unsigned long long final_vram = static_cast<unsigned long long>(vramSpaceFree());
+    const std::size_t final_heap = query_heap_used_bytes();
+    log_telemetry("post_run", final_frames);
+
+    if (!run.ok) {
+        logger.logf("RUBY_ERROR class=%s message=%s scripts_exec=%lu scripts_rw=%lu",
+                    run.error_class.c_str(),
+                    run.error_message.c_str(),
+                    static_cast<unsigned long>(run.scripts_executed),
+                    static_cast<unsigned long>(run.scripts_rewritten));
+        for (std::size_t i = 0; i < run.backtrace.size() && i < 32; ++i) {
+            logger.logf("  bt[%lu]: %s", static_cast<unsigned long>(i), run.backtrace[i].c_str());
+        }
+    } else {
+        logger.logf("run_ok scripts_exec=%lu scripts_rw=%lu max_frames_reached=%d user_exit=%d",
+                    static_cast<unsigned long>(run.scripts_executed),
+                    static_cast<unsigned long>(run.scripts_rewritten),
+                    run.max_frames_reached ? 1 : 0,
+                    user_exit_requested ? 1 : 0);
+    }
+
+    if (autorun.enabled && !autorun.screenshot_path.empty()) {
+        std::string ss_err;
+        if (engine.save_screenshot(autorun.screenshot_path, &ss_err)) {
+            logger.logf("screenshot_saved path=%s bytes=%llu",
+                        autorun.screenshot_path.c_str(),
+                        file_size_bytes(autorun.screenshot_path));
+        } else {
+            logger.logf("screenshot_failed path=%s err=%s",
+                        autorun.screenshot_path.c_str(), ss_err.c_str());
+        }
+    }
+
     engine.shutdown();
+    engine_ptr = nullptr;
+
+    if (autorun.enabled) {
+        logger.logf("=== POCKETXP_3DS_LIVE_DONE ok=%d frames=%llu fps=%.2f linear_free=%llu heap_used=%lu vram_free=%llu tex_count=%u tex_used=%lu ===",
+                    run.ok ? 1 : 0,
+                    static_cast<unsigned long long>(final_frames),
+                    smoothed_fps,
+                    final_lin,
+                    static_cast<unsigned long>(final_heap),
+                    final_vram,
+                    static_cast<unsigned int>(final_m.texture_count),
+                    static_cast<unsigned long>(final_m.texture_bytes_used));
+        gfxExit();
+        return run.ok ? 0 : 1;
+    }
 
     if (!run.ok) {
         gfxExit();
@@ -204,10 +1036,10 @@ int main(int argc, char* argv[]) {
         consoleInit(GFX_TOP, nullptr);
         std::printf("Ruby Error (%s):\n%s\n\n",
                     run.error_class.c_str(), run.error_message.c_str());
-        for (std::size_t i = 0; i < run.backtrace.size() && i < 8; ++i) {
+        for (std::size_t i = 0; i < run.backtrace.size() && i < 10; ++i) {
             std::printf("  %s\n", run.backtrace[i].c_str());
         }
-        std::printf("\nPress START to exit.\n");
+        std::printf("\nLog saved to %s\nPress START to exit.\n", kLogPath);
         while (aptMainLoop()) {
             hidScanInput();
             if (hidKeysDown() & KEY_START) break;
@@ -215,25 +1047,16 @@ int main(int argc, char* argv[]) {
             gfxSwapBuffers();
             gspWaitForVBlank();
         }
-        gfxExit();
-        return 1;
     }
 
     gfxExit();
-    return 0;
+    return run.ok ? 0 : 1;
 #else
     consoleInit(GFX_TOP, nullptr);
 
-    bool is_new_3ds = false;
-    const Result model_res = APT_CheckNew3DS(&is_new_3ds);
-    const char* model_name = R_SUCCEEDED(model_res)
-                                 ? (is_new_3ds ? "New 3DS" : "Old 3DS")
-                                 : "Unknown";
-
-    const unsigned long long linear_free_bytes =
-        static_cast<unsigned long long>(linearSpaceFree());
+    logger.logf("ruby_vm=disabled (POCKETXP_HAS_RUBY=0)");
     const double linear_free_mib =
-        static_cast<double>(linear_free_bytes) / (1024.0 * 1024.0);
+        static_cast<double>(boot_lin_free) / (1024.0 * 1024.0);
 
     std::printf("========================================\n");
     std::printf("  %s %s (%s)\n",
@@ -247,7 +1070,7 @@ int main(int argc, char* argv[]) {
     std::printf("Model       : %s\n", model_name);
     std::printf("Ruby VM     : Disabled (POCKETXP_HAS_RUBY=0)\n");
     std::printf("Linear Free : %llu bytes (%.2f MiB)\n",
-                linear_free_bytes,
+                boot_lin_free,
                 linear_free_mib);
     std::printf("\nPress START to exit.\n");
 

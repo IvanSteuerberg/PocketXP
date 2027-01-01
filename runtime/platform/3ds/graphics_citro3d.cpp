@@ -13,7 +13,10 @@ namespace pocketxp::platform::n3ds {
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
-constexpr std::size_t kVboVertexCapacity = 12288;  // 2048 quads per frame (~432 KB linear RAM)
+constexpr std::size_t kVboVertexCapacity = 18432;  // 3072 quads per frame (~811 KB linear RAM)
+constexpr std::size_t kLinearHeadroomFloorBytes = 4ULL * 1024ULL * 1024ULL;
+constexpr std::uint16_t kHudTexPotW = 512;
+constexpr std::uint16_t kHudTexPotH = 256;
 constexpr u32 kDisplayTransferFlags =
     GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) |
     GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) |
@@ -58,7 +61,13 @@ bool GraphicsCitro3DBackend::init(std::uint32_t virtual_width, std::uint32_t vir
     if (budget_bytes_ == 0) {
         bool is_new3ds = false;
         APT_CheckNew3DS(&is_new3ds);
-        budget_bytes_ = is_new3ds ? kDefaultNew3DSBudgetBytes : kDefaultOld3DSBudgetBytes;
+        const std::size_t target =
+            is_new3ds ? kDefaultNew3DSBudgetBytes : kDefaultOld3DSBudgetBytes;
+        const std::size_t lin_free = static_cast<std::size_t>(linearSpaceFree());
+        const std::size_t max_safe =
+            (lin_free > kLinearHeadroomFloorBytes) ? (lin_free - kLinearHeadroomFloorBytes)
+                                                   : (lin_free / 2);
+        budget_bytes_ = std::min(target, max_safe);
     }
     metrics_.texture_bytes_budget = budget_bytes_;
 
@@ -78,6 +87,20 @@ bool GraphicsCitro3DBackend::init(std::uint32_t virtual_width, std::uint32_t vir
 
     Mtx_OrthoTilt(&top_proj_, 0.0f, static_cast<float>(kTopScreenWidth),
                   static_cast<float>(kTopScreenHeight), 0.0f, -1.0f, 1.0f, true);
+    Mtx_OrthoTilt(&bot_proj_, 0.0f, static_cast<float>(kBottomScreenWidth),
+                  static_cast<float>(kBottomScreenHeight), 0.0f, -1.0f, 1.0f, true);
+
+    if (C3D_TexInit(&hud_tex_, kHudTexPotW, kHudTexPotH, GPU_RGBA5551)) {
+        C3D_TexSetFilter(&hud_tex_, GPU_NEAREST, GPU_NEAREST);
+        C3D_TexSetWrap(&hud_tex_, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+        std::memset(hud_tex_.data, 0,
+                    rgss::pica::calc_texture_bytes(kHudTexPotW, kHudTexPotH,
+                                                   pal::PixelFormat::RGBA5551));
+        GSPGPU_FlushDataCache(hud_tex_.data,
+                              rgss::pica::calc_texture_bytes(kHudTexPotW, kHudTexPotH,
+                                                             pal::PixelFormat::RGBA5551));
+        has_hud_tex_ = true;
+    }
 
     if (!allocate_offscreen_targets(virtual_width, virtual_height)) {
         shutdown();
@@ -156,9 +179,10 @@ bool GraphicsCitro3DBackend::allocate_offscreen_targets(std::uint32_t virtual_w,
         return false;
     }
 
-    // Bottom=0, top=pot_h keeps row 0 at the top of scene_tex_ so scissor & readback align.
-    Mtx_Ortho(&scene_proj_, 0.0f, static_cast<float>(scene_pot_w_), 0.0f,
-              static_cast<float>(scene_pot_h_), -1.0f, 1.0f, true);
+    // Top=0, bottom=pot_h places row 0 at the top of scene_tex_ (matching RGSS1 & PNG readback).
+    // PICA200 texture sampling has v=1 at row 0, so draw quads invert V accordingly.
+    Mtx_Ortho(&scene_proj_, 0.0f, static_cast<float>(scene_pot_w_),
+              static_cast<float>(scene_pot_h_), 0.0f, -1.0f, 1.0f, true);
     viewport_ = pal::ViewportRect{0, 0, static_cast<std::int32_t>(virtual_w_),
                                   static_cast<std::int32_t>(virtual_h_)};
     scissor_rect_ = viewport_;
@@ -185,7 +209,25 @@ void GraphicsCitro3DBackend::release_offscreen_targets() noexcept {
     }
 }
 
+void GraphicsCitro3DBackend::flush_pending_deletes() noexcept {
+    if (pending_deletes_.empty()) return;
+    for (C3D_Tex& tex : pending_deletes_) {
+        if (tex.data) {
+            C3D_TexDelete(&tex);
+        }
+    }
+    pending_deletes_.clear();
+}
+
+std::size_t GraphicsCitro3DBackend::pending_delete_count() const noexcept {
+    return pending_deletes_.size();
+}
+
 void GraphicsCitro3DBackend::shutdown() {
+    if (initialized_) {
+        C3D_FrameSync();
+    }
+    flush_pending_deletes();
     for (auto& kv : textures_) {
         C3D_TexDelete(&kv.second.tex);
     }
@@ -194,6 +236,12 @@ void GraphicsCitro3DBackend::shutdown() {
     metrics_.texture_count = 0;
     metrics_.texture_bytes_used = 0;
 
+    if (has_hud_tex_) {
+        C3D_TexDelete(&hud_tex_);
+        std::memset(&hud_tex_, 0, sizeof(hud_tex_));
+        has_hud_tex_ = false;
+        hud_uploaded_ = false;
+    }
     if (vbo_) {
         linearFree(vbo_);
         vbo_ = nullptr;
@@ -218,32 +266,73 @@ void GraphicsCitro3DBackend::shutdown() {
         C3D_Fini();
         initialized_ = false;
     }
+    in_frame_ = false;
 }
 
 void GraphicsCitro3DBackend::set_virtual_resolution(std::uint32_t width, std::uint32_t height) {
     if (!initialized_ || width == 0 || height == 0) return;
     if (width == virtual_w_ && height == virtual_h_) return;
     C3D_FrameSync();
+    flush_pending_deletes();
     allocate_offscreen_targets(width, height);
 }
 
 void GraphicsCitro3DBackend::touch_lru(std::uint64_t id, TextureEntry& entry) {
+    entry.last_used_frame = render_epoch_;
     lru_.erase(entry.lru_it);
     lru_.push_front(id);
     entry.lru_it = lru_.begin();
 }
 
-void GraphicsCitro3DBackend::evict_for_bytes(std::size_t incoming_bytes) {
-    if (budget_bytes_ == 0) return;
-    while (!lru_.empty() && metrics_.texture_bytes_used + incoming_bytes > budget_bytes_) {
-        const std::uint64_t oldest_id = lru_.back();
-        lru_.pop_back();
-        auto it = textures_.find(oldest_id);
+void GraphicsCitro3DBackend::evict_for_bytes(std::size_t incoming_bytes, bool force_one) {
+    if (!in_frame_) {
+        C3D_FrameSync();
+        flush_pending_deletes();
+    }
+    bool forced_done = !force_one;
+    auto should_continue = [&]() -> bool {
+        if (lru_.empty()) return false;
+        if (!forced_done) return true;
+        if (budget_bytes_ > 0 && metrics_.texture_bytes_used + incoming_bytes > budget_bytes_) {
+            return true;
+        }
+        const std::size_t lin_free = static_cast<std::size_t>(linearSpaceFree());
+        if (lin_free < incoming_bytes + kLinearHeadroomFloorBytes) {
+            return true;
+        }
+        return false;
+    };
+
+    while (should_continue()) {
+        // Prefer evicting textures not touched in the current render epoch.
+        auto victim_lru = lru_.end();
+        for (auto rit = lru_.rbegin(); rit != lru_.rend(); ++rit) {
+            auto it = textures_.find(*rit);
+            if (it != textures_.end() && it->second.last_used_frame < render_epoch_) {
+                victim_lru = std::next(rit).base();
+                break;
+            }
+        }
+        if (victim_lru == lru_.end()) {
+            victim_lru = std::prev(lru_.end());
+        }
+        const std::uint64_t victim_id = *victim_lru;
+        lru_.erase(victim_lru);
+        auto it = textures_.find(victim_id);
         if (it != textures_.end()) {
-            metrics_.texture_bytes_used -= it->second.byte_size;
-            C3D_TexDelete(&it->second.tex);
+            metrics_.texture_bytes_used = (it->second.byte_size <= metrics_.texture_bytes_used)
+                                              ? (metrics_.texture_bytes_used - it->second.byte_size)
+                                              : 0;
+            if (in_frame_) {
+                pending_deletes_.push_back(it->second.tex);
+            } else {
+                C3D_TexDelete(&it->second.tex);
+            }
             textures_.erase(it);
             ++metrics_.texture_evictions;
+            forced_done = true;
+        } else if (!forced_done) {
+            forced_done = true;
         }
     }
     metrics_.texture_count = static_cast<std::uint32_t>(textures_.size());
@@ -261,6 +350,14 @@ pal::TextureHandle GraphicsCitro3DBackend::create_texture(const pal::BitmapDesc&
     const std::uint16_t h_pot = rgss::pica::next_pica_pot(desc.height);
     const std::size_t tex_bytes = rgss::pica::calc_texture_bytes(w_pot, h_pot, desc.format);
 
+    if (initial_data && data_size > 0 && !desc.pre_swizzled) {
+        const std::size_t min_rgba =
+            static_cast<std::size_t>(desc.width) * static_cast<std::size_t>(desc.height) * 4U;
+        if (data_size < min_rgba) {
+            return {};
+        }
+    }
+
     evict_for_bytes(tex_bytes);
 
     TextureEntry entry;
@@ -270,10 +367,18 @@ pal::TextureHandle GraphicsCitro3DBackend::create_texture(const pal::BitmapDesc&
     entry.pot_h = h_pot;
     entry.format = desc.format;
     entry.byte_size = tex_bytes;
+    entry.last_used_frame = render_epoch_;
 
     // C3D_TexInit allocates in linearAlloc FCRAM (never depleting the 6 MB VRAM pool).
     if (!C3D_TexInit(&entry.tex, w_pot, h_pot, to_gpu_texcolor(desc.format))) {
-        return {};
+        evict_for_bytes(tex_bytes, true);
+        if (!in_frame_) {
+            C3D_FrameSync();
+            flush_pending_deletes();
+        }
+        if (!C3D_TexInit(&entry.tex, w_pot, h_pot, to_gpu_texcolor(desc.format))) {
+            return {};
+        }
     }
     C3D_TexSetFilter(&entry.tex, GPU_NEAREST, GPU_NEAREST);
     C3D_TexSetWrap(&entry.tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
@@ -282,6 +387,10 @@ pal::TextureHandle GraphicsCitro3DBackend::create_texture(const pal::BitmapDesc&
         if (desc.pre_swizzled) {
             const std::size_t copy_bytes = std::min(tex_bytes, data_size);
             std::memcpy(entry.tex.data, initial_data, copy_bytes);
+            if (copy_bytes < tex_bytes) {
+                std::memset(static_cast<std::uint8_t*>(entry.tex.data) + copy_bytes, 0,
+                            tex_bytes - copy_bytes);
+            }
         } else {
             std::memset(entry.tex.data, 0, tex_bytes);
             const std::uint32_t row_stride = desc.width * 4U;
@@ -355,8 +464,18 @@ void GraphicsCitro3DBackend::destroy_texture(pal::TextureHandle handle) {
     auto it = textures_.find(handle.id);
     if (it != textures_.end()) {
         lru_.erase(it->second.lru_it);
-        metrics_.texture_bytes_used -= it->second.byte_size;
-        C3D_TexDelete(&it->second.tex);
+        metrics_.texture_bytes_used = (it->second.byte_size <= metrics_.texture_bytes_used)
+                                          ? (metrics_.texture_bytes_used - it->second.byte_size)
+                                          : 0;
+        if (in_frame_) {
+            pending_deletes_.push_back(it->second.tex);
+        } else if (initialized_) {
+            C3D_FrameSync();
+            flush_pending_deletes();
+            C3D_TexDelete(&it->second.tex);
+        } else {
+            C3D_TexDelete(&it->second.tex);
+        }
         textures_.erase(it);
         metrics_.texture_count = static_cast<std::uint32_t>(textures_.size());
     }
@@ -368,11 +487,16 @@ void GraphicsCitro3DBackend::begin_frame() {
     metrics_.draw_calls = 0;
     in_frame_ = C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
     if (!in_frame_) return;
+    ++render_epoch_;
+    flush_pending_deletes();
 
     C3D_RenderTargetClear(scene_target_, C3D_CLEAR_COLOR, 0x000000FFU, 0);
     C3D_FrameDrawOn(scene_target_);
     C3D_SetViewport(0, 0, scene_pot_w_, scene_pot_h_);
     C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+    if (dvlb_) {
+        C3D_BindProgram(&program_);
+    }
     if (proj_loc_ >= 0) {
         C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, proj_loc_, &scene_proj_);
     }
@@ -524,7 +648,11 @@ void GraphicsCitro3DBackend::configure_tev_for_cmd(const pal::SpriteDrawCmd& cmd
 }
 
 void GraphicsCitro3DBackend::emit_quad_vertices(const Vertex2D verts[6]) {
+    if (!dvlb_) {
+        return;
+    }
     if (!vbo_ || vbo_cursor_ + 6 > vbo_capacity_) {
+        ++vbo_overflows_;
         C3D_ImmDrawBegin(GPU_TRIANGLES);
         for (int i = 0; i < 6; ++i) {
             C3D_ImmSendAttrib(verts[i].x, verts[i].y, verts[i].z, 1.0f);
@@ -550,12 +678,19 @@ void GraphicsCitro3DBackend::set_scissor(bool enabled, const pal::ViewportRect& 
     scissor_rect_ = rect;
     if (!in_frame_) return;
     if (enabled) {
-        const u32 l = static_cast<u32>(std::clamp<std::int32_t>(rect.x, 0, scene_pot_w_));
-        const u32 t = static_cast<u32>(std::clamp<std::int32_t>(rect.y, 0, scene_pot_h_));
-        const u32 r =
-            static_cast<u32>(std::clamp<std::int32_t>(rect.x + rect.width, 0, scene_pot_w_));
-        const u32 b =
-            static_cast<u32>(std::clamp<std::int32_t>(rect.y + rect.height, 0, scene_pot_h_));
+        const std::int32_t x0 = std::clamp<std::int32_t>(rect.x, 0, scene_pot_w_);
+        const std::int32_t x1 = std::clamp<std::int32_t>(rect.x + rect.width, 0, scene_pot_w_);
+        const std::int32_t y0 = std::clamp<std::int32_t>(rect.y, 0, scene_pot_h_);
+        const std::int32_t y1 = std::clamp<std::int32_t>(rect.y + rect.height, 0, scene_pot_h_);
+        if (x1 <= x0 || y1 <= y0) {
+            C3D_SetScissor(GPU_SCISSOR_NORMAL, 0, 0, 1, 1);
+            return;
+        }
+        // Convert top-down virtual coords into PICA200 bottom-origin scissor coords.
+        const u32 l = static_cast<u32>(x0);
+        const u32 r = static_cast<u32>(x1);
+        const u32 t = static_cast<u32>(scene_pot_h_ - y1);
+        const u32 b = static_cast<u32>(scene_pot_h_ - y0);
         C3D_SetScissor(GPU_SCISSOR_NORMAL, l, t, r, b);
     } else {
         C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
@@ -580,8 +715,9 @@ void GraphicsCitro3DBackend::draw_quad(const pal::SpriteDrawCmd& cmd) {
 
     float u0 = cmd.src_x / static_cast<float>(entry.pot_w);
     float u1 = (cmd.src_x + cmd.src_w) / static_cast<float>(entry.pot_w);
-    const float v0 = cmd.src_y / static_cast<float>(entry.pot_h);
-    const float v1 = (cmd.src_y + cmd.src_h) / static_cast<float>(entry.pot_h);
+    // PICA200 textures have v=1 at memory row 0 (top of top-down PNG / TEX_PICA).
+    const float v0 = 1.0f - (cmd.src_y / static_cast<float>(entry.pot_h));
+    const float v1 = 1.0f - ((cmd.src_y + cmd.src_h) / static_cast<float>(entry.pot_h));
     if (cmd.mirror) {
         std::swap(u0, u1);
     }
@@ -620,16 +756,23 @@ void GraphicsCitro3DBackend::draw_quad(const pal::SpriteDrawCmd& cmd) {
 }
 
 void GraphicsCitro3DBackend::freeze_screen() {
-    if (!initialized_ || !scene_tex_.data || !freeze_target_) return;
+    if (!initialized_ || in_frame_ || !scene_tex_.data || !freeze_target_) return;
     C3D_FrameSync();
+    flush_pending_deletes();
+    vbo_cursor_ = 0;
     if (!C3D_FrameBegin(C3D_FRAME_SYNCDRAW)) return;
 
     C3D_FrameDrawOn(freeze_target_);
     C3D_SetViewport(0, 0, scene_pot_w_, scene_pot_h_);
     C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+    if (dvlb_) {
+        C3D_BindProgram(&program_);
+    }
     if (proj_loc_ >= 0) {
         C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, proj_loc_, &scene_proj_);
     }
+    C3D_SetAttrInfo(&attr_info_);
+    C3D_SetBufInfo(&buf_info_);
     C3D_TexBind(0, &scene_tex_);
     reset_tev_passthrough();
     C3D_TexEnv* s0 = C3D_GetTexEnv(0);
@@ -638,14 +781,15 @@ void GraphicsCitro3DBackend::freeze_screen() {
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
 
     const float u1 = static_cast<float>(virtual_w_) / static_cast<float>(scene_pot_w_);
-    const float v1 = static_cast<float>(virtual_h_) / static_cast<float>(scene_pot_h_);
+    const float v0 = 1.0f;
+    const float v1 = 1.0f - static_cast<float>(virtual_h_) / static_cast<float>(scene_pot_h_);
     const float w = static_cast<float>(virtual_w_);
     const float h = static_cast<float>(virtual_h_);
     const Vertex2D quad[6] = {
-        {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f},
-        {w, 0.0f, 0.0f, u1, 0.0f, u1, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f, v0, 0.0f, v0, 1.0f, 1.0f, 1.0f, 1.0f},
+        {w, 0.0f, 0.0f, u1, v0, u1, v0, 1.0f, 1.0f, 1.0f, 1.0f},
         {w, h, 0.0f, u1, v1, u1, v1, 1.0f, 1.0f, 1.0f, 1.0f},
-        {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f, v0, 0.0f, v0, 1.0f, 1.0f, 1.0f, 1.0f},
         {w, h, 0.0f, u1, v1, u1, v1, 1.0f, 1.0f, 1.0f, 1.0f},
         {0.0f, h, 0.0f, 0.0f, v1, 0.0f, v1, 1.0f, 1.0f, 1.0f, 1.0f},
     };
@@ -666,13 +810,14 @@ void GraphicsCitro3DBackend::draw_transition(pal::TextureHandle mask_texture,
     reset_tev_passthrough();
 
     float mu1 = 1.0f;
-    float mv1 = 1.0f;
+    float mv0 = 1.0f;
+    float mv1 = 0.0f;
     auto it = mask_texture.valid() ? textures_.find(mask_texture.id) : textures_.end();
     if (it != textures_.end()) {
         touch_lru(mask_texture.id, it->second);
         C3D_TexBind(1, &it->second.tex);
         mu1 = static_cast<float>(it->second.logical_w) / static_cast<float>(it->second.pot_w);
-        mv1 = static_cast<float>(it->second.logical_h) / static_cast<float>(it->second.pot_h);
+        mv1 = 1.0f - static_cast<float>(it->second.logical_h) / static_cast<float>(it->second.pot_h);
         // Output frozen RGB with alpha = clamp((lum_mask - p) / v, 0, 1) blended over live scene.
         C3D_TexEnv* s0 = C3D_GetTexEnv(0);
         C3D_TexEnvSrc(s0, C3D_RGB, GPU_TEXTURE0);
@@ -693,14 +838,15 @@ void GraphicsCitro3DBackend::draw_transition(pal::TextureHandle mask_texture,
 
     configure_blend(pal::BlendType::Normal);
     const float u1 = static_cast<float>(virtual_w_) / static_cast<float>(scene_pot_w_);
-    const float v1 = static_cast<float>(virtual_h_) / static_cast<float>(scene_pot_h_);
+    const float v0 = 1.0f;
+    const float v1 = 1.0f - static_cast<float>(virtual_h_) / static_cast<float>(scene_pot_h_);
     const float w = static_cast<float>(virtual_w_);
     const float h = static_cast<float>(virtual_h_);
     const Vertex2D quad[6] = {
-        {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f},
-        {w, 0.0f, 0.0f, u1, 0.0f, mu1, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f, v0, 0.0f, mv0, 1.0f, 1.0f, 1.0f, 1.0f},
+        {w, 0.0f, 0.0f, u1, v0, mu1, mv0, 1.0f, 1.0f, 1.0f, 1.0f},
         {w, h, 0.0f, u1, v1, mu1, mv1, 1.0f, 1.0f, 1.0f, 1.0f},
-        {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f, v0, 0.0f, mv0, 1.0f, 1.0f, 1.0f, 1.0f},
         {w, h, 0.0f, u1, v1, mu1, mv1, 1.0f, 1.0f, 1.0f, 1.0f},
         {0.0f, h, 0.0f, 0.0f, v1, 0.0f, mv1, 1.0f, 1.0f, 1.0f, 1.0f},
     };
@@ -711,9 +857,14 @@ void GraphicsCitro3DBackend::blit_scene_to_top_screen() {
     C3D_RenderTargetClear(top_target_, C3D_CLEAR_COLOR, 0x000000FFU, 0);
     C3D_FrameDrawOn(top_target_);
     C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+    if (dvlb_) {
+        C3D_BindProgram(&program_);
+    }
     if (proj_loc_ >= 0) {
         C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, proj_loc_, &top_proj_);
     }
+    C3D_SetAttrInfo(&attr_info_);
+    C3D_SetBufInfo(&buf_info_);
 
     float dx = 0.0f;
     float dy = 0.0f;
@@ -739,14 +890,74 @@ void GraphicsCitro3DBackend::blit_scene_to_top_screen() {
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
 
     const float u1 = static_cast<float>(virtual_w_) / static_cast<float>(scene_pot_w_);
-    const float v1 = static_cast<float>(virtual_h_) / static_cast<float>(scene_pot_h_);
+    const float v0 = 1.0f;
+    const float v1 = 1.0f - static_cast<float>(virtual_h_) / static_cast<float>(scene_pot_h_);
     const Vertex2D quad[6] = {
-        {dx, dy, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f},
-        {dx + dw, dy, 0.0f, u1, 0.0f, u1, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f},
+        {dx, dy, 0.0f, 0.0f, v0, 0.0f, v0, 1.0f, 1.0f, 1.0f, 1.0f},
+        {dx + dw, dy, 0.0f, u1, v0, u1, v0, 1.0f, 1.0f, 1.0f, 1.0f},
         {dx + dw, dy + dh, 0.0f, u1, v1, u1, v1, 1.0f, 1.0f, 1.0f, 1.0f},
-        {dx, dy, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f},
+        {dx, dy, 0.0f, 0.0f, v0, 0.0f, v0, 1.0f, 1.0f, 1.0f, 1.0f},
         {dx + dw, dy + dh, 0.0f, u1, v1, u1, v1, 1.0f, 1.0f, 1.0f, 1.0f},
         {dx, dy + dh, 0.0f, 0.0f, v1, 0.0f, v1, 1.0f, 1.0f, 1.0f, 1.0f},
+    };
+    emit_quad_vertices(quad);
+}
+
+bool GraphicsCitro3DBackend::set_bottom_hud_rgba(const std::uint8_t* rgba,
+                                                 std::uint32_t width,
+                                                 std::uint32_t height) {
+    if (!initialized_ || !has_hud_tex_ || !rgba || width == 0 || height == 0 ||
+        width > kHudTexPotW || height > kHudTexPotH) {
+        return false;
+    }
+    const std::size_t tex_bytes =
+        rgss::pica::calc_texture_bytes(kHudTexPotW, kHudTexPotH, pal::PixelFormat::RGBA5551);
+    rgss::pica::swizzle_rgba_region_to_pica(
+        rgba, width * 4U, 0, 0, width, height, static_cast<std::uint8_t*>(hud_tex_.data),
+        kHudTexPotW, kHudTexPotH, pal::PixelFormat::RGBA5551);
+    GSPGPU_FlushDataCache(hud_tex_.data, tex_bytes);
+    C3D_TexFlush(&hud_tex_);
+    hud_uploaded_ = true;
+    return true;
+}
+
+void GraphicsCitro3DBackend::clear_bottom_hud() noexcept {
+    hud_uploaded_ = false;
+}
+
+void GraphicsCitro3DBackend::blit_bottom_hud() {
+    if (!bot_target_) return;
+    C3D_RenderTargetClear(bot_target_, C3D_CLEAR_COLOR, 0x0E1525FFU, 0);
+    if (!has_hud_tex_ || !hud_uploaded_ || !dvlb_) {
+        return;
+    }
+    C3D_FrameDrawOn(bot_target_);
+    C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+    C3D_BindProgram(&program_);
+    if (proj_loc_ >= 0) {
+        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, proj_loc_, &bot_proj_);
+    }
+    C3D_SetAttrInfo(&attr_info_);
+    C3D_SetBufInfo(&buf_info_);
+    C3D_TexBind(0, &hud_tex_);
+    reset_tev_passthrough();
+    C3D_TexEnv* s0 = C3D_GetTexEnv(0);
+    C3D_TexEnvSrc(s0, C3D_Both, GPU_TEXTURE0);
+    C3D_TexEnvFunc(s0, C3D_Both, GPU_REPLACE);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+
+    const float u1 = static_cast<float>(kBottomScreenWidth) / static_cast<float>(kHudTexPotW);
+    const float v0 = 1.0f;
+    const float v1 = 1.0f - static_cast<float>(kBottomScreenHeight) / static_cast<float>(kHudTexPotH);
+    const float w = static_cast<float>(kBottomScreenWidth);
+    const float h = static_cast<float>(kBottomScreenHeight);
+    const Vertex2D quad[6] = {
+        {0.0f, 0.0f, 0.0f, 0.0f, v0, 0.0f, v0, 1.0f, 1.0f, 1.0f, 1.0f},
+        {w, 0.0f, 0.0f, u1, v0, u1, v0, 1.0f, 1.0f, 1.0f, 1.0f},
+        {w, h, 0.0f, u1, v1, u1, v1, 1.0f, 1.0f, 1.0f, 1.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f, v0, 0.0f, v0, 1.0f, 1.0f, 1.0f, 1.0f},
+        {w, h, 0.0f, u1, v1, u1, v1, 1.0f, 1.0f, 1.0f, 1.0f},
+        {0.0f, h, 0.0f, 0.0f, v1, 0.0f, v1, 1.0f, 1.0f, 1.0f, 1.0f},
     };
     emit_quad_vertices(quad);
 }
@@ -754,6 +965,7 @@ void GraphicsCitro3DBackend::blit_scene_to_top_screen() {
 void GraphicsCitro3DBackend::end_frame() {
     if (!in_frame_) return;
     blit_scene_to_top_screen();
+    blit_bottom_hud();
     C3D_FrameEnd(0);
     in_frame_ = false;
 }
@@ -770,6 +982,7 @@ bool GraphicsCitro3DBackend::snap_to_rgba(std::vector<std::uint8_t>& out_rgba,
         return false;
     }
     C3D_FrameSync();
+    flush_pending_deletes();
     out_width = virtual_w_;
     out_height = virtual_h_;
     out_rgba.assign(static_cast<std::size_t>(virtual_w_) * virtual_h_ * 4U, 0);
@@ -817,6 +1030,13 @@ bool GraphicsCitro3DBackend::snap_to_rgba(std::vector<std::uint8_t>&,
     return false;
 }
 void GraphicsCitro3DBackend::set_virtual_resolution(std::uint32_t, std::uint32_t) {}
+bool GraphicsCitro3DBackend::set_bottom_hud_rgba(const std::uint8_t*,
+                                                 std::uint32_t,
+                                                 std::uint32_t) {
+    return false;
+}
+void GraphicsCitro3DBackend::clear_bottom_hud() noexcept {}
+std::size_t GraphicsCitro3DBackend::pending_delete_count() const noexcept { return 0; }
 
 }  // namespace pocketxp::platform::n3ds
 
