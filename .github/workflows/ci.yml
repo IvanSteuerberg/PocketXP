@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: MIT
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+
+permissions:
+  contents: read
+
+jobs:
+  docs-okf:
+    name: OKF v0.3 Docs Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate OKF v0.3 docs bundle
+        run: python3 scripts/validate-okf-docs.py
+
+  build-host:
+    name: Build & Test (Host)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build
+
+      - name: Configure host build
+        run: |
+          cmake -B build-host -G Ninja \
+            -DPOCKETXP_TARGET=host \
+            -DBUILD_TESTING=ON \
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build host target
+        run: cmake --build build-host
+
+      - name: Run CTest suite
+        run: ctest --test-dir build-host --output-on-failure
+
+  build-3ds:
+    name: Build (Nintendo 3DS)
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkitarm:latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install 3DS portlibs and build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends cmake ninja-build
+          dkp-pacman -Syu --noconfirm --needed \
+            3ds-cmake \
+            3ds-freetype \
+            3ds-libpng \
+            3ds-libvorbisidec \
+            3ds-pkg-config \
+            3ds-zlib
+
+      - name: Configure 3DS build
+        run: |
+          cmake -B build-3ds -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/3DS.cmake \
+            -DPOCKETXP_TARGET=3ds \
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build 3DS target
+        run: cmake --build build-3ds
+
+      - name: Verify pocketxp.3dsx artifact
+        run: |
+          test -s build-3ds/pocketxp.3dsx
+          ls -lh build-3ds/pocketxp.3dsx build-3ds/pocketxp.elf
+
+      - name: Upload pocketxp.3dsx artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pocketxp-3dsx
+          path: build-3ds/pocketxp.3dsx
+          if-no-files-found: error

@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: MIT
+# PocketXP unified development container for host builds, 3DS homebrew builds,
+# and CRuby cross-compilation (devkitARM / libctru / newlib).
+FROM devkitpro/devkitarm:latest
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Install host build dependencies (for host target, tests, tooling, and CRuby cross-build)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        autoconf \
+        automake \
+        bison \
+        build-essential \
+        ca-certificates \
+        cmake \
+        curl \
+        git \
+        libffi-dev \
+        libfreetype-dev \
+        libpng-dev \
+        libtool \
+        libyaml-dev \
+        ninja-build \
+        pkg-config \
+        python3 \
+        ruby \
+        zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Nintendo 3DS portlibs and CMake toolchain helpers
+RUN dkp-pacman -Syu --noconfirm --needed \
+        3ds-cmake \
+        3ds-freetype \
+        3ds-libpng \
+        3ds-libvorbisidec \
+        3ds-pkg-config \
+        3ds-zlib \
+    && yes | dkp-pacman -Scc || true
+
+WORKDIR /workspace
+
+CMD ["/bin/bash"]
