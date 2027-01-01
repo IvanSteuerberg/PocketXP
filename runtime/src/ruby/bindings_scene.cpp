@@ -935,6 +935,7 @@ void init_scene_bindings() {
 
     // Tilemap & Autotiles proxy
     cls.cAutotiles = rb_define_class_under(cls.mPocketXP, "TilemapAutotiles", rb_cObject);
+    rb_undef_alloc_func(cls.cAutotiles);
     pxp_define_method(cls.cAutotiles, "[]", autotiles_aref, 1);
     pxp_define_method(cls.cAutotiles, "[]=", autotiles_aset, 2);
     pxp_define_method(cls.cAutotiles, "size", autotiles_size, 0);
