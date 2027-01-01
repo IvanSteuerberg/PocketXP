@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <string>
@@ -11,9 +13,10 @@ namespace {
 
 void print_usage(std::ostream& os) {
     os << "Usage:\n"
-       << "  pxp-pack <input_dir_or_rgssad> -o <output.pxp> [options]\n\n"
+       << "  pxp-pack <input_dir_or_rgssad> -o <output.pxp> [options]\n"
+       << "  pxp-pack --inspect <archive.pxp> [--verify] [--report <json>] [options]\n\n"
        << "Options:\n"
-       << "  -o, --output <path>        Output .pxp archive path (required)\n"
+       << "  -o, --output <path>        Output .pxp archive path (required for packing)\n"
        << "  --threads <N>              Worker threads (default: auto)\n"
        << "  --tex-format <fmt>         auto|rgba5551|rgba4444|rgba8888|etc1a4 (default: auto)\n"
        << "  --audio-mode <mode>        adpcm|hybrid|raw (default: hybrid)\n"
@@ -21,7 +24,10 @@ void print_usage(std::ostream& os) {
        << "  --compress-raw <codec>     lz4|none (default: lz4)\n"
        << "  --compress-tex <codec>     lz4|none (default: lz4)\n"
        << "  --rewrite-ruby18           Emit SCRIPT_PATCH overlays for Ruby 1.8 syntax\n"
-       << "  --report <json>            Write summary report JSON to path\n"
+       << "  --inspect <path>           Validate an existing .pxp archive and print a summary\n"
+       << "  --verify                   With --inspect: decompress and validate all payloads\n"
+       << "  --quiet, -q                Suppress informational stdout output\n"
+       << "  --report <json>            Write pack or inspect summary report JSON to path\n"
        << "  -h, --help                 Show this help message\n";
 }
 
@@ -77,6 +83,9 @@ bool parse_u32_arg(const char* s, std::uint32_t& out) {
 
 int main(int argc, char** argv) {
     pxp_pack::PackOptions opts;
+    std::string inspect_path;
+    bool inspect_verify = false;
+    bool quiet = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
@@ -122,6 +131,16 @@ int main(int argc, char** argv) {
             }
         } else if (arg == "--rewrite-ruby18") {
             opts.rewrite_ruby18 = true;
+        } else if (arg == "--inspect") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: missing value for --inspect\n";
+                return 2;
+            }
+            inspect_path = argv[++i];
+        } else if (arg == "--verify") {
+            inspect_verify = true;
+        } else if (arg == "--quiet" || arg == "-q") {
+            quiet = true;
         } else if (arg == "--report") {
             if (i + 1 >= argc) {
                 std::cerr << "error: missing value for --report\n";
@@ -140,6 +159,49 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (!inspect_path.empty()) {
+        if (!opts.input_path.empty() || !opts.output_path.empty()) {
+            std::cerr << "error: --inspect cannot be combined with packing input/output\n";
+            return 2;
+        }
+        pxp_pack::InspectReport report;
+        std::string error;
+        if (!pxp_pack::inspect_pxp_archive(inspect_path, report, inspect_verify, &error)) {
+            std::cerr << "pxp-pack inspect failed: " << error << "\n";
+            return 1;
+        }
+        if (!quiet) {
+            std::cout << pxp_pack::format_inspect_summary(inspect_path, report);
+        }
+        if (!opts.report_json_path.empty()) {
+            const std::filesystem::path rep_path(opts.report_json_path);
+            std::error_code ec;
+            if (rep_path.has_parent_path()) {
+                std::filesystem::create_directories(rep_path.parent_path(), ec);
+            }
+            std::ofstream rofs(rep_path, std::ios::binary | std::ios::trunc);
+            if (!rofs) {
+                std::cerr << "error: failed to write inspect JSON report: "
+                          << opts.report_json_path << "\n";
+                return 1;
+            }
+            const std::string json =
+                pxp_pack::format_inspect_report_json(inspect_path, report);
+            rofs.write(json.data(), static_cast<std::streamsize>(json.size()));
+            if (!rofs) {
+                std::cerr << "error: failed to write inspect JSON report: "
+                          << opts.report_json_path << "\n";
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    if (inspect_verify) {
+        std::cerr << "error: --verify requires --inspect\n";
+        return 2;
+    }
+
     if (opts.input_path.empty() || opts.output_path.empty()) {
         print_usage(std::cerr);
         return 2;
@@ -152,31 +214,34 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    const double in_mb = static_cast<double>(stats.input_bytes) / (1024.0 * 1024.0);
-    const double out_mb = static_cast<double>(stats.output_bytes) / (1024.0 * 1024.0);
-    std::cout << std::fixed << std::setprecision(2)
-              << "pxp-pack complete in " << stats.elapsed_ms << " ms\n"
-              << "  input:    " << stats.files_packed << " packed, "
-              << stats.files_skipped_junk << " skipped (" << in_mb << " MB)\n"
-              << "  output:   " << opts.output_path << " (" << out_mb << " MB)\n"
-              << "  textures: " << stats.tex_count << " (" << stats.tex_pages_total << " pages, "
-              << stats.tex_paginated_count << " paginated, "
-              << stats.tex_compressed_count << " LZ4)"
-              << " [ETC1=" << stats.tex_etc1_count
-              << " ETC1A4=" << stats.tex_etc1a4_count
-              << " RGBA5551=" << stats.tex_rgba5551_count
-              << " RGBA4444=" << stats.tex_rgba4444_count
-              << " RGBA8888=" << stats.tex_rgba8888_count << "]\n"
-              << "            " << stats.tex_output_bytes << " stored / "
-              << stats.tex_uncompressed_bytes << " uncompressed bytes\n"
-              << "  audio:    " << stats.aud_adpcm_count << " ADPCM (" << stats.aud_output_bytes
-              << " bytes), " << stats.aud_raw_fallback_count << " raw fallback\n"
-              << "  raw:      " << stats.raw_count << " (" << stats.raw_compressed_count << " LZ4, "
-              << stats.raw_output_bytes << " bytes)"
-              << " | script patches: " << stats.script_patch_count << "\n"
-              << "  warnings: " << stats.warning_count << "\n";
-    if (!stats.warnings_summary.empty()) {
-        std::cout << stats.warnings_summary << "\n";
+    if (!quiet) {
+        const double in_mb = static_cast<double>(stats.input_bytes) / (1024.0 * 1024.0);
+        const double out_mb = static_cast<double>(stats.output_bytes) / (1024.0 * 1024.0);
+        std::cout << std::fixed << std::setprecision(2)
+                  << "pxp-pack complete in " << stats.elapsed_ms << " ms\n"
+                  << "  input:    " << stats.files_packed << " packed, "
+                  << stats.files_skipped_junk << " skipped (" << in_mb << " MB)\n"
+                  << "  output:   " << opts.output_path << " (" << out_mb << " MB)\n"
+                  << "  textures: " << stats.tex_count << " (" << stats.tex_pages_total
+                  << " pages, " << stats.tex_paginated_count << " paginated, "
+                  << stats.tex_compressed_count << " LZ4)"
+                  << " [ETC1=" << stats.tex_etc1_count
+                  << " ETC1A4=" << stats.tex_etc1a4_count
+                  << " RGBA5551=" << stats.tex_rgba5551_count
+                  << " RGBA4444=" << stats.tex_rgba4444_count
+                  << " RGBA8888=" << stats.tex_rgba8888_count << "]\n"
+                  << "            " << stats.tex_output_bytes << " stored / "
+                  << stats.tex_uncompressed_bytes << " uncompressed bytes\n"
+                  << "  audio:    " << stats.aud_adpcm_count << " ADPCM ("
+                  << stats.aud_output_bytes << " bytes), " << stats.aud_raw_fallback_count
+                  << " raw fallback\n"
+                  << "  raw:      " << stats.raw_count << " (" << stats.raw_compressed_count
+                  << " LZ4, " << stats.raw_output_bytes << " bytes)"
+                  << " | script patches: " << stats.script_patch_count << "\n"
+                  << "  warnings: " << stats.warning_count << "\n";
+        if (!stats.warnings_summary.empty()) {
+            std::cout << stats.warnings_summary << "\n";
+        }
     }
     if (stats.output_bytes >= pxp_pack::kFat32MaxFileBytes) {
         std::cerr << "warning: output archive " << stats.output_bytes

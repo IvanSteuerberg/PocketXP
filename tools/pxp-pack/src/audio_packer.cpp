@@ -471,6 +471,58 @@ bool run_ffmpeg_to_wav(const std::filesystem::path& in_path, const std::filesyst
 #endif
 }
 
+bool run_ffmpeg_mp3_to_ogg(const std::filesystem::path& in_path,
+                           const std::filesystem::path& out_path) {
+    const std::string in_str = in_path.string();
+    const std::string out_str = out_path.string();
+#if defined(_WIN32)
+    const char* args[] = {
+        "ffmpeg", "-y", "-v", "error",
+        "-i", in_str.c_str(),
+        "-c:a", "libvorbis",
+        "-q:a", "4",
+        out_str.c_str(),
+        nullptr,
+    };
+    const intptr_t rc = _spawnvp(_P_WAIT, "ffmpeg", args);
+    return rc == 0;
+#else
+    const pid_t pid = fork();
+    if (pid < 0) {
+        return false;
+    }
+    if (pid == 0) {
+        const int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        char* const args[] = {
+            const_cast<char*>("ffmpeg"),
+            const_cast<char*>("-y"),
+            const_cast<char*>("-v"),
+            const_cast<char*>("error"),
+            const_cast<char*>("-i"),
+            const_cast<char*>(in_str.c_str()),
+            const_cast<char*>("-c:a"),
+            const_cast<char*>("libvorbis"),
+            const_cast<char*>("-q:a"),
+            const_cast<char*>("4"),
+            const_cast<char*>(out_str.c_str()),
+            nullptr,
+        };
+        execvp("ffmpeg", args);
+        _exit(127);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) {
+        return false;
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+#endif
+}
+
 bool decode_via_ffmpeg(const std::uint8_t* data,
                        std::size_t size,
                        std::string_view ext,
@@ -785,6 +837,84 @@ bool pack_audio_asset(const std::uint8_t* data,
     out.channels = pcm.channels;
     out.loop_start = pcm.loop_start;
     out.loop_length = pcm.loop_length;
+    return true;
+}
+
+bool transcode_mp3_to_ogg_ffmpeg(const std::uint8_t* data,
+                                 std::size_t size,
+                                 std::vector<std::uint8_t>& out_ogg,
+                                 std::string* out_error) {
+    out_ogg.clear();
+    if (data == nullptr || size == 0) {
+        if (out_error) {
+            *out_error = "empty MP3 buffer";
+        }
+        return false;
+    }
+
+    static std::atomic<std::uint64_t> counter{0};
+    const std::uint64_t id = ++counter;
+    const auto tmp_dir = std::filesystem::temp_directory_path();
+    const auto in_path = tmp_dir / ("pxp_pack_mp3_in_" + std::to_string(id) + ".mp3");
+    const auto out_path = tmp_dir / ("pxp_pack_mp3_out_" + std::to_string(id) + ".ogg");
+
+    struct Cleanup {
+        std::filesystem::path a, b;
+        ~Cleanup() {
+            std::error_code ec;
+            std::filesystem::remove(a, ec);
+            std::filesystem::remove(b, ec);
+        }
+    } cleanup{in_path, out_path};
+
+    {
+        std::ofstream ofs(in_path, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            if (out_error) {
+                *out_error = "failed to create temporary MP3 input file";
+            }
+            return false;
+        }
+        ofs.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
+        if (!ofs) {
+            if (out_error) {
+                *out_error = "failed to write temporary MP3 input file";
+            }
+            return false;
+        }
+    }
+
+    if (!run_ffmpeg_mp3_to_ogg(in_path, out_path)) {
+        if (out_error) {
+            *out_error = "ffmpeg MP3->Ogg Vorbis transcode failed (ffmpeg or libvorbis unavailable)";
+        }
+        return false;
+    }
+
+    std::ifstream ifs(out_path, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+        if (out_error) {
+            *out_error = "ffmpeg did not produce an Ogg output file";
+        }
+        return false;
+    }
+    const auto out_size = ifs.tellg();
+    if (out_size <= 4) {
+        if (out_error) {
+            *out_error = "ffmpeg produced an empty Ogg stream";
+        }
+        return false;
+    }
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(out_size));
+    ifs.seekg(0, std::ios::beg);
+    ifs.read(reinterpret_cast<char*>(bytes.data()), out_size);
+    if (!ifs || std::memcmp(bytes.data(), "OggS", 4) != 0) {
+        if (out_error) {
+            *out_error = "ffmpeg output is not a valid Ogg stream";
+        }
+        return false;
+    }
+    out_ogg = std::move(bytes);
     return true;
 }
 

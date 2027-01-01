@@ -1186,6 +1186,397 @@ void test_audio_hybrid_and_downsample(const fs::path& tmp_root) {
 #endif
 }
 
+void test_inspect_and_verify(const fs::path& tmp_root) {
+    const fs::path proj = tmp_root / "proj_inspect";
+    fs::remove_all(proj);
+    fs::create_directories(proj);
+
+    // 1. 2D paginated 1088x1088 opaque block pattern -> 2x2 page grid
+    //    (wide + tall pagination with mixed POT page dimensions).
+    const std::uint32_t gw = 1088;
+    const std::uint32_t gh = 1088;
+    std::vector<std::uint8_t> grid(static_cast<std::size_t>(gw) * gh * 4);
+    for (std::uint32_t y = 0; y < gh; ++y) {
+        for (std::uint32_t x = 0; x < gw; ++x) {
+            const std::size_t off = (static_cast<std::size_t>(y) * gw + x) * 4;
+            const std::uint32_t bx = x / 64;
+            const std::uint32_t by = y / 64;
+            grid[off + 0] = static_cast<std::uint8_t>((bx * 53u + by * 17u) & 0xFFu);
+            grid[off + 1] = static_cast<std::uint8_t>((bx * 29u + by * 71u) & 0xFFu);
+            grid[off + 2] = static_cast<std::uint8_t>((bx * 13u + by * 37u) & 0xFFu);
+            grid[off + 3] = 255;
+        }
+    }
+    CHECK(write_png_rgba(proj / "Graphics" / "Pictures" / "Grid.png", gw, gh, grid));
+
+    // 2. Smooth-alpha 64x64 -> RGBA4444 under auto, ETC1A4 under --tex-format etc1a4.
+    std::vector<std::uint8_t> glow(64 * 64 * 4);
+    for (std::uint32_t y = 0; y < 64; ++y) {
+        for (std::uint32_t x = 0; x < 64; ++x) {
+            const std::size_t off = (static_cast<std::size_t>(y) * 64 + x) * 4;
+            glow[off + 0] = 240;
+            glow[off + 1] = 128;
+            glow[off + 2] = 64;
+            glow[off + 3] = static_cast<std::uint8_t>(x * 4);
+        }
+    }
+    CHECK(write_png_rgba(proj / "Graphics" / "Pictures" / "Glow.png", 64, 64, glow));
+
+    // 3. LZ4-compressible raw data.
+    std::vector<std::uint8_t> rxdata(2048);
+    for (std::size_t i = 0; i < rxdata.size(); ++i) {
+        rxdata[i] = static_cast<std::uint8_t>((i / 8) % 16 + 'A');
+    }
+    write_binary_file(proj / "Data" / "Map001.rxdata", rxdata);
+
+    // 4. Short SE WAV -> AUD_ADPCM.
+    std::vector<std::int16_t> blip_pcm;
+    const auto blip_wav = make_sine_wav_stereo(22050, 2205, 0, 2204, blip_pcm);
+    write_binary_file(proj / "Audio" / "SE" / "Blip.wav", blip_wav);
+
+    // 5. Long OGG music placeholder -> RAW verbatim under hybrid audio mode.
+    std::vector<std::uint8_t> bgm_ogg(70000);
+    for (std::size_t i = 0; i < bgm_ogg.size(); ++i) {
+        bgm_ogg[i] = static_cast<std::uint8_t>((i * 37u + 11u) & 0xFFu);
+    }
+    std::memcpy(bgm_ogg.data(), "OggS", 4);
+    write_binary_file(proj / "Audio" / "BGM" / "Theme.ogg", bgm_ogg);
+
+    const fs::path out_auto = tmp_root / "inspect_auto.pxp";
+    pxp_pack::PackOptions opts;
+    opts.input_path = proj.string();
+    opts.output_path = out_auto.string();
+    opts.threads = 2;
+    opts.tex_format = pxp_pack::TexFormatOption::Auto;
+    opts.audio_mode = pxp_pack::AudioModeOption::Hybrid;
+    opts.compress_raw = pxp_pack::CompressionType::Lz4;
+    opts.compress_tex = pxp_pack::CompressionType::Lz4;
+
+    pxp_pack::PackStats stats{};
+    std::string err;
+    CHECK(pxp_pack::pack_to_pxp(opts, stats, &err));
+    if (!err.empty()) std::cerr << "inspect pack error: " << err << "\n";
+    CHECK(stats.files_packed == 5);
+    CHECK(stats.tex_count == 2);
+    CHECK(stats.tex_paginated_count == 1);
+    CHECK(stats.tex_pages_total == 5);
+    CHECK(stats.aud_adpcm_count == 1);
+    // Raw = 2 entries: data/map001.rxdata (LZ4) + audio/bgm/theme.ogg (stored).
+    CHECK(stats.raw_count == 2);
+
+    // Full inspection with payload verification.
+    pxp_pack::InspectReport rep;
+    CHECK(pxp_pack::inspect_pxp_archive(out_auto.string(), rep, true, &err));
+    if (!err.empty()) std::cerr << "inspect error: " << err << "\n";
+    CHECK(rep.payloads_verified);
+    CHECK(rep.header.version_major == 1 && rep.header.version_minor == 0);
+    CHECK(rep.header.entry_count == 5);
+    CHECK(rep.entries.size() == 5);
+    CHECK(rep.file_size == static_cast<std::uint64_t>(fs::file_size(out_auto)));
+    CHECK(rep.raw_count == 2);
+    CHECK(rep.raw_compressed_count == 1);  // data/map001.rxdata is LZ4-compressed Raw.
+    // Includes theme.ogg stored verbatim plus the LZ4-compressed rxdata payload.
+    CHECK(rep.raw_stored_bytes > bgm_ogg.size());
+    CHECK(rep.aud_adpcm_count == 1);
+    CHECK(rep.aud_stored_bytes > 0);
+    CHECK(rep.tex_count == 2);
+    CHECK(rep.tex_paginated_count == 1);
+    CHECK(rep.tex_pages_total == 5);
+    CHECK(rep.tex_etc1_count == 0);
+    CHECK(rep.tex_etc1a4_count == 0);
+    CHECK(rep.tex_rgba5551_count == 1);
+    CHECK(rep.tex_rgba4444_count == 1);
+    CHECK(rep.tex_rgba8888_count == 0);
+    CHECK(rep.script_patch_count == 0);
+    CHECK(rep.lz4_entry_count >= 2);  // rxdata + compressed paginated TEX_PICA
+    CHECK(rep.warning_count == 0);
+    CHECK(rep.warnings_summary.empty());
+    CHECK(!rep.fat32_limit_exceeded);
+
+    std::uint64_t sum_stored = 0;
+    std::uint64_t sum_uncomp = 0;
+    std::uint64_t sum_lz4_stored = 0;
+    std::uint64_t sum_lz4_uncomp = 0;
+    std::uint64_t sum_raw_stored = 0;
+    std::uint64_t sum_tex_stored = 0;
+    std::uint64_t sum_tex_uncomp = 0;
+    std::uint64_t sum_aud_stored = 0;
+    const pxp_pack::PxpIndexEntryInfo* grid_e = nullptr;
+    const pxp_pack::PxpIndexEntryInfo* glow_e = nullptr;
+    const pxp_pack::PxpIndexEntryInfo* rx_e = nullptr;
+    const pxp_pack::PxpIndexEntryInfo* blip_e = nullptr;
+    const pxp_pack::PxpIndexEntryInfo* theme_e = nullptr;
+    for (const auto& e : rep.entries) {
+        sum_stored += e.stored_size;
+        sum_uncomp += e.uncompressed_size;
+        if (e.compression == pxp_pack::CompressionType::Lz4) {
+            sum_lz4_stored += e.stored_size;
+            sum_lz4_uncomp += e.uncompressed_size;
+        }
+        if (e.asset_type == pxp_pack::AssetType::Raw) sum_raw_stored += e.stored_size;
+        if (e.asset_type == pxp_pack::AssetType::TexPica) {
+            sum_tex_stored += e.stored_size;
+            sum_tex_uncomp += e.uncompressed_size;
+        }
+        if (e.asset_type == pxp_pack::AssetType::AudAdpcm) sum_aud_stored += e.stored_size;
+        if (e.logical_path == "graphics/pictures/grid") grid_e = &e;
+        if (e.logical_path == "graphics/pictures/glow") glow_e = &e;
+        if (e.logical_path == "data/map001.rxdata") rx_e = &e;
+        if (e.logical_path == "audio/se/blip") blip_e = &e;
+        if (e.logical_path == "audio/bgm/theme.ogg") theme_e = &e;
+    }
+    CHECK(rep.stored_bytes == sum_stored);
+    CHECK(rep.uncompressed_bytes == sum_uncomp);
+    CHECK(rep.lz4_stored_bytes == sum_lz4_stored);
+    CHECK(rep.lz4_uncompressed_bytes == sum_lz4_uncomp);
+    CHECK(rep.raw_stored_bytes == sum_raw_stored);
+    CHECK(rep.tex_stored_bytes == sum_tex_stored);
+    CHECK(rep.tex_uncompressed_bytes == sum_tex_uncomp);
+    CHECK(rep.aud_stored_bytes == sum_aud_stored);
+    CHECK(rep.script_stored_bytes == 0);
+
+    CHECK(grid_e != nullptr && glow_e != nullptr && rx_e != nullptr && blip_e != nullptr &&
+          theme_e != nullptr);
+    if (grid_e != nullptr && glow_e != nullptr && rx_e != nullptr && blip_e != nullptr &&
+        theme_e != nullptr) {
+        CHECK(grid_e->asset_type == pxp_pack::AssetType::TexPica);
+        CHECK(grid_e->compression == pxp_pack::CompressionType::Lz4);
+        CHECK(grid_e->stored_size < grid_e->uncompressed_size);
+        CHECK(glow_e->asset_type == pxp_pack::AssetType::TexPica);
+        CHECK(rx_e->asset_type == pxp_pack::AssetType::Raw);
+        CHECK(rx_e->compression == pxp_pack::CompressionType::Lz4);
+        CHECK(rx_e->stored_size < rx_e->uncompressed_size);
+        CHECK(blip_e->asset_type == pxp_pack::AssetType::AudAdpcm);
+        CHECK(blip_e->compression == pxp_pack::CompressionType::None);
+        CHECK(theme_e->asset_type == pxp_pack::AssetType::Raw);
+        CHECK(theme_e->compression == pxp_pack::CompressionType::None);
+        CHECK(theme_e->stored_size == bgm_ogg.size());
+
+        // Confirm the 2D wide/tall page geometry produced for Grid.
+        std::vector<std::uint8_t> grid_payload;
+        CHECK(pxp_pack::read_pxp_entry_payload(out_auto.string(), *grid_e, grid_payload, &err));
+        pocketxp::pal::TexPicaHeader th{};
+        std::vector<pxp_pack::ParsedTexPage> pages;
+        CHECK(pxp_pack::parse_tex_pica_payload(grid_payload.data(), grid_payload.size(), th,
+                                               pages, &err));
+        CHECK(th.page_cols == 2 && th.page_rows == 2 && th.page_count == 4);
+        CHECK(pages.size() == 4);
+        if (pages.size() == 4) {
+            CHECK(pages[0].desc.logical_w == 1024 && pages[0].desc.logical_h == 1024);
+            CHECK(pages[0].desc.page_w_pot == 1024 && pages[0].desc.page_h_pot == 1024);
+            CHECK(pages[1].desc.logical_w == 64 && pages[1].desc.logical_h == 1024);
+            CHECK(pages[1].desc.page_w_pot == 64 && pages[1].desc.page_h_pot == 1024);
+            CHECK(pages[2].desc.logical_w == 1024 && pages[2].desc.logical_h == 64);
+            CHECK(pages[2].desc.page_w_pot == 1024 && pages[2].desc.page_h_pot == 64);
+            CHECK(pages[3].desc.logical_w == 64 && pages[3].desc.logical_h == 64);
+            CHECK(pages[3].desc.page_w_pot == 64 && pages[3].desc.page_h_pot == 64);
+        }
+    }
+
+    // Metadata-only inspection (no --verify): TOC/header checks still succeed,
+    // but payload-derived breakdowns are not computed.
+    pxp_pack::InspectReport rep_meta;
+    CHECK(pxp_pack::inspect_pxp_archive(out_auto.string(), rep_meta, false, &err));
+    CHECK(!rep_meta.payloads_verified);
+    CHECK(rep_meta.tex_count == 2);
+    CHECK(rep_meta.lz4_entry_count == rep.lz4_entry_count);
+    CHECK(rep_meta.aud_adpcm_count == 1);
+    CHECK(rep_meta.raw_count == 2);
+    CHECK(rep_meta.tex_pages_total == 0);
+    CHECK(rep_meta.warning_count == 0);
+
+    // Summary and JSON formatting.
+    const std::string summary = pxp_pack::format_inspect_summary(out_auto.string(), rep);
+    CHECK(summary.find("PXP v1.0") != std::string::npos);
+    CHECK(summary.find("verified: yes") != std::string::npos);
+    CHECK(summary.find("RGBA5551=1") != std::string::npos);
+    CHECK(summary.find("RGBA4444=1") != std::string::npos);
+    const std::string summary_meta = pxp_pack::format_inspect_summary(out_auto.string(), rep_meta);
+    CHECK(summary_meta.find("verified: no") != std::string::npos);
+    const std::string json = pxp_pack::format_inspect_report_json(out_auto.string(), rep);
+    CHECK(json.find("\"payloads_verified\": true") != std::string::npos);
+    CHECK(json.find("\"tex_paginated_count\": 1") != std::string::npos);
+    CHECK(json.find("\"tex_pages_total\": 5") != std::string::npos);
+    CHECK(json.find("\"raw_count\": 2") != std::string::npos);
+    CHECK(json.find("\"aud_adpcm_count\": 1") != std::string::npos);
+
+    // ETC1A4 + ETC1 archive: opaque Grid -> ETC1, smooth-alpha Glow -> ETC1A4.
+    const fs::path out_etc = tmp_root / "inspect_etc1a4.pxp";
+    opts.output_path = out_etc.string();
+    opts.tex_format = pxp_pack::TexFormatOption::Etc1a4;
+    pxp_pack::PackStats stats_etc{};
+    CHECK(pxp_pack::pack_to_pxp(opts, stats_etc, &err));
+    pxp_pack::InspectReport rep_etc;
+    CHECK(pxp_pack::inspect_pxp_archive(out_etc.string(), rep_etc, true, &err));
+    if (!err.empty()) std::cerr << "inspect etc1a4 error: " << err << "\n";
+    CHECK(rep_etc.payloads_verified);
+    CHECK(rep_etc.tex_count == 2);
+    CHECK(rep_etc.tex_etc1_count == 1);
+    CHECK(rep_etc.tex_etc1a4_count == 1);
+    CHECK(rep_etc.tex_rgba5551_count == 0);
+    CHECK(rep_etc.tex_paginated_count == 1);
+    CHECK(rep_etc.tex_pages_total == 5);
+    CHECK(rep_etc.warning_count == 0);
+
+    // --- Corruption detection ---
+    const std::vector<std::uint8_t> pristine = read_binary_file(out_auto);
+    CHECK(pristine.size() > 128);
+
+    // 1. Flipped FNV-1a path hash in the TOC.
+    const fs::path corrupt_hash_path = tmp_root / "corrupt_hash.pxp";
+    {
+        auto bad = pristine;
+        const std::size_t idx0 = pxp_pack::kPxpHeaderSize;
+        CHECK(pxp_pack::read_u64_le(bad.data() + idx0) == rep.entries[0].path_hash);
+        bad[idx0] ^= 0x01;
+        write_binary_file(corrupt_hash_path, bad);
+        pxp_pack::InspectReport r;
+        std::string cerr;
+        CHECK(!pxp_pack::inspect_pxp_archive(corrupt_hash_path.string(), r, false, &cerr));
+        CHECK(cerr.find("hash") != std::string::npos);
+    }
+
+    // 2. Truncated payload (last payload cut short).
+    const fs::path corrupt_trunc_path = tmp_root / "corrupt_truncated.pxp";
+    {
+        auto bad = pristine;
+        std::uint64_t max_end = 0;
+        for (const auto& e : rep.entries) {
+            max_end = std::max(max_end, e.data_offset + static_cast<std::uint64_t>(e.stored_size));
+        }
+        CHECK(max_end == bad.size());
+        bad.resize(bad.size() - 4);
+        write_binary_file(corrupt_trunc_path, bad);
+        pxp_pack::InspectReport r;
+        std::string cerr;
+        CHECK(!pxp_pack::inspect_pxp_archive(corrupt_trunc_path.string(), r, true, &cerr));
+        CHECK(!cerr.empty());
+    }
+
+    // 3. Bad LZ4 block: metadata inspection passes, --verify fails.
+    const fs::path corrupt_lz4_path = tmp_root / "corrupt_lz4.pxp";
+    {
+        CHECK(rx_e != nullptr);
+        if (rx_e != nullptr) {
+            CHECK(rx_e->stored_size >= 3);
+            auto bad = pristine;
+            std::memset(bad.data() + rx_e->data_offset, 0, rx_e->stored_size);
+            write_binary_file(corrupt_lz4_path, bad);
+            pxp_pack::InspectReport r_meta;
+            std::string cerr;
+            CHECK(pxp_pack::inspect_pxp_archive(corrupt_lz4_path.string(), r_meta, false, &cerr));
+            pxp_pack::InspectReport r;
+            CHECK(!pxp_pack::inspect_pxp_archive(corrupt_lz4_path.string(), r, true, &cerr));
+            CHECK(cerr.find("LZ4") != std::string::npos);
+            CHECK(cerr.find("data/map001.rxdata") != std::string::npos);
+        }
+    }
+
+    // 4. Bad TEX_PICA header (uncompressed archive so the header is directly editable).
+    const fs::path out_tex_none = tmp_root / "inspect_tex_none.pxp";
+    const fs::path corrupt_tex_format_path = tmp_root / "corrupt_tex_format.pxp";
+    const fs::path corrupt_tex_grid_path = tmp_root / "corrupt_tex_grid.pxp";
+    {
+        pxp_pack::PackOptions no_tex_opts = opts;
+        no_tex_opts.tex_format = pxp_pack::TexFormatOption::Auto;
+        no_tex_opts.compress_tex = pxp_pack::CompressionType::None;
+        no_tex_opts.output_path = out_tex_none.string();
+        pxp_pack::PackStats st{};
+        CHECK(pxp_pack::pack_to_pxp(no_tex_opts, st, &err));
+        pxp_pack::InspectReport pre;
+        CHECK(pxp_pack::inspect_pxp_archive(out_tex_none.string(), pre, false, &err));
+        const pxp_pack::PxpIndexEntryInfo* tex_e = nullptr;
+        for (const auto& e : pre.entries) {
+            if (e.asset_type == pxp_pack::AssetType::TexPica &&
+                e.compression == pxp_pack::CompressionType::None &&
+                e.logical_path == "graphics/pictures/grid") {
+                tex_e = &e;
+                break;
+            }
+        }
+        CHECK(tex_e != nullptr);
+        if (tex_e != nullptr) {
+            const auto none_bytes = read_binary_file(out_tex_none);
+
+            // Invalid pixel_format byte at header offset 0x0E.
+            auto bad_fmt = none_bytes;
+            bad_fmt[tex_e->data_offset + 0x0E] = 0x7F;
+            write_binary_file(corrupt_tex_format_path, bad_fmt);
+            pxp_pack::InspectReport r_meta;
+            std::string cerr;
+            CHECK(pxp_pack::inspect_pxp_archive(corrupt_tex_format_path.string(), r_meta, false,
+                                                &cerr));
+            pxp_pack::InspectReport r;
+            CHECK(!pxp_pack::inspect_pxp_archive(corrupt_tex_format_path.string(), r, true,
+                                                 &cerr));
+            CHECK(cerr.find("TEX_PICA") != std::string::npos);
+
+            // Inconsistent page_count at header offset 0x04 (grid is 2x2 = 4 pages).
+            auto bad_grid = none_bytes;
+            pxp_pack::write_u16_le(bad_grid.data() + tex_e->data_offset + 0x04, 3);
+            write_binary_file(corrupt_tex_grid_path, bad_grid);
+            pxp_pack::InspectReport r_grid;
+            CHECK(!pxp_pack::inspect_pxp_archive(corrupt_tex_grid_path.string(), r_grid, true,
+                                                 &cerr));
+            CHECK(cerr.find("TEX_PICA") != std::string::npos);
+        }
+    }
+
+    // 5. Bad AUD_ADPCM header (invalid channel count).
+    const fs::path corrupt_adpcm_path = tmp_root / "corrupt_adpcm.pxp";
+    {
+        CHECK(blip_e != nullptr);
+        if (blip_e != nullptr) {
+            auto bad = pristine;
+            bad[blip_e->data_offset + 0x04] = 3;
+            write_binary_file(corrupt_adpcm_path, bad);
+            pxp_pack::InspectReport r_meta;
+            std::string cerr;
+            CHECK(pxp_pack::inspect_pxp_archive(corrupt_adpcm_path.string(), r_meta, false, &cerr));
+            pxp_pack::InspectReport r;
+            CHECK(!pxp_pack::inspect_pxp_archive(corrupt_adpcm_path.string(), r, true, &cerr));
+            CHECK(cerr.find("AUD_ADPCM") != std::string::npos);
+        }
+    }
+
+    // CLI --inspect [--verify] [--quiet] [--report].
+#ifdef PXP_PACK_BIN_PATH
+    {
+        const fs::path cli_log = tmp_root / "inspect_cli.txt";
+        const fs::path cli_json = tmp_root / "inspect_cli.json";
+        const std::string cmd = std::string("\"") + PXP_PACK_BIN_PATH + "\" --inspect \"" +
+                                out_auto.string() + "\" --verify --report \"" +
+                                cli_json.string() + "\" > \"" + cli_log.string() + "\" 2>&1";
+        CHECK(std::system(cmd.c_str()) == 0);
+        const auto log_bytes = read_binary_file(cli_log);
+        const std::string log_text(log_bytes.begin(), log_bytes.end());
+        CHECK(log_text.find("PXP v1.0, 5 entries") != std::string::npos);
+        CHECK(log_text.find("verified: yes") != std::string::npos);
+        CHECK(log_text.find("RGBA5551=1") != std::string::npos);
+        CHECK(log_text.find("audio:    1 ADPCM") != std::string::npos);
+        const auto json_bytes = read_binary_file(cli_json);
+        const std::string json_text(json_bytes.begin(), json_bytes.end());
+        CHECK(json_text.find("\"payloads_verified\": true") != std::string::npos);
+        CHECK(json_text.find("\"aud_adpcm_count\": 1") != std::string::npos);
+
+        // --quiet suppresses stdout while still validating successfully.
+        const fs::path quiet_log = tmp_root / "inspect_cli_quiet.txt";
+        const std::string qcmd = std::string("\"") + PXP_PACK_BIN_PATH + "\" --inspect \"" +
+                                 out_auto.string() + "\" --verify --quiet > \"" +
+                                 quiet_log.string() + "\" 2>&1";
+        CHECK(std::system(qcmd.c_str()) == 0);
+        const auto qbytes = read_binary_file(quiet_log);
+        CHECK(qbytes.empty());
+
+        // Corrupt archive fails with a non-zero exit code under --inspect --verify.
+        const std::string bad_cmd = std::string("\"") + PXP_PACK_BIN_PATH + "\" --inspect \"" +
+                                    corrupt_tex_format_path.string() + "\" --verify > \"" +
+                                    cli_log.string() + "\" 2>&1";
+        CHECK(std::system(bad_cmd.c_str()) != 0);
+    }
+#endif
+}
+
 void benchmark_throughput(const fs::path& tmp_root) {
     const fs::path bench_dir = tmp_root / "bench";
     fs::create_directories(bench_dir / "Graphics" / "Sprites");
@@ -1238,6 +1629,7 @@ int main() {
     test_rgssad_inputs(tmp_root);
     test_tex_lz4_compression(tmp_root);
     test_audio_hybrid_and_downsample(tmp_root);
+    test_inspect_and_verify(tmp_root);
     benchmark_throughput(tmp_root);
 
     std::error_code ec;

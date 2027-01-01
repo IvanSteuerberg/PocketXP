@@ -58,4 +58,14 @@ bool pack_audio_asset(const std::uint8_t* data,
                       std::string* out_error = nullptr,
                       std::uint32_t max_sample_rate = 0);
 
+// Attempts to transcode an MP3 buffer to Ogg Vorbis via
+// `ffmpeg -y -v error -i <in.mp3> -c:a libvorbis -q:a 4 <out.ogg>`.
+// Returns true and fills out_ogg on success. Returns false (leaving out_ogg
+// empty and out_error descriptive) when ffmpeg is unavailable, lacks libvorbis,
+// or fails to produce a valid Ogg stream, allowing callers to fall back cleanly.
+bool transcode_mp3_to_ogg_ffmpeg(const std::uint8_t* data,
+                                 std::size_t size,
+                                 std::vector<std::uint8_t>& out_ogg,
+                                 std::string* out_error = nullptr);
+
 }  // namespace pxp_pack
