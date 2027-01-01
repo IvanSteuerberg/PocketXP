@@ -15,6 +15,7 @@
 #include "audio_packer.hpp"
 #include "image_io.hpp"
 #include "lz4_codec.hpp"
+#include "pocketxp/audio/adpcm_stream.hpp"
 #include "rgssad_reader.hpp"
 #include "ruby18_patcher.hpp"
 #include "tex_packer.hpp"
@@ -82,6 +83,16 @@ bool hybrid_preserve_raw_audio(std::string_view norm, std::string_view ext, std:
         return true;
     }
     return false;
+}
+
+// Hybrid MP3 policy: long MP3 music (audio/bgm/, audio/bgs/, or large MP3 files)
+// is transcoded to Ogg Vorbis and preserved as RAW so the runtime can stream it
+// with Tremor; short SFX / small non-music MP3 files still become AUD_ADPCM.
+bool hybrid_transcode_mp3_to_ogg(std::string_view norm, std::string_view ext, std::size_t size) noexcept {
+    if (ext != ".mp3" || is_se_audio_path(norm)) {
+        return false;
+    }
+    return is_long_music_path(norm) || size >= kHybridShortAudioBytes;
 }
 
 int collision_priority(std::string_view ext) noexcept {
@@ -181,6 +192,25 @@ WorkOutput process_item(const SourceItem& item, const PackOptions& opts) {
             res.warning = item.norm_path + ": image decode failed (" + dec_err + "), storing raw";
         }
     } else if (is_audio_ext(item.ext)) {
+        std::string transcode_warning;
+        if (opts.audio_mode == AudioModeOption::Hybrid &&
+            hybrid_transcode_mp3_to_ogg(item.norm_path, item.ext, raw_size)) {
+            std::vector<std::uint8_t> ogg_bytes;
+            std::string transcode_err;
+            if (transcode_mp3_to_ogg_ffmpeg(raw_ptr, raw_size, ogg_bytes, &transcode_err) &&
+                !ogg_bytes.empty()) {
+                res.asset_type = AssetType::Raw;
+                res.preferred_key = strip_extension(item.norm_path) + ".ogg";
+                res.compression = CompressionType::None;
+                res.uncompressed_size = static_cast<std::uint32_t>(ogg_bytes.size());
+                res.stored_payload = std::move(ogg_bytes);
+                res.ok = true;
+                return res;
+            }
+            transcode_warning = item.norm_path + ": MP3->OGG transcode unavailable (" +
+                                (transcode_err.empty() ? std::string("ffmpeg failed") : transcode_err) +
+                                "), using hybrid fallback";
+        }
         AudioModeOption effective_mode = opts.audio_mode;
         if (effective_mode == AudioModeOption::Hybrid) {
             effective_mode = hybrid_preserve_raw_audio(item.norm_path, item.ext, raw_size)
@@ -199,12 +229,18 @@ WorkOutput process_item(const SourceItem& item, const PackOptions& opts) {
                 res.uncompressed_size = static_cast<std::uint32_t>(apr.payload.size());
                 res.stored_payload = std::move(apr.payload);
                 res.aud_converted = true;
+                res.warning = transcode_warning;
                 res.ok = true;
                 return res;
             }
             res.aud_raw_fallback = (effective_mode == AudioModeOption::Adpcm);
             if (!apr.warning.empty()) {
                 res.warning = item.norm_path + ": " + apr.warning;
+            }
+            if (!transcode_warning.empty()) {
+                res.warning = res.warning.empty()
+                                  ? transcode_warning
+                                  : (transcode_warning + "; " + res.warning);
             }
             res.asset_type = AssetType::Raw;
             res.preferred_key = item.norm_path;
@@ -215,6 +251,9 @@ WorkOutput process_item(const SourceItem& item, const PackOptions& opts) {
             return res;
         }
         res.warning = item.norm_path + ": audio pack failed (" + aud_err + "), storing raw";
+        if (!transcode_warning.empty()) {
+            res.warning = transcode_warning + "; " + res.warning;
+        }
     } else if (opts.rewrite_ruby18 && item.ext == ".rb") {
         std::string text(reinterpret_cast<const char*>(raw_ptr), raw_size);
         Ruby18PatchResult patched = rewrite_ruby18_source(text);
@@ -313,6 +352,124 @@ const char* audio_mode_name(AudioModeOption opt) noexcept {
 
 const char* compression_name(CompressionType type) noexcept {
     return type == CompressionType::Lz4 ? "lz4" : "none";
+}
+
+bool is_pow2_page_dim(std::uint16_t dim) noexcept {
+    if (dim < 8 || dim > pocketxp::pal::TexPicaHeader::kMaxPageDimension) {
+        return false;
+    }
+    return (dim & static_cast<std::uint16_t>(dim - 1)) == 0;
+}
+
+std::size_t expected_tex_page_bytes(std::uint16_t w_pot,
+                                    std::uint16_t h_pot,
+                                    pocketxp::pal::PixelFormat fmt) noexcept {
+    const std::size_t pixels = static_cast<std::size_t>(w_pot) * h_pot;
+    switch (fmt) {
+        case pocketxp::pal::PixelFormat::ETC1: return pixels / 2;
+        case pocketxp::pal::PixelFormat::ETC1A4: return pixels;
+        case pocketxp::pal::PixelFormat::RGBA5551:
+        case pocketxp::pal::PixelFormat::RGBA4444: return pixels * 2;
+        case pocketxp::pal::PixelFormat::RGBA8888: return pixels * 4;
+    }
+    return pixels * 4;
+}
+
+// Validates a decompressed TEX_PICA payload beyond the basic parser checks:
+// header geometry, 2D page grid consistency, POT page dimensions, per-page
+// byte sizes and exact payload length.
+bool validate_tex_pica_payload(const std::vector<std::uint8_t>& payload,
+                               const std::string& logical_path,
+                               pocketxp::pal::TexPicaHeader& out_header,
+                               std::string& out_error) {
+    pocketxp::pal::TexPicaHeader h{};
+    std::vector<ParsedTexPage> pages;
+    std::string perr;
+    if (!parse_tex_pica_payload(payload.data(), payload.size(), h, pages, &perr)) {
+        out_error = logical_path + ": invalid TEX_PICA payload (" + perr + ")";
+        return false;
+    }
+    if (h.orig_width == 0 || h.orig_height == 0) {
+        out_error = logical_path + ": TEX_PICA header has zero dimensions";
+        return false;
+    }
+    if (h.page_stride_x == 0 || h.page_stride_y == 0 ||
+        h.page_stride_x > pocketxp::pal::TexPicaHeader::kMaxPageDimension ||
+        h.page_stride_y > pocketxp::pal::TexPicaHeader::kMaxPageDimension) {
+        out_error = logical_path + ": TEX_PICA header has invalid page stride";
+        return false;
+    }
+    const std::uint32_t expected_cols =
+        (static_cast<std::uint32_t>(h.orig_width) + h.page_stride_x - 1u) / h.page_stride_x;
+    const std::uint32_t expected_rows =
+        (static_cast<std::uint32_t>(h.orig_height) + h.page_stride_y - 1u) / h.page_stride_y;
+    if (h.page_cols != expected_cols || h.page_rows != expected_rows ||
+        static_cast<std::uint32_t>(h.page_count) != expected_cols * expected_rows) {
+        out_error = logical_path + ": TEX_PICA header page grid does not match image dimensions";
+        return false;
+    }
+
+    std::size_t expected_end = kTexPicaHeaderSize;
+    for (std::size_t i = 0; i < pages.size(); ++i) {
+        const auto& desc = pages[i].desc;
+        if (!is_pow2_page_dim(desc.page_w_pot) || !is_pow2_page_dim(desc.page_h_pot)) {
+            out_error = logical_path + ": TEX_PICA page " + std::to_string(i) +
+                        " has non-power-of-two dimensions";
+            return false;
+        }
+        const std::uint32_t col = static_cast<std::uint32_t>(i) % h.page_cols;
+        const std::uint32_t row = static_cast<std::uint32_t>(i) / h.page_cols;
+        const std::uint32_t expect_w = std::min<std::uint32_t>(
+            h.page_stride_x, static_cast<std::uint32_t>(h.orig_width) - col * h.page_stride_x);
+        const std::uint32_t expect_h = std::min<std::uint32_t>(
+            h.page_stride_y, static_cast<std::uint32_t>(h.orig_height) - row * h.page_stride_y);
+        if (desc.logical_w != expect_w || desc.logical_h != expect_h ||
+            desc.logical_w == 0 || desc.logical_h == 0 ||
+            desc.logical_w > desc.page_w_pot || desc.logical_h > desc.page_h_pot) {
+            out_error = logical_path + ": TEX_PICA page " + std::to_string(i) +
+                        " logical dimensions do not match the pagination grid";
+            return false;
+        }
+        const std::size_t expected_bytes =
+            expected_tex_page_bytes(desc.page_w_pot, desc.page_h_pot, h.pixel_format);
+        if (desc.byte_size != expected_bytes) {
+            out_error = logical_path + ": TEX_PICA page " + std::to_string(i) +
+                        " byte_size does not match its pixel format and dimensions";
+            return false;
+        }
+        expected_end += kTexPageDescSize + static_cast<std::size_t>(desc.byte_size);
+    }
+    if (expected_end != payload.size()) {
+        out_error = logical_path + ": TEX_PICA payload size does not match its page table";
+        return false;
+    }
+    out_header = h;
+    return true;
+}
+
+bool validate_aud_adpcm_payload(const std::vector<std::uint8_t>& payload,
+                                std::uint16_t asset_flags,
+                                const std::string& logical_path,
+                                std::string& out_error) {
+    pocketxp::pal::AdpcmStreamHeader header{};
+    std::size_t data_offset = 0;
+    std::string perr;
+    if (!pocketxp::audio::parse_adpcm_stream(payload.data(), payload.size(), header, data_offset,
+                                            &perr)) {
+        out_error = logical_path + ": invalid AUD_ADPCM payload (" + perr + ")";
+        return false;
+    }
+    const bool stereo_flag = (asset_flags & kAssetFlagAudStereo) != 0;
+    if (stereo_flag != (header.channels == 2)) {
+        out_error = logical_path + ": AUD_ADPCM stereo flag does not match channel count";
+        return false;
+    }
+    const bool loop_flag = (asset_flags & kAssetFlagAudHasLoop) != 0;
+    if (loop_flag != (header.loop_length > 0)) {
+        out_error = logical_path + ": AUD_ADPCM loop flag does not match loop range";
+        return false;
+    }
+    return true;
 }
 
 }  // namespace
@@ -844,6 +1001,346 @@ bool read_pxp_entry_payload(const std::string& pxp_path,
     }
     if (out_error) *out_error = "unsupported .pxp compression type";
     return false;
+}
+
+std::string format_inspect_summary(const std::string& pxp_path, const InspectReport& report) {
+    const double file_mb = static_cast<double>(report.file_size) / (1024.0 * 1024.0);
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2);
+    oss << "pxp-pack inspect: " << pxp_path << "\n"
+        << "  archive:  PXP v" << report.header.version_major << "."
+        << report.header.version_minor << ", " << report.header.entry_count << " entries, "
+        << report.file_size << " bytes (" << file_mb << " MB), flags=0x" << std::hex
+        << std::setw(8) << std::setfill('0') << report.header.flags << std::dec
+        << std::setfill(' ') << "\n"
+        << "  verified: "
+        << (report.payloads_verified
+                ? "yes (LZ4, TEX_PICA and AUD_ADPCM payloads validated)"
+                : "no (pass --verify to decompress and validate payloads)")
+        << "\n"
+        << "  textures: " << report.tex_count;
+    if (report.payloads_verified) {
+        oss << " (" << report.tex_pages_total << " pages, " << report.tex_paginated_count
+            << " paginated)"
+            << " [ETC1=" << report.tex_etc1_count
+            << " ETC1A4=" << report.tex_etc1a4_count
+            << " RGBA5551=" << report.tex_rgba5551_count
+            << " RGBA4444=" << report.tex_rgba4444_count
+            << " RGBA8888=" << report.tex_rgba8888_count << "]";
+    } else {
+        oss << " (page/format breakdown requires --verify)";
+    }
+    oss << "\n"
+        << "  audio:    " << report.aud_adpcm_count << " ADPCM (" << report.aud_stored_bytes
+        << " bytes)\n"
+        << "  raw:      " << report.raw_count << " (" << report.raw_compressed_count << " LZ4, "
+        << report.raw_stored_bytes << " bytes)"
+        << " | script patches: " << report.script_patch_count << " (" << report.script_stored_bytes
+        << " bytes)\n"
+        << "  bytes:    " << report.stored_bytes << " stored / " << report.uncompressed_bytes
+        << " uncompressed; LZ4: " << report.lz4_entry_count << " entries ("
+        << report.lz4_stored_bytes << " -> " << report.lz4_uncompressed_bytes << " bytes)\n"
+        << "  warnings: " << report.warning_count << "\n";
+    if (!report.warnings_summary.empty()) {
+        oss << report.warnings_summary << "\n";
+    }
+    return oss.str();
+}
+
+std::string format_inspect_report_json(const std::string& pxp_path, const InspectReport& report) {
+    const double file_mb = static_cast<double>(report.file_size) / (1024.0 * 1024.0);
+    std::ostringstream oss;
+    oss << "{\n"
+        << "  \"archive\": \"" << json_escape(pxp_path) << "\",\n"
+        << "  \"version_major\": " << report.header.version_major << ",\n"
+        << "  \"version_minor\": " << report.header.version_minor << ",\n"
+        << "  \"flags\": " << report.header.flags << ",\n"
+        << "  \"entry_count\": " << report.header.entry_count << ",\n"
+        << "  \"index_offset\": " << report.header.index_offset << ",\n"
+        << "  \"strings_offset\": " << report.header.strings_offset << ",\n"
+        << "  \"strings_size\": " << report.header.strings_size << ",\n"
+        << "  \"file_size\": " << report.file_size << ",\n"
+        << "  \"file_mb\": " << std::fixed << std::setprecision(4) << file_mb << ",\n"
+        << "  \"payloads_verified\": " << (report.payloads_verified ? "true" : "false") << ",\n"
+        << "  \"fat32_limit_exceeded\": " << (report.fat32_limit_exceeded ? "true" : "false")
+        << ",\n"
+        << "  \"warning_count\": " << report.warning_count << ",\n"
+        << "  \"raw_count\": " << report.raw_count << ",\n"
+        << "  \"raw_compressed_count\": " << report.raw_compressed_count << ",\n"
+        << "  \"tex_count\": " << report.tex_count << ",\n"
+        << "  \"tex_paginated_count\": " << report.tex_paginated_count << ",\n"
+        << "  \"tex_pages_total\": " << report.tex_pages_total << ",\n"
+        << "  \"tex_etc1_count\": " << report.tex_etc1_count << ",\n"
+        << "  \"tex_etc1a4_count\": " << report.tex_etc1a4_count << ",\n"
+        << "  \"tex_rgba5551_count\": " << report.tex_rgba5551_count << ",\n"
+        << "  \"tex_rgba4444_count\": " << report.tex_rgba4444_count << ",\n"
+        << "  \"tex_rgba8888_count\": " << report.tex_rgba8888_count << ",\n"
+        << "  \"aud_adpcm_count\": " << report.aud_adpcm_count << ",\n"
+        << "  \"script_patch_count\": " << report.script_patch_count << ",\n"
+        << "  \"lz4_entry_count\": " << report.lz4_entry_count << ",\n"
+        << "  \"stored_bytes\": " << report.stored_bytes << ",\n"
+        << "  \"uncompressed_bytes\": " << report.uncompressed_bytes << ",\n"
+        << "  \"lz4_stored_bytes\": " << report.lz4_stored_bytes << ",\n"
+        << "  \"lz4_uncompressed_bytes\": " << report.lz4_uncompressed_bytes << ",\n"
+        << "  \"raw_stored_bytes\": " << report.raw_stored_bytes << ",\n"
+        << "  \"tex_stored_bytes\": " << report.tex_stored_bytes << ",\n"
+        << "  \"tex_uncompressed_bytes\": " << report.tex_uncompressed_bytes << ",\n"
+        << "  \"aud_stored_bytes\": " << report.aud_stored_bytes << ",\n"
+        << "  \"script_stored_bytes\": " << report.script_stored_bytes << "\n"
+        << "}\n";
+    return oss.str();
+}
+
+bool inspect_pxp_archive(const std::string& pxp_path,
+                         InspectReport& out,
+                         bool verify_payloads,
+                         std::string* out_error) {
+    out = {};
+    out.payloads_verified = false;
+
+    std::error_code ec;
+    const auto fs_size = fs::file_size(fs::path(pxp_path), ec);
+    if (ec) {
+        if (out_error) *out_error = "failed to stat .pxp archive: " + pxp_path;
+        return false;
+    }
+
+    PxpHeaderInfo header{};
+    std::vector<PxpIndexEntryInfo> entries;
+    std::string err;
+    if (!read_pxp_directory(pxp_path, header, entries, &err)) {
+        if (out_error) *out_error = err;
+        return false;
+    }
+
+    if (header.version_major != kPxpVersionMajor) {
+        if (out_error) {
+            *out_error = "unsupported .pxp version " + std::to_string(header.version_major) + "." +
+                         std::to_string(header.version_minor);
+        }
+        return false;
+    }
+    if (header.index_offset < kPxpHeaderSize) {
+        if (out_error) *out_error = ".pxp index table overlaps the 64-byte header";
+        return false;
+    }
+    const std::uint64_t index_bytes =
+        static_cast<std::uint64_t>(header.entry_count) * kPxpIndexEntrySize;
+    if (header.strings_offset < header.index_offset + index_bytes) {
+        if (out_error) *out_error = ".pxp string table overlaps the index table";
+        return false;
+    }
+
+    out.header = header;
+    out.entries = entries;
+    out.file_size = static_cast<std::uint64_t>(fs_size);
+
+    std::vector<std::string> warnings;
+    auto add_warning = [&](std::string w) { warnings.push_back(std::move(w)); };
+
+    if ((header.flags & ~kPxpFlagHasScriptPatches) != 0) {
+        std::ostringstream ws;
+        ws << "archive header has unknown flag bits 0x" << std::hex
+           << (header.flags & ~kPxpFlagHasScriptPatches);
+        add_warning(ws.str());
+    }
+    if (header.index_offset != kPxpHeaderSize) {
+        add_warning("index table does not start immediately after the 64-byte header");
+    }
+
+    if (header.strings_offset > out.file_size ||
+        header.strings_size > out.file_size - header.strings_offset) {
+        if (out_error) *out_error = ".pxp string table exceeds file bounds";
+        return false;
+    }
+    const std::uint64_t tables_end = header.strings_offset + header.strings_size;
+    std::uint64_t max_payload_end = tables_end;
+    std::unordered_set<std::string> seen_paths;
+    seen_paths.reserve(entries.size() * 2 + 16);
+
+    auto fail = [&](const std::string& message) {
+        if (out_error) *out_error = message;
+        return false;
+    };
+
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        const auto& e = entries[i];
+        if (e.logical_path.empty()) {
+            return fail(".pxp entry " + std::to_string(i) + " has an empty path");
+        }
+        if (normalize_rel_path(e.logical_path) != e.logical_path) {
+            return fail(".pxp entry '" + e.logical_path + "' path is not normalized");
+        }
+        if (fnv1a_64(e.logical_path) != e.path_hash) {
+            return fail(".pxp entry '" + e.logical_path +
+                        "': FNV-1a path_hash mismatch (TOC corrupted)");
+        }
+        if (i > 0) {
+            const auto& prev = entries[i - 1];
+            if (e.path_hash < prev.path_hash) {
+                return fail(".pxp index table is not sorted by path_hash at entry '" +
+                            e.logical_path + "'");
+            }
+            if (e.path_hash == prev.path_hash && !(prev.logical_path < e.logical_path)) {
+                return fail(".pxp index table is not sorted by path at entry '" +
+                            e.logical_path + "'");
+            }
+        }
+        if (!seen_paths.insert(e.logical_path).second) {
+            return fail(".pxp duplicate index entry path: " + e.logical_path);
+        }
+        if (static_cast<std::uint8_t>(e.asset_type) >
+            static_cast<std::uint8_t>(AssetType::ScriptPatch)) {
+            return fail(".pxp entry '" + e.logical_path + "' has an invalid asset_type");
+        }
+        if (static_cast<std::uint8_t>(e.compression) >
+            static_cast<std::uint8_t>(CompressionType::Lz4)) {
+            return fail(".pxp entry '" + e.logical_path + "' has an invalid compression type");
+        }
+        if (e.compression == CompressionType::None && e.uncompressed_size != e.stored_size) {
+            return fail(".pxp entry '" + e.logical_path +
+                        "' is uncompressed but stored_size != uncompressed_size");
+        }
+        if (e.data_offset < tables_end) {
+            return fail(".pxp entry '" + e.logical_path +
+                        "' payload offset overlaps the archive tables");
+        }
+        if (e.data_offset > out.file_size ||
+            static_cast<std::uint64_t>(e.stored_size) > out.file_size - e.data_offset) {
+            return fail(".pxp entry '" + e.logical_path + "' payload exceeds file bounds");
+        }
+        if ((e.data_offset % kPxpPayloadAlign) != 0) {
+            add_warning("entry '" + e.logical_path + "' payload offset is not 64-byte aligned");
+        }
+        max_payload_end = std::max(max_payload_end,
+                                   e.data_offset + static_cast<std::uint64_t>(e.stored_size));
+
+        out.stored_bytes += e.stored_size;
+        out.uncompressed_bytes += e.uncompressed_size;
+        if (e.compression == CompressionType::Lz4) {
+            ++out.lz4_entry_count;
+            out.lz4_stored_bytes += e.stored_size;
+            out.lz4_uncompressed_bytes += e.uncompressed_size;
+        }
+        switch (e.asset_type) {
+            case AssetType::TexPica:
+                ++out.tex_count;
+                out.tex_stored_bytes += e.stored_size;
+                out.tex_uncompressed_bytes += e.uncompressed_size;
+                break;
+            case AssetType::AudAdpcm:
+                ++out.aud_adpcm_count;
+                out.aud_stored_bytes += e.stored_size;
+                break;
+            case AssetType::ScriptPatch:
+                ++out.script_patch_count;
+                out.script_stored_bytes += e.stored_size;
+                if (e.compression == CompressionType::Lz4) {
+                    ++out.raw_compressed_count;
+                }
+                break;
+            case AssetType::Raw:
+            default:
+                ++out.raw_count;
+                out.raw_stored_bytes += e.stored_size;
+                if (e.compression == CompressionType::Lz4) {
+                    ++out.raw_compressed_count;
+                }
+                break;
+        }
+    }
+
+    if (out.file_size > max_payload_end) {
+        add_warning("archive has " + std::to_string(out.file_size - max_payload_end) +
+                    " trailing bytes beyond the last payload");
+    }
+    const bool has_patch_flag = (header.flags & kPxpFlagHasScriptPatches) != 0;
+    if (has_patch_flag != (out.script_patch_count > 0)) {
+        add_warning(std::string("header SCRIPT_PATCH flag is ") +
+                    (has_patch_flag ? "set but no SCRIPT_PATCH entries exist"
+                                    : "clear but SCRIPT_PATCH entries exist"));
+    }
+    out.fat32_limit_exceeded = (out.file_size >= kFat32MaxFileBytes);
+    if (out.fat32_limit_exceeded) {
+        add_warning("archive is " + std::to_string(out.file_size) +
+                    " bytes, which reaches or exceeds the FAT32 4 GiB file-size limit (" +
+                    std::to_string(kFat32MaxFileBytes) +
+                    " bytes); it cannot be copied to an SD card");
+    }
+
+    if (verify_payloads) {
+        std::ifstream ifs(pxp_path, std::ios::binary);
+        if (!ifs) {
+            return fail("failed to open .pxp archive: " + pxp_path);
+        }
+        for (const auto& e : entries) {
+            std::vector<std::uint8_t> stored(e.stored_size);
+            if (e.stored_size > 0) {
+                ifs.clear();
+                ifs.seekg(static_cast<std::streamoff>(e.data_offset), std::ios::beg);
+                ifs.read(reinterpret_cast<char*>(stored.data()),
+                         static_cast<std::streamsize>(e.stored_size));
+                if (!ifs) {
+                    return fail("failed to read payload for entry '" + e.logical_path + "'");
+                }
+            }
+            std::vector<std::uint8_t> payload;
+            if (e.compression == CompressionType::Lz4) {
+                std::string lz4_err;
+                if (!lz4_decompress_block(stored.data(), stored.size(), e.uncompressed_size,
+                                          payload, &lz4_err)) {
+                    return fail("entry '" + e.logical_path + "': LZ4 decompression failed (" +
+                                lz4_err + ")");
+                }
+            } else {
+                payload = std::move(stored);
+            }
+            if (payload.size() != static_cast<std::size_t>(e.uncompressed_size)) {
+                return fail("entry '" + e.logical_path +
+                            "' payload size does not match uncompressed_size");
+            }
+
+            if (e.asset_type == AssetType::TexPica) {
+                pocketxp::pal::TexPicaHeader th{};
+                std::string terr;
+                if (!validate_tex_pica_payload(payload, e.logical_path, th, terr)) {
+                    return fail(terr);
+                }
+                if (th.page_count > 1) {
+                    ++out.tex_paginated_count;
+                }
+                out.tex_pages_total += th.page_count;
+                switch (th.pixel_format) {
+                    case pocketxp::pal::PixelFormat::ETC1: ++out.tex_etc1_count; break;
+                    case pocketxp::pal::PixelFormat::ETC1A4: ++out.tex_etc1a4_count; break;
+                    case pocketxp::pal::PixelFormat::RGBA5551: ++out.tex_rgba5551_count; break;
+                    case pocketxp::pal::PixelFormat::RGBA4444: ++out.tex_rgba4444_count; break;
+                    case pocketxp::pal::PixelFormat::RGBA8888: ++out.tex_rgba8888_count; break;
+                }
+            } else if (e.asset_type == AssetType::AudAdpcm) {
+                std::string aerr;
+                if (!validate_aud_adpcm_payload(payload, e.asset_flags, e.logical_path, aerr)) {
+                    return fail(aerr);
+                }
+            }
+        }
+        out.payloads_verified = true;
+    }
+
+    out.warning_count = static_cast<std::uint64_t>(warnings.size());
+    if (!warnings.empty()) {
+        std::ostringstream ws;
+        const std::size_t limit = std::min<std::size_t>(warnings.size(), 16);
+        for (std::size_t i = 0; i < limit; ++i) {
+            if (i > 0) ws << "\n";
+            ws << "  warning: " << warnings[i];
+        }
+        if (warnings.size() > limit) {
+            ws << "\n  ... and " << (warnings.size() - limit) << " more warnings";
+        }
+        out.warnings_summary = ws.str();
+    }
+    return true;
 }
 
 }  // namespace pxp_pack
