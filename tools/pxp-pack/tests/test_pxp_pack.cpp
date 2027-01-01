@@ -441,7 +441,7 @@ void test_etc1_and_swizzle_roundtrip() {
         tpr_opaque.payload.data() + pages[0].data_offset,
         pages[0].desc.page_w_pot, pages[0].desc.page_h_pot, hdr.pixel_format);
     const double etc1_psnr = compute_psnr_db(opaque_img.rgba.data(), dec_etc1.data(), w * h, true);
-    CHECK(etc1_psnr > 28.0);
+    CHECK(etc1_psnr >= 38.0);
 
     // ETC1A4 smooth-alpha selection & exact 4-bit alpha fidelity.
     pxp_pack::TexPackResult tpr_alpha;
@@ -452,12 +452,323 @@ void test_etc1_and_swizzle_roundtrip() {
         tpr_alpha.payload.data() + pages[0].data_offset,
         pages[0].desc.page_w_pot, pages[0].desc.page_h_pot, hdr.pixel_format);
     const double etc1a4_psnr = compute_psnr_db(alpha_img.rgba.data(), dec_etc1a4.data(), w * h, false);
-    CHECK(etc1a4_psnr > 28.0);
+    CHECK(etc1a4_psnr >= 39.0);
     for (std::size_t i = 0; i < w * h; ++i) {
         CHECK(dec_etc1a4[i * 4 + 3] == alpha_img.rgba[i * 4 + 3]);
     }
     std::cout << "  ETC1 PSNR: " << std::fixed << std::setprecision(2) << etc1_psnr
               << " dB, ETC1A4 PSNR: " << etc1a4_psnr << " dB\n";
+}
+
+void test_etc1_fast_paths() {
+    std::string err;
+
+    // --- Uniform solid-color 4x4 blocks: exact RGB fidelity for RGB444 and
+    // RGB555 palette values, including bright white, pure black, and mid-tones. ---
+    struct Color3 {
+        std::uint8_t r;
+        std::uint8_t g;
+        std::uint8_t b;
+    };
+    auto e4 = [](int q) { return static_cast<std::uint8_t>((q << 4) | q); };
+    auto e5 = [](int q) { return static_cast<std::uint8_t>((q << 3) | (q >> 2)); };
+
+    std::vector<Color3> palette;
+    for (int q = 0; q < 16; ++q) {
+        const std::uint8_t v = e4(q);
+        palette.push_back({v, v, v});
+    }
+    for (int q = 0; q < 32; ++q) {
+        const std::uint8_t v = e5(q);
+        palette.push_back({v, v, v});
+    }
+    const Color3 exact_colors[] = {
+        {204, 102, 51}, {0, 17, 34}, {0, 17, 51}, {0, 17, 68},
+        {0, 17, 85}, {0, 17, 102}, {0, 17, 119}, {0, 17, 136},
+        {0, 8, 16}, {0, 8, 24}, {0, 8, 33}, {0, 8, 41},
+        {0, 8, 49}, {0, 8, 57}, {0, 8, 66}, {0, 8, 74},
+    };
+    for (const auto& c : exact_colors) {
+        palette.push_back(c);
+    }
+    CHECK(palette.size() == 64);
+    const std::uint32_t sw = 32;
+    const std::uint32_t sh = 32;
+    pxp_pack::RgbaImage solid_img{sw, sh, std::vector<std::uint8_t>(sw * sh * 4, 255)};
+    for (std::uint32_t y = 0; y < sh; ++y) {
+        for (std::uint32_t x = 0; x < sw; ++x) {
+            const std::size_t bi =
+                static_cast<std::size_t>(y / 4) * (sw / 4) + (x / 4);
+            const auto& c = palette[bi];
+            const std::size_t off = (static_cast<std::size_t>(y) * sw + x) * 4;
+            solid_img.rgba[off + 0] = c.r;
+            solid_img.rgba[off + 1] = c.g;
+            solid_img.rgba[off + 2] = c.b;
+        }
+    }
+
+    pxp_pack::TexPackResult solid_res;
+    CHECK(pxp_pack::pack_texture_pica(
+        solid_img, pxp_pack::TexFormatOption::Etc1a4, solid_res, &err));
+    CHECK(solid_res.header.pixel_format == pocketxp::pal::PixelFormat::ETC1);
+    pocketxp::pal::TexPicaHeader solid_hdr{};
+    std::vector<pxp_pack::ParsedTexPage> solid_pages;
+    CHECK(pxp_pack::parse_tex_pica_payload(
+        solid_res.payload.data(), solid_res.payload.size(), solid_hdr, solid_pages, &err));
+    CHECK(solid_pages.size() == 1);
+    const auto solid_dec = pxp_pack::deswizzle_pica_8x8(
+        solid_res.payload.data() + solid_pages[0].data_offset,
+        solid_pages[0].desc.page_w_pot, solid_pages[0].desc.page_h_pot, solid_hdr.pixel_format);
+    bool solid_exact = true;
+    for (std::size_t i = 0; i < static_cast<std::size_t>(sw) * sh; ++i) {
+        if (solid_dec[i * 4 + 0] != solid_img.rgba[i * 4 + 0] ||
+            solid_dec[i * 4 + 1] != solid_img.rgba[i * 4 + 1] ||
+            solid_dec[i * 4 + 2] != solid_img.rgba[i * 4 + 2]) {
+            solid_exact = false;
+        }
+    }
+    CHECK(solid_exact);
+    const double solid_psnr =
+        compute_psnr_db(solid_img.rgba.data(), solid_dec.data(), sw * sh, true);
+    CHECK(solid_psnr >= 99.0);
+
+    // Deterministic output across repeated runs.
+    pxp_pack::TexPackResult solid_res2;
+    CHECK(pxp_pack::pack_texture_pica(
+        solid_img, pxp_pack::TexFormatOption::Etc1a4, solid_res2, &err));
+    CHECK(solid_res2.payload == solid_res.payload);
+
+    // Broad palette coverage: every uniform block should stay within 1 LSB per
+    // channel, so overall PSNR stays above 48 dB for mixed RGB444/RGB555 triples.
+    const std::uint32_t mw = 64;
+    const std::uint32_t mh = 64;
+    pxp_pack::RgbaImage mix_img{mw, mh, std::vector<std::uint8_t>(mw * mh * 4, 255)};
+    for (std::uint32_t by = 0; by < mh / 4; ++by) {
+        for (std::uint32_t bx = 0; bx < mw / 4; ++bx) {
+            const std::uint32_t bi = by * (mw / 4) + bx;
+            const bool use5 = (bi & 1u) != 0;
+            const std::uint8_t r = use5 ? e5(static_cast<int>((bi * 5u) & 31u))
+                                        : e4(static_cast<int>((bi * 7u) & 15u));
+            const std::uint8_t g = use5 ? e5(static_cast<int>((bi * 11u + 3u) & 31u))
+                                        : e4(static_cast<int>((bi * 3u + 5u) & 15u));
+            const std::uint8_t b = use5 ? e5(static_cast<int>((bi * 17u + 7u) & 31u))
+                                        : e4(static_cast<int>((bi * 13u + 9u) & 15u));
+            for (std::uint32_t py = 0; py < 4; ++py) {
+                for (std::uint32_t px = 0; px < 4; ++px) {
+                    const std::size_t off =
+                        (static_cast<std::size_t>(by * 4 + py) * mw + bx * 4 + px) * 4;
+                    mix_img.rgba[off + 0] = r;
+                    mix_img.rgba[off + 1] = g;
+                    mix_img.rgba[off + 2] = b;
+                    mix_img.rgba[off + 3] = 255;
+                }
+            }
+        }
+    }
+    pxp_pack::TexPackResult mix_res;
+    CHECK(pxp_pack::pack_texture_pica(
+        mix_img, pxp_pack::TexFormatOption::Etc1a4, mix_res, &err));
+    pocketxp::pal::TexPicaHeader mix_hdr{};
+    std::vector<pxp_pack::ParsedTexPage> mix_pages;
+    CHECK(pxp_pack::parse_tex_pica_payload(
+        mix_res.payload.data(), mix_res.payload.size(), mix_hdr, mix_pages, &err));
+    const auto mix_dec = pxp_pack::deswizzle_pica_8x8(
+        mix_res.payload.data() + mix_pages[0].data_offset,
+        mix_pages[0].desc.page_w_pot, mix_pages[0].desc.page_h_pot, mix_hdr.pixel_format);
+    const double mix_psnr =
+        compute_psnr_db(mix_img.rgba.data(), mix_dec.data(), mw * mh, true);
+    CHECK(mix_psnr >= 48.0);
+
+    // --- Fully transparent 4x4 block fast path (ETC1A4) ---
+    const std::uint32_t tw = 16;
+    const std::uint32_t th = 16;
+    pxp_pack::RgbaImage trans_img{tw, th, std::vector<std::uint8_t>(tw * th * 4, 0)};
+    for (std::uint32_t y = 0; y < th; ++y) {
+        for (std::uint32_t x = 0; x < tw; ++x) {
+            const std::size_t off = (static_cast<std::size_t>(y) * tw + x) * 4;
+            if (x < 8 && y < 8) {
+                // Four fully transparent 4x4 blocks. Block (0..3, 0..3) has zero
+                // hidden RGB; the other three carry non-zero hidden RGB.
+                if (x >= 4 || y >= 4) {
+                    trans_img.rgba[off + 0] = static_cast<std::uint8_t>(x * 12 + 3);
+                    trans_img.rgba[off + 1] = static_cast<std::uint8_t>(y * 9 + 1);
+                    trans_img.rgba[off + 2] =
+                        static_cast<std::uint8_t>(40 + ((x + y) & 3u) * 10);
+                }
+                trans_img.rgba[off + 3] = 0;
+            } else {
+                trans_img.rgba[off + 0] = static_cast<std::uint8_t>((x * 11) & 0xFF);
+                trans_img.rgba[off + 1] = static_cast<std::uint8_t>((y * 13) & 0xFF);
+                trans_img.rgba[off + 2] = static_cast<std::uint8_t>(((x + y) * 7) & 0xFF);
+                trans_img.rgba[off + 3] = 255;
+            }
+        }
+    }
+    pxp_pack::TexPackResult trans_res;
+    CHECK(pxp_pack::pack_texture_pica(
+        trans_img, pxp_pack::TexFormatOption::Etc1a4, trans_res, &err));
+    CHECK(trans_res.header.pixel_format == pocketxp::pal::PixelFormat::ETC1A4);
+    pocketxp::pal::TexPicaHeader trans_hdr{};
+    std::vector<pxp_pack::ParsedTexPage> trans_pages;
+    CHECK(pxp_pack::parse_tex_pica_payload(
+        trans_res.payload.data(), trans_res.payload.size(), trans_hdr, trans_pages, &err));
+    CHECK(trans_pages.size() == 1);
+    // The four blocks of the top-left 8x8 tile are the first four ETC1A4 blocks
+    // in the swizzled stream; each must have an all-zero alpha word.
+    for (std::size_t i = 0; i < 4; ++i) {
+        const std::size_t blk_off = trans_pages[0].data_offset + i * 16;
+        CHECK(pxp_pack::read_u64_le(trans_res.payload.data() + blk_off) == 0);
+    }
+    const auto trans_dec = pxp_pack::deswizzle_pica_8x8(
+        trans_res.payload.data() + trans_pages[0].data_offset,
+        trans_pages[0].desc.page_w_pot, trans_pages[0].desc.page_h_pot,
+        trans_hdr.pixel_format);
+    for (std::uint32_t y = 0; y < th; ++y) {
+        for (std::uint32_t x = 0; x < tw; ++x) {
+            const std::size_t off = (static_cast<std::size_t>(y) * tw + x) * 4;
+            if (x < 8 && y < 8) {
+                CHECK(trans_dec[off + 3] == 0);
+                if (x < 4 && y < 4) {
+                    // Zero hidden RGB yields a canonical solid black color block.
+                    CHECK(trans_dec[off + 0] == 0);
+                    CHECK(trans_dec[off + 1] == 0);
+                    CHECK(trans_dec[off + 2] == 0);
+                }
+            } else {
+                CHECK(trans_dec[off + 3] == 255);
+            }
+        }
+    }
+
+    std::cout << "  ETC1 fast paths: solid palette exact (RGB444+RGB555 greys/colors), "
+              << "mixed solid PSNR: " << std::fixed << std::setprecision(2) << mix_psnr
+              << " dB, transparent blocks alpha=0 OK\n";
+}
+
+void test_etc1_checkerboard_and_throughput() {
+    std::string err;
+
+    // Checkerboard benchmark: 16x16 alternating cells with smooth internal
+    // gradients, exercised as opaque ETC1 and smooth-alpha ETC1A4.
+    const std::uint32_t cw = 64;
+    const std::uint32_t ch = 64;
+    pxp_pack::RgbaImage cb{cw, ch, std::vector<std::uint8_t>(cw * ch * 4)};
+    pxp_pack::RgbaImage cba{cw, ch, std::vector<std::uint8_t>(cw * ch * 4)};
+    for (std::uint32_t y = 0; y < ch; ++y) {
+        for (std::uint32_t x = 0; x < cw; ++x) {
+            const bool odd = (((x / 16) + (y / 16)) & 1u) != 0;
+            const int lx = static_cast<int>(x & 15u);
+            const int ly = static_cast<int>(y & 15u);
+            const std::uint8_t r = static_cast<std::uint8_t>((odd ? 64 : 160) + lx * 2);
+            const std::uint8_t g = static_cast<std::uint8_t>((odd ? 140 : 40) + ly * 2);
+            const std::uint8_t b = static_cast<std::uint8_t>(60 + (lx + ly) * 2);
+            const std::size_t off = (static_cast<std::size_t>(y) * cw + x) * 4;
+            cb.rgba[off + 0] = r;
+            cb.rgba[off + 1] = g;
+            cb.rgba[off + 2] = b;
+            cb.rgba[off + 3] = 255;
+            cba.rgba[off + 0] = r;
+            cba.rgba[off + 1] = g;
+            cba.rgba[off + 2] = b;
+            cba.rgba[off + 3] = odd ? 136 : 255;  // multiples of 17 -> exact 4-bit alpha
+        }
+    }
+
+    pxp_pack::TexPackResult cb_res;
+    CHECK(pxp_pack::pack_texture_pica(cb, pxp_pack::TexFormatOption::Etc1a4, cb_res, &err));
+    CHECK(cb_res.header.pixel_format == pocketxp::pal::PixelFormat::ETC1);
+    pocketxp::pal::TexPicaHeader cb_hdr{};
+    std::vector<pxp_pack::ParsedTexPage> cb_pages;
+    CHECK(pxp_pack::parse_tex_pica_payload(
+        cb_res.payload.data(), cb_res.payload.size(), cb_hdr, cb_pages, &err));
+    const auto cb_dec = pxp_pack::deswizzle_pica_8x8(
+        cb_res.payload.data() + cb_pages[0].data_offset,
+        cb_pages[0].desc.page_w_pot, cb_pages[0].desc.page_h_pot, cb_hdr.pixel_format);
+    const double cb_psnr = compute_psnr_db(cb.rgba.data(), cb_dec.data(), cw * ch, true);
+    CHECK(cb_psnr >= 38.0);
+
+    pxp_pack::TexPackResult cba_res;
+    CHECK(pxp_pack::pack_texture_pica(cba, pxp_pack::TexFormatOption::Etc1a4, cba_res, &err));
+    CHECK(cba_res.header.pixel_format == pocketxp::pal::PixelFormat::ETC1A4);
+    pocketxp::pal::TexPicaHeader cba_hdr{};
+    std::vector<pxp_pack::ParsedTexPage> cba_pages;
+    CHECK(pxp_pack::parse_tex_pica_payload(
+        cba_res.payload.data(), cba_res.payload.size(), cba_hdr, cba_pages, &err));
+    const auto cba_dec = pxp_pack::deswizzle_pica_8x8(
+        cba_res.payload.data() + cba_pages[0].data_offset,
+        cba_pages[0].desc.page_w_pot, cba_pages[0].desc.page_h_pot, cba_hdr.pixel_format);
+    const double cba_psnr = compute_psnr_db(cba.rgba.data(), cba_dec.data(), cw * ch, false);
+    CHECK(cba_psnr >= 39.0);
+    bool alpha_exact = true;
+    for (std::size_t i = 0; i < static_cast<std::size_t>(cw) * ch; ++i) {
+        if (cba_dec[i * 4 + 3] != cba.rgba[i * 4 + 3]) {
+            alpha_exact = false;
+        }
+    }
+    CHECK(alpha_exact);
+
+    // Throughput benchmark: synthetic 512x512 sprite sheet with 65% fully
+    // transparent 4x4 blocks.
+    const std::uint32_t bw = 512;
+    const std::uint32_t bh = 512;
+    const std::uint32_t blocks_x = bw / 4;
+    const std::uint32_t blocks_y = bh / 4;
+    const std::uint32_t total_blocks = blocks_x * blocks_y;
+    std::vector<std::uint8_t> rgba(static_cast<std::size_t>(bw) * bh * 4, 0);
+    std::uint32_t transparent_blocks = 0;
+    for (std::uint32_t by = 0; by < blocks_y; ++by) {
+        for (std::uint32_t bx = 0; bx < blocks_x; ++bx) {
+            const std::uint32_t bi = by * blocks_x + bx;
+            const bool transparent = (bi % 20u) < 13u;  // 13/20 = 65%
+            if (transparent) {
+                ++transparent_blocks;
+                continue;
+            }
+            for (std::uint32_t py = 0; py < 4; ++py) {
+                for (std::uint32_t px = 0; px < 4; ++px) {
+                    const std::uint32_t x = bx * 4 + px;
+                    const std::uint32_t y = by * 4 + py;
+                    const std::size_t off = (static_cast<std::size_t>(y) * bw + x) * 4;
+                    rgba[off + 0] = static_cast<std::uint8_t>((x * 3 + y) & 0xFFu);
+                    rgba[off + 1] = static_cast<std::uint8_t>((y * 2 + x * 5) & 0xFFu);
+                    rgba[off + 2] = static_cast<std::uint8_t>(((x ^ y) * 3) & 0xFFu);
+                    rgba[off + 3] = 255;
+                }
+            }
+        }
+    }
+    const std::uint64_t transparent_pct =
+        static_cast<std::uint64_t>(transparent_blocks) * 100u / total_blocks;
+    CHECK(transparent_pct >= 64u && transparent_pct <= 66u);
+
+    pxp_pack::RgbaImage sheet{bw, bh, std::move(rgba)};
+    pxp_pack::TexPackResult sheet_res;
+    CHECK(pxp_pack::pack_texture_pica(
+        sheet, pxp_pack::TexFormatOption::Etc1a4, sheet_res, &err));
+    CHECK(sheet_res.header.pixel_format == pocketxp::pal::PixelFormat::ETC1A4);
+    const int kIters = 3;
+    double total_s = 0.0;
+    for (int i = 0; i < kIters; ++i) {
+        const auto t0 = std::chrono::steady_clock::now();
+        CHECK(pxp_pack::pack_texture_pica(
+            sheet, pxp_pack::TexFormatOption::Etc1a4, sheet_res, &err));
+        const auto t1 = std::chrono::steady_clock::now();
+        total_s += std::chrono::duration<double>(t1 - t0).count();
+    }
+    const double avg_s = total_s / kIters;
+    const double blocks_per_sec = avg_s > 0.0 ? total_blocks / avg_s : 0.0;
+    const double mb_per_sec =
+        avg_s > 0.0
+            ? (static_cast<double>(bw) * bh * 4.0 / (1024.0 * 1024.0)) / avg_s
+            : 0.0;
+    CHECK(blocks_per_sec > 0.0);
+    CHECK(mb_per_sec > 0.0);
+
+    std::cout << "  checkerboard PSNR: ETC1 " << std::fixed << std::setprecision(2)
+              << cb_psnr << " dB, ETC1A4 " << cba_psnr << " dB\n";
+    std::cout << "  ETC1A4 throughput (512x512, 65% transparent, " << total_blocks
+              << " blocks): " << std::setprecision(1) << blocks_per_sec << " blocks/s ("
+              << mb_per_sec << " MB/s input, " << avg_s * 1000.0 << " ms)\n";
 }
 
 void test_ruby18_patcher() {
@@ -1577,6 +1888,102 @@ void test_inspect_and_verify(const fs::path& tmp_root) {
 #endif
 }
 
+void test_etc1a4_lz4_inspect_cli(const fs::path& tmp_root) {
+    const fs::path proj = tmp_root / "proj_etc1a4_lz4";
+    fs::remove_all(proj);
+    fs::create_directories(proj);
+
+    // Synthetic 128x128 sprite: transparent border + solid interior -> highly
+    // compressible ETC1A4 TEX_PICA payload under LZ4.
+    const std::uint32_t w = 128;
+    const std::uint32_t h = 128;
+    std::vector<std::uint8_t> img(static_cast<std::size_t>(w) * h * 4, 0);
+    for (std::uint32_t y = 32; y < 96; ++y) {
+        for (std::uint32_t x = 32; x < 96; ++x) {
+            const std::size_t off = (static_cast<std::size_t>(y) * w + x) * 4;
+            img[off + 0] = 204;
+            img[off + 1] = 102;
+            img[off + 2] = 51;
+            img[off + 3] = 255;
+        }
+    }
+    CHECK(write_png_rgba(proj / "Graphics" / "Pictures" / "Sheet.png", w, h, img));
+
+    const fs::path out = tmp_root / "etc1a4_lz4.pxp";
+    pxp_pack::PackOptions opts;
+    opts.input_path = proj.string();
+    opts.output_path = out.string();
+    opts.threads = 2;
+    opts.tex_format = pxp_pack::TexFormatOption::Etc1a4;
+    opts.compress_tex = pxp_pack::CompressionType::Lz4;
+
+    pxp_pack::PackStats stats{};
+    std::string err;
+    CHECK(pxp_pack::pack_to_pxp(opts, stats, &err));
+    if (!err.empty()) std::cerr << "etc1a4 lz4 pack error: " << err << "\n";
+    CHECK(stats.tex_count == 1);
+    CHECK(stats.tex_compressed_count == 1);
+    CHECK(stats.tex_output_bytes < stats.tex_uncompressed_bytes);
+
+    pxp_pack::PxpHeaderInfo hdr{};
+    std::vector<pxp_pack::PxpIndexEntryInfo> entries;
+    CHECK(pxp_pack::read_pxp_directory(out.string(), hdr, entries, &err));
+    CHECK(entries.size() == 1);
+    if (entries.size() == 1) {
+        const auto& e = entries[0];
+        CHECK(e.asset_type == pxp_pack::AssetType::TexPica);
+        CHECK(e.compression == pxp_pack::CompressionType::Lz4);
+        CHECK(e.stored_size < e.uncompressed_size);
+        std::vector<std::uint8_t> payload;
+        CHECK(pxp_pack::read_pxp_entry_payload(out.string(), e, payload, &err));
+        pocketxp::pal::TexPicaHeader th{};
+        std::vector<pxp_pack::ParsedTexPage> pages;
+        CHECK(pxp_pack::parse_tex_pica_payload(
+            payload.data(), payload.size(), th, pages, &err));
+        CHECK(th.pixel_format == pocketxp::pal::PixelFormat::ETC1A4);
+        if (pages.size() == 1) {
+            const auto dec = pxp_pack::deswizzle_pica_8x8(
+                payload.data() + pages[0].data_offset, pages[0].desc.page_w_pot,
+                pages[0].desc.page_h_pot, th.pixel_format);
+            CHECK(dec[3] == 0);  // transparent border
+            const std::size_t center = (static_cast<std::size_t>(64) * w + 64) * 4;
+            CHECK(dec[center + 3] == 255);
+            CHECK(dec[center + 0] == 204 && dec[center + 1] == 102 &&
+                  dec[center + 2] == 51);
+        }
+    }
+
+    pxp_pack::InspectReport rep;
+    CHECK(pxp_pack::inspect_pxp_archive(out.string(), rep, true, &err));
+    CHECK(rep.payloads_verified);
+    CHECK(rep.tex_etc1a4_count == 1);
+    CHECK(rep.tex_etc1_count == 0);
+    CHECK(rep.lz4_entry_count == 1);
+    CHECK(rep.warning_count == 0);
+
+#ifdef PXP_PACK_BIN_PATH
+    const fs::path log_path = tmp_root / "etc1a4_lz4_inspect.txt";
+    const fs::path json_path = tmp_root / "etc1a4_lz4_inspect.json";
+    const std::string cmd = std::string("\"") + PXP_PACK_BIN_PATH + "\" --inspect \"" +
+                            out.string() + "\" --verify --report \"" +
+                            json_path.string() + "\" > \"" + log_path.string() + "\" 2>&1";
+    CHECK(std::system(cmd.c_str()) == 0);
+    const auto log_bytes = read_binary_file(log_path);
+    const std::string log_text(log_bytes.begin(), log_bytes.end());
+    CHECK(log_text.find("PXP v1.0, 1 entries") != std::string::npos);
+    CHECK(log_text.find("verified: yes") != std::string::npos);
+    CHECK(log_text.find("ETC1A4=1") != std::string::npos);
+    CHECK(log_text.find("LZ4: 1 entries") != std::string::npos);
+    const auto json_bytes = read_binary_file(json_path);
+    const std::string json_text(json_bytes.begin(), json_bytes.end());
+    CHECK(json_text.find("\"payloads_verified\": true") != std::string::npos);
+    CHECK(json_text.find("\"tex_etc1a4_count\": 1") != std::string::npos);
+    std::cout << "  pxp-pack --inspect --verify: ETC1A4 + LZ4 archive verified ("
+              << stats.tex_uncompressed_bytes << " -> " << stats.tex_output_bytes
+              << " bytes)\n";
+#endif
+}
+
 void benchmark_throughput(const fs::path& tmp_root) {
     const fs::path bench_dir = tmp_root / "bench";
     fs::create_directories(bench_dir / "Graphics" / "Sprites");
@@ -1624,12 +2031,15 @@ int main() {
     std::cout << "Running test_pxp_pack...\n";
     test_lz4_codec();
     test_etc1_and_swizzle_roundtrip();
+    test_etc1_fast_paths();
+    test_etc1_checkerboard_and_throughput();
     test_ruby18_patcher();
     test_full_pipeline_and_determinism(tmp_root);
     test_rgssad_inputs(tmp_root);
     test_tex_lz4_compression(tmp_root);
     test_audio_hybrid_and_downsample(tmp_root);
     test_inspect_and_verify(tmp_root);
+    test_etc1a4_lz4_inspect_cli(tmp_root);
     benchmark_throughput(tmp_root);
 
     std::error_code ec;

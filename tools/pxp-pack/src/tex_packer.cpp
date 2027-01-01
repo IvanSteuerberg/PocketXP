@@ -78,6 +78,20 @@ SubblockFit fit_etc1_subblock(const std::array<std::array<std::uint8_t, 3>, 8>& 
                               std::uint8_t base_r8,
                               std::uint8_t base_g8,
                               std::uint8_t base_b8) noexcept {
+    // Precompute the clamped modifier result for each table/selector once per
+    // sub-block instead of recomputing base+delta for every pixel.
+    std::uint8_t cand_r[8][4]{};
+    std::uint8_t cand_g[8][4]{};
+    std::uint8_t cand_b[8][4]{};
+    for (std::uint8_t t = 0; t < 8; ++t) {
+        for (std::uint8_t m = 0; m < 4; ++m) {
+            const std::int32_t delta = kEtc1Modifiers[t][m];
+            cand_r[t][m] = clamp_u8(static_cast<std::int32_t>(base_r8) + delta);
+            cand_g[t][m] = clamp_u8(static_cast<std::int32_t>(base_g8) + delta);
+            cand_b[t][m] = clamp_u8(static_cast<std::int32_t>(base_b8) + delta);
+        }
+    }
+
     SubblockFit best{};
     for (std::uint8_t t = 0; t < 8; ++t) {
         std::uint32_t total_err = 0;
@@ -91,10 +105,9 @@ SubblockFit fit_etc1_subblock(const std::array<std::array<std::uint8_t, 3>, 8>& 
             std::uint32_t best_px_err = std::numeric_limits<std::uint32_t>::max();
             std::uint8_t best_m = 0;
             for (std::uint8_t m = 0; m < 4; ++m) {
-                const std::int32_t delta = kEtc1Modifiers[t][m];
-                const std::int32_t dr = static_cast<std::int32_t>(clamp_u8(base_r8 + delta)) - pr;
-                const std::int32_t dg = static_cast<std::int32_t>(clamp_u8(base_g8 + delta)) - pg;
-                const std::int32_t db = static_cast<std::int32_t>(clamp_u8(base_b8 + delta)) - pb;
+                const std::int32_t dr = static_cast<std::int32_t>(cand_r[t][m]) - pr;
+                const std::int32_t dg = static_cast<std::int32_t>(cand_g[t][m]) - pg;
+                const std::int32_t db = static_cast<std::int32_t>(cand_b[t][m]) - pb;
                 // Slightly weight green for perceptual quality.
                 const std::uint32_t err =
                     static_cast<std::uint32_t>(dr * dr * 2 + dg * dg * 4 + db * db * 2);
@@ -119,6 +132,114 @@ SubblockFit fit_etc1_subblock(const std::array<std::array<std::uint8_t, 3>, 8>& 
     return best;
 }
 
+// Finds the quantized base value (4 or 5 bits) whose expanded value shifted by
+// `delta` is closest to `target`. Returns the base value and writes the decoded
+// (clamped) channel value through `out_val`.
+inline std::uint8_t find_solid_base(std::uint8_t target,
+                                    std::int32_t delta,
+                                    int bits,
+                                    std::uint8_t& out_val) noexcept {
+    const int max_q = (1 << bits) - 1;
+    const int shifted =
+        std::clamp(static_cast<int>(target) - delta, 0, 255);
+    const int q0 = static_cast<int>(
+        quantize_u8_to_bits(static_cast<std::uint8_t>(shifted), bits));
+    int best_q = q0;
+    int best_err = std::numeric_limits<int>::max();
+    std::int32_t best_val = 0;
+    for (int dq = -1; dq <= 1; ++dq) {
+        const int q = std::clamp(q0 + dq, 0, max_q);
+        const std::uint8_t expanded =
+            (bits == 5) ? expand_5_to_8(static_cast<std::uint8_t>(q))
+                        : expand_4_to_8(static_cast<std::uint8_t>(q));
+        const std::int32_t v =
+            static_cast<std::int32_t>(clamp_u8(static_cast<std::int32_t>(expanded) + delta));
+        const int diff = static_cast<int>(v) - static_cast<int>(target);
+        const int err = diff * diff;
+        if (err < best_err) {
+            best_err = err;
+            best_q = q;
+            best_val = v;
+        }
+    }
+    out_val = static_cast<std::uint8_t>(best_val);
+    return static_cast<std::uint8_t>(best_q);
+}
+
+// Encodes a constant-color 4x4 block directly in O(1) without searching
+// per-pixel modifiers or flip modes. Both sub-blocks share the same base color
+// and all 16 selectors are identical, so the block is fully described by the
+// mode (4-4-4 individual / 5-5-5 differential), one base per channel, one
+// modifier table and one modifier index.
+std::uint64_t encode_etc1_solid_color_block(std::uint8_t r,
+                                            std::uint8_t g,
+                                            std::uint8_t b) noexcept {
+    std::uint64_t best_block = 0;
+    std::uint32_t best_err = std::numeric_limits<std::uint32_t>::max();
+
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool diff = (mode == 1);
+        const int bits = diff ? 5 : 4;
+        for (std::uint8_t t = 0; t < 8; ++t) {
+            for (std::uint8_t m = 0; m < 4; ++m) {
+                const std::int32_t delta = kEtc1Modifiers[t][m];
+                std::uint8_t vr = 0, vg = 0, vb = 0;
+                const std::uint8_t rq = find_solid_base(r, delta, bits, vr);
+                const std::uint8_t gq = find_solid_base(g, delta, bits, vg);
+                const std::uint8_t bq = find_solid_base(b, delta, bits, vb);
+                const std::int32_t dr = static_cast<std::int32_t>(vr) - r;
+                const std::int32_t dg = static_cast<std::int32_t>(vg) - g;
+                const std::int32_t db = static_cast<std::int32_t>(vb) - b;
+                const std::uint32_t err =
+                    static_cast<std::uint32_t>(dr * dr * 2 + dg * dg * 4 + db * db * 2);
+                if (err >= best_err) {
+                    continue;
+                }
+                best_err = err;
+
+                std::uint64_t val = 0;
+                if (diff) {
+                    val |= static_cast<std::uint64_t>(rq & 0x1Fu) << 59;
+                    val |= static_cast<std::uint64_t>(gq & 0x1Fu) << 51;
+                    val |= static_cast<std::uint64_t>(bq & 0x1Fu) << 43;
+                    val |= std::uint64_t{1} << 33;
+                } else {
+                    val |= static_cast<std::uint64_t>(rq & 0x0Fu) << 60;
+                    val |= static_cast<std::uint64_t>(rq & 0x0Fu) << 56;
+                    val |= static_cast<std::uint64_t>(gq & 0x0Fu) << 52;
+                    val |= static_cast<std::uint64_t>(gq & 0x0Fu) << 48;
+                    val |= static_cast<std::uint64_t>(bq & 0x0Fu) << 44;
+                    val |= static_cast<std::uint64_t>(bq & 0x0Fu) << 40;
+                }
+                val |= static_cast<std::uint64_t>(t & 0x07u) << 37;
+                val |= static_cast<std::uint64_t>(t & 0x07u) << 34;
+                // All 16 pixels share selector m (bits 0..15 lsb, 16..31 msb).
+                if ((m & 1u) != 0) {
+                    val |= 0x0000FFFFull;
+                }
+                if ((m & 2u) != 0) {
+                    val |= 0xFFFF0000ull;
+                }
+                best_block = val;
+            }
+        }
+    }
+    return best_block;
+}
+
+bool is_uniform_rgb_block(const std::array<std::uint8_t, 16 * 3>& block_rgb) noexcept {
+    const std::uint8_t r = block_rgb[0];
+    const std::uint8_t g = block_rgb[1];
+    const std::uint8_t b = block_rgb[2];
+    for (std::size_t i = 1; i < 16; ++i) {
+        const std::size_t o = i * 3;
+        if (block_rgb[o + 0] != r || block_rgb[o + 1] != g || block_rgb[o + 2] != b) {
+            return false;
+        }
+    }
+    return true;
+}
+
 std::array<std::uint8_t, 3> subblock_avg(
     const std::array<std::array<std::uint8_t, 3>, 8>& pixels) noexcept {
     std::uint32_t sr = 0, sg = 0, sb = 0;
@@ -135,6 +256,11 @@ std::array<std::uint8_t, 3> subblock_avg(
 }
 
 std::uint64_t encode_etc1_color_block(const std::array<std::uint8_t, 16 * 3>& block_rgb) noexcept {
+    // Uniform solid-color fast path: exact O(1) solid block encoding.
+    if (is_uniform_rgb_block(block_rgb)) {
+        return encode_etc1_solid_color_block(block_rgb[0], block_rgb[1], block_rgb[2]);
+    }
+
     std::uint64_t best_block = 0;
     std::uint32_t best_err = std::numeric_limits<std::uint32_t>::max();
 
@@ -434,7 +560,25 @@ std::vector<std::uint8_t> swizzle_pica_8x8(const std::uint8_t* rgba,
                     if (with_alpha) {
                         const std::uint64_t a_blk = encode_etc1_alpha_block(alpha);
                         write_u64_le(out.data() + dst_off, a_blk);
-                        const std::uint64_t c_blk = encode_etc1_color_block(rgb);
+                        std::uint64_t c_blk = 0;
+                        if (a_blk == 0) {
+                            // All 16 pixels are fully transparent (quantized 4-bit
+                            // alpha == 0): skip the search and emit a solid color
+                            // block from the average hidden RGB (zero when the
+                            // hidden RGB is already zero).
+                            std::uint32_t sr = 0, sg = 0, sb = 0;
+                            for (std::size_t i = 0; i < 16; ++i) {
+                                sr += rgb[i * 3 + 0];
+                                sg += rgb[i * 3 + 1];
+                                sb += rgb[i * 3 + 2];
+                            }
+                            c_blk = encode_etc1_solid_color_block(
+                                static_cast<std::uint8_t>((sr + 8) >> 4),
+                                static_cast<std::uint8_t>((sg + 8) >> 4),
+                                static_cast<std::uint8_t>((sb + 8) >> 4));
+                        } else {
+                            c_blk = encode_etc1_color_block(rgb);
+                        }
                         write_u64_le(out.data() + dst_off + 8, c_blk);
                     } else {
                         const std::uint64_t c_blk = encode_etc1_color_block(rgb);
