@@ -475,6 +475,63 @@ void test_other_dlls(Win32ShimHost& host, Win32ShimDispatcher& dispatcher) {
     check(r.matched_shim && r.ret_int == 0, "_read", "Safe stub returns 0");
     r = dispatcher.dispatch("msvcrt.dll", "_write", {I(1), S("x"), I(1)});
     check(r.matched_shim && r.ret_int == 0, "_write", "Safe stub returns 0");
+
+    // Process / locale / registry / GDI / power / message compatibility stubs.
+    r = dispatcher.dispatch("kernel32", "GetCurrentProcess", {});
+    check(r.matched_shim && r.ret_int == -1, "GetCurrentProcess",
+          "Returns Windows current-process pseudo-handle (-1)");
+    r = dispatcher.dispatch("kernel32", "SetPriorityClass", {I(-1), I(0x80)});
+    check(r.matched_shim && r.ret_int == 1, "SetPriorityClass",
+          "Safe no-op returns TRUE");
+    r = dispatcher.dispatch("kernel32", "GetUserDefaultLangID", {});
+    check(r.matched_shim && r.ret_int == 0x0409, "GetUserDefaultLangID",
+          "Returns default LANGID 0x0409");
+    r = dispatcher.dispatch("kernel32", "FormatMessageA", {});
+    check(r.matched_shim && r.ret_int == 0, "FormatMessageA",
+          "Safe no-op returns 0");
+    r = dispatcher.dispatch("kernel32", "WriteProfileString", {S("s"), S("k"), S("v")});
+    check(r.matched_shim && r.ret_int == 1, "WriteProfileString",
+          "Safe no-op returns 1");
+    std::string pwr;
+    r = dispatcher.dispatch("kernel32", "GetSystemPowerStatus", {B(&pwr)});
+    check(r.matched_shim && r.ret_int == 1 && pwr.size() == 12 &&
+              static_cast<unsigned char>(pwr[0]) == 1 &&
+              static_cast<unsigned char>(pwr[2]) == 100,
+          "GetSystemPowerStatus", "Writes online/100% power struct");
+
+    std::string hkey;
+    r = dispatcher.dispatch("advapi32.dll", "RegOpenKeyExA",
+                            {I(0x80000002), S("Software\\Test"), I(0), I(0x20019), B(&hkey)});
+    check(r.matched_shim && r.ret_int == 0 && hkey.size() == 4 &&
+              read_i32_le(hkey, 0) == 0x00030001,
+          "RegOpenKeyExA", "Returns ERROR_SUCCESS and writes synthetic handle");
+    r = dispatcher.dispatch("advapi32.dll", "RegQueryValueExA",
+                            {I(0x00030001), S("Missing"), I(0), I(0), I(0), I(0)});
+    check(r.matched_shim && r.ret_int == 2, "RegQueryValueExA",
+          "Returns ERROR_FILE_NOT_FOUND for synthetic registry");
+    r = dispatcher.dispatch("advapi32.dll", "RegCloseKey", {I(0x00030001)});
+    check(r.matched_shim && r.ret_int == 0, "RegCloseKey",
+          "Returns ERROR_SUCCESS");
+
+    check(dispatcher.dispatch("user32", "GetDC", {I(0)}).matched_shim &&
+              dispatcher.dispatch("user32", "GetDC", {I(0)}).ret_int != 0,
+          "GetDC", "Returns synthetic HDC");
+    check(dispatcher.dispatch("user32", "ReleaseDC", {I(0), I(1)}).ret_int == 1,
+          "ReleaseDC", "Safe no-op returns 1");
+    check(dispatcher.dispatch("user32", "PostMessage", {I(0), I(0), I(0), I(0)}).ret_int == 1,
+          "PostMessage", "Safe no-op returns 1");
+    check(dispatcher.dispatch("user32", "SendMessage", {I(0), I(0), I(0), I(0)}).matched_shim,
+          "SendMessage", "Matched stub returns 0");
+    check(dispatcher.dispatch("user32", "SetCapture", {I(0)}).ret_int == 1 &&
+              dispatcher.dispatch("user32", "ReleaseCapture", {}).ret_int == 1,
+          "SetCapture/ReleaseCapture", "Safe no-op returns 1");
+
+    for (const char* fn : {"CreateCompatibleDC", "CreateCompatibleBitmap",
+                           "SelectObject", "BitBlt", "GetDIBits",
+                           "DeleteObject", "DeleteDC"}) {
+        r = dispatcher.dispatch("gdi32", fn, {});
+        check(r.matched_shim, fn, "GDI stub is matched");
+    }
 }
 
 void test_unknown_calls(Win32ShimHost& host,
@@ -750,7 +807,10 @@ void test_preload_header_sync() {
               embedded.find("__pxp_orig_getc") != std::string_view::npos &&
               embedded.find("class PocketXP::LegacyByte") !=
                   std::string_view::npos &&
-              embedded.find("__pxp_orig_aref") != std::string_view::npos,
+              embedded.find("__pxp_orig_aref") != std::string_view::npos &&
+              embedded.find("module RPG::Cache") != std::string_view::npos &&
+              embedded.find("__pxp_orig_include") != std::string_view::npos &&
+              embedded.find("ENV['TEMP']") != std::string_view::npos,
           "preload content markers", "Preload defines required shims/classes");
 }
 

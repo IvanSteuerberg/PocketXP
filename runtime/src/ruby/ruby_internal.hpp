@@ -161,6 +161,10 @@ void populate_system_config_hash(VALUE hash, const config::MkxpConfig& cfg);
 // Checks if `obj` is a Bitmap / Table / etc. and validates not disposed.
 [[noreturn]] void raise_disposed(const char* class_name);
 
+// Resolves a logical VFS path, falling back to an extensionless packed
+// TEX_PICA or AUD_ADPCM entry when given an image or audio extension.
+std::string resolve_vfs_packed_alias(EngineRuntime& eng, const std::string& path);
+
 // Defines all bindings (called idempotently during bind_engine).
 void init_value_bindings();
 void init_bitmap_bindings();
@@ -175,6 +179,10 @@ void detach_all_scene_objects_for_context(rgss::GraphicsContext* ctx);
 
 // Clears cached Win32API/graphics module transient Ruby state on engine rebind.
 void reset_module_bindings_state();
+
+// Notes that advance_frame() already polled input for the current frame so an
+// immediate Ruby Input.update preserves trigger?/release? edges.
+void mark_input_auto_updated() noexcept;
 
 // Ruby 3.1 cxxanyargs.hpp requires compile-time arity literals and enforces exact signatures.
 #define pxp_define_method(klass, name, fn, argc) rb_define_method((klass), (name), (fn), argc)

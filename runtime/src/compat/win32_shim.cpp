@@ -641,8 +641,16 @@ Win32CallResult Win32ShimDispatcher::dispatch(
             "waveOutClose",         "SHGetFolderPath",
             "SHGetFolderPathA",     "SHGetKnownFolderPath",
             "RegisterHotKey",       "UnregisterHotKey",
-            "CoTaskMemFree",        "_read",
-            "_write",
+            "GetDC",                "ReleaseDC",
+            "CreateCompatibleDC",   "CreateCompatibleBitmap",
+            "SelectObject",         "BitBlt",
+            "GetDIBits",            "DeleteObject",
+            "DeleteDC",             "GetSystemPowerStatus",
+            "FormatMessage",        "FormatMessageA",
+            "WriteProfileString",   "PostMessage",
+            "SendMessage",          "SetCapture",
+            "ReleaseCapture",       "CoTaskMemFree",
+            "_read",                "_write",
         };
         for (const char* known : kKnown) {
             if (name == known) {
@@ -731,8 +739,16 @@ Win32CallResult Win32ShimDispatcher::dispatch(
         }
         if (func == "ShowCursor" || func == "ShowWindow" ||
             func == "SetWindowPos" || func == "SetWindowLong" ||
-            func == "RegisterHotKey" || func == "UnregisterHotKey") {
+            func == "RegisterHotKey" || func == "UnregisterHotKey" ||
+            func == "ReleaseDC" || func == "PostMessage" ||
+            func == "SetCapture" || func == "ReleaseCapture") {
             return make_result(1, true);
+        }
+        if (func == "SendMessage") {
+            return make_result(0, true);
+        }
+        if (func == "GetDC") {
+            return make_result(0x00020001, true);
         }
         if (func == "SetWindowText") {
             std::string title;
@@ -955,6 +971,23 @@ Win32CallResult Win32ShimDispatcher::dispatch(
         if (func == "ReadConsole") {
             return make_result(0, true);
         }
+        if (func == "GetSystemPowerStatus") {
+            std::string* out_status = buffer_arg(args, 0);
+            if (out_status != nullptr) {
+                const std::size_t target_len = out_status->empty() ? 12U : out_status->size();
+                out_status->assign(target_len, '\0');
+                if (target_len >= 1) (*out_status)[0] = 1;                    // ACLineStatus: online
+                if (target_len >= 2) (*out_status)[1] = static_cast<char>(128);  // BatteryFlag: no battery
+                if (target_len >= 3) (*out_status)[2] = 100;                  // BatteryLifePercent: 100%
+            }
+            return make_result(1, true);
+        }
+        if (func == "FormatMessage") {
+            return make_result(0, true);
+        }
+        if (func == "WriteProfileString") {
+            return make_result(1, true);
+        }
     } else if (dll == "gdi32") {
         if (func == "AddFontResource") {
             const std::string path(text_arg(args, 0));
@@ -968,6 +1001,21 @@ Win32CallResult Win32ShimDispatcher::dispatch(
             if (host_->on_remove_font) {
                 host_->on_remove_font(path);
             }
+            return make_result(1, true);
+        }
+        if (func == "CreateCompatibleDC") {
+            return make_result(0x00020002, true);
+        }
+        if (func == "CreateCompatibleBitmap") {
+            return make_result(0x00020003, true);
+        }
+        if (func == "SelectObject") {
+            return make_result(0x00020004, true);
+        }
+        if (func == "BitBlt" || func == "GetDIBits") {
+            return make_result(0, true);
+        }
+        if (func == "DeleteObject" || func == "DeleteDC") {
             return make_result(1, true);
         }
     } else if (dll == "winmm") {

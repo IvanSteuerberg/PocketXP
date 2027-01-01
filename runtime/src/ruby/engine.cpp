@@ -1181,6 +1181,7 @@ bool EngineRuntime::advance_frame() {
         options_.on_frame(frame_index_);
     }
     input_.update();
+    detail::mark_input_auto_updated();
     gfx_ctx_->update();
     const double dt = gfx_ctx_->delta();
     audio_.update(dt > 0.0 ? dt : (1.0 / static_cast<double>(std::max<std::uint32_t>(1, gfx_ctx_->frame_rate()))));
@@ -1244,7 +1245,10 @@ bool EngineRuntime::load_tex_pica_bitmap(const std::string& resolved_path,
 std::unique_ptr<rgss::Bitmap> EngineRuntime::resolve_bitmap(const std::string& logical_path,
                                                             std::string* out_error) {
     static const std::vector<std::string> kImageExts = {".png", ".jpg", ".jpeg", ".gif", ".bmp"};
-    const std::string resolved = vfs_.find_with_extensions(logical_path, kImageExts);
+    std::string resolved = vfs_.find_with_extensions(logical_path, kImageExts);
+    if (resolved.empty()) {
+        resolved = detail::resolve_vfs_packed_alias(*this, logical_path);
+    }
     if (resolved.empty()) {
         if (out_error) *out_error = "not found in VFS: " + logical_path;
         return nullptr;
@@ -1313,7 +1317,10 @@ bool EngineRuntime::play_audio(pal::AudioTrackKind track,
                                int pitch,
                                std::int64_t pos_ms) {
     static const std::vector<std::string> kAudioExts = {".ogg", ".wav", ".mp3", ".mid", ".midi"};
-    const std::string resolved = vfs_.find_with_extensions(logical_path, kAudioExts);
+    std::string resolved = vfs_.find_with_extensions(logical_path, kAudioExts);
+    if (resolved.empty()) {
+        resolved = detail::resolve_vfs_packed_alias(*this, logical_path);
+    }
     if (resolved.empty()) {
         log_warning_once("audio.missing." + logical_path, "Audio file not found: " + logical_path);
         return false;
@@ -1546,5 +1553,36 @@ void EngineRuntime::reset_graphics_context() {
     gfx_ctx_ = std::make_unique<rgss::GraphicsContext>(
         graphics_, gfx_ctx_->width(), gfx_ctx_->height());
 }
+
+namespace detail {
+
+std::string resolve_vfs_packed_alias(EngineRuntime& eng, const std::string& path) {
+    if (eng.vfs_exists(path)) {
+        return path;
+    }
+    const std::string ext = file_ext_lower(path);
+    const bool is_img = (ext == ".png" || ext == ".jpg" || ext == ".jpeg" ||
+                         ext == ".gif" || ext == ".bmp");
+    const bool is_aud = (ext == ".ogg" || ext == ".wav" || ext == ".mp3" ||
+                         ext == ".mid" || ext == ".midi");
+    if (!is_img && !is_aud) {
+        return {};
+    }
+    const std::string stem = strip_extension(path);
+    if (stem.empty() || stem == path) {
+        return {};
+    }
+    vfs::VfsEntry st{};
+    if (eng.vfs().stat(stem, st) != vfs::VfsError::Ok) {
+        return {};
+    }
+    if ((is_img && st.asset_type == vfs::VfsAssetType::TexPica) ||
+        (is_aud && st.asset_type == vfs::VfsAssetType::AudAdpcm)) {
+        return stem;
+    }
+    return {};
+}
+
+}  // namespace detail
 
 }  // namespace pocketxp::ruby

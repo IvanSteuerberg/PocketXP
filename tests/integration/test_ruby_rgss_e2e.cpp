@@ -363,6 +363,56 @@ main_src = <<~'MAIN'
   payload = page_io.read(table[0])
   raise 'segment read length coercion' unless payload == 'x' * 10
 
+  # C-level String#[] / String#slice must preserve $~ and $1 in caller frame
+  markup = 'alpha <tag>beta</tag> gamma'
+  found = []
+  cursor_txt = markup
+  while cursor_txt[/<(\/?)(\w+)>/]
+    found << [$~.pre_match, $1, $2]
+    cursor_txt = $~.post_match
+  end
+  raise 'String#[] regexp $~ not preserved' unless found == [['alpha ', '', 'tag'], ['beta', '/', 'tag']]
+  sliced_match = 'abc123def'.slice(/(\d+)/)
+  raise 'String#slice regexp $~ not preserved' unless sliced_match == '123' && $1 == '123'
+
+  # IO -> StringIO mixin mirroring (e.g., binary reader mixins on VFS File.open)
+  module SyntheticIOMixin
+    def pxp_read_u16_le
+      b = read(2)
+      return 0 unless b && b.bytesize == 2
+      b.getbyte(0) | (b.getbyte(1) << 8)
+    end
+  end
+  IO.send(:include, SyntheticIOMixin)
+  raise 'StringIO missing IO mixin' unless StringIO.new("\x34\x12").pxp_read_u16_le == 0x1234
+  File.open('Game.ini', 'rb') do |f|
+    raise 'VFS File.open missing IO mixin' unless f.pxp_read_u16_le == ('['.ord | ('G'.ord << 8))
+  end
+
+  # ENV['TEMP'] / ENV['TMP'] fallback and pre-initialized RPG::Cache
+  raise 'ENV[TEMP] empty' if ENV['TEMP'].nil? || ENV['TEMP'].empty?
+  raise 'ENV[TMP] empty' if ENV['TMP'].nil? || ENV['TMP'].empty?
+  raise 'RPG::Cache missing' unless defined?(RPG::Cache) && RPG::Cache.respond_to?(:clear)
+  raise 'RPG::Cache @cache not Hash' unless RPG::Cache.instance_variable_get(:@cache).is_a?(Hash)
+  RPG::Cache.clear
+  raise 'RPG::Cache.clear did not reset @cache' unless RPG::Cache.instance_variable_get(:@cache).empty?
+
+  # mkxp-z compatibility surface: Input aliases, HTTPLite, MKXPError, Bitmap anim, Sprite pattern, Audio 5-arg
+  raise 'Input::ACTION mismatch' unless Input::ACTION == Input::A && Input::BACK == Input::B && Input::USE == Input::C
+  raise 'Input::JUMP/SPECIAL/AUX mismatch' unless Input::JUMPUP == Input::X && Input::JUMPDOWN == Input::Y && Input::SPECIAL == Input::Z && Input::AUX1 == Input::L && Input::AUX2 == Input::R
+  raise 'Input::MOUSE constants missing' unless Input::MOUSELEFT == 38 && Input::MOUSEMIDDLE == 39 && Input::MOUSERIGHT == 40
+  raise 'MKXPError missing' unless defined?(MKXPError) && MKXPError < StandardError
+  parsed = HTTPLite::JSON.parse('{"vsync": true, "n": 42}')
+  raise 'HTTPLite::JSON.parse mismatch' unless parsed['vsync'] == true && parsed['n'] == 42
+  bad_json = false
+  begin
+    HTTPLite::JSON.parse('{bad')
+  rescue HTTPLite::JSON::ParserError
+    bad_json = true
+  end
+  raise 'HTTPLite::JSON::ParserError not raised' unless bad_json
+  raise 'HTTPLite.get stub failed' unless HTTPLite.get('http://invalid')['status'] == 0
+
   # VFS stream byte indexing
   vfs_first = File.open('Game.ini', 'rb') { |f| f.read(1)[0] }
   raise 'VFS String#[] byte mismatch' unless vfs_first == '['.ord
@@ -397,6 +447,13 @@ main_src = <<~'MAIN'
   b_tmp.raw_data = raw
   b_clone = b_tmp.clone
   raise 'clone mismatch' unless b_clone.width == 16 && !b_tmp.mega?
+  raise 'Bitmap animated? default' unless !b_tmp.animated? && !b_tmp.playing? && b_tmp.frame_count == 1 && b_tmp.current_frame == 0
+  b_tmp.play
+  b_tmp.stop
+  b_tmp.goto_and_play(0)
+  b_tmp.goto_and_stop(0)
+  b_tmp.frame_rate = 12.0
+  b_tmp.looping = true
   b_tmp.dispose
   raise 'dispose failed' unless b_tmp.disposed?
 
@@ -433,6 +490,15 @@ main_src = <<~'MAIN'
   sp.wave_amp = 2
   sp.bush_depth = 4
   sp.flash(Color.new(255, 255, 0, 128), 3)
+  sp.pattern = b_clone
+  sp.pattern_opacity = 128
+  sp.pattern_blend_type = 1
+  sp.pattern_scroll_x = 4
+  sp.pattern_scroll_y = -2
+  sp.pattern_zoom_x = 1.5
+  sp.pattern_zoom_y = 2.0
+  sp.pattern_tile = false
+  raise 'Sprite pattern props mismatch' unless sp.pattern.equal?(b_clone) && sp.pattern_opacity == 128 && sp.pattern_blend_type == 1 && sp.pattern_scroll_x == 4 && sp.pattern_scroll_y == -2 && sp.pattern_zoom_x == 1.5 && sp.pattern_zoom_y == 2.0 && sp.pattern_tile == false
 
   win = Window.new(vp)
   win.windowskin = Bitmap.new('Graphics/Windowskins/skin')
@@ -449,10 +515,14 @@ main_src = <<~'MAIN'
   win.openness = 255
   win.cursor_rect.set(0, 0, 80, 24)
 
+  Audio.bgm_play('Audio/BGM/theme', 80, 100, 0, 0)
+  Audio.bgm_fade(10, 0)
+  _pos = Audio.bgm_pos(0)
   Audio.bgm_play('Audio/BGM/theme', 80, 100)
 
   # Win32API in-place mutable buffer test
   Input.update
+  raise 'Input.press?(Input::MOUSELEFT) failed' unless Input.press?(Input::MOUSELEFT)
   get_cursor = Win32API.new('user32', 'GetCursorPos', 'p', 'i')
   buf = "\x00" * 8
   rc_api = get_cursor.call(buf)
@@ -468,6 +538,9 @@ main_src = <<~'MAIN'
   saw_action_trigger = false
   10.times do |i|
     Graphics.update
+    # Standard RGSS1 loops call Input.update immediately after Graphics.update;
+    # trigger edges from this frame must not be swallowed.
+    Input.update
     saw_c_trigger = true if Input.trigger?(:C) && Input.trigger?(Input::C)
     saw_action_trigger = true if Input.trigger?(:ACTION)
     sp.x += 4
@@ -497,7 +570,7 @@ main_src = <<~'MAIN'
   tm.dispose
   vp.dispose
   snap.dispose
-  Audio.bgm_stop
+  Audio.bgm_stop(0)
 MAIN
 
 entries = [
@@ -571,6 +644,9 @@ void run_game_e2e(pocketxp::ruby::CRubyVm& vm,
         if (tex_bmp) {
             CHECK(tex_bmp->is_static_packed(), "pxp TEX_PICA hero bitmap loaded zero-decode (static packed)");
         }
+        auto tex_bmp_ext = engine.resolve_bitmap("Graphics/Characters/hero.png", &bmp_err);
+        CHECK(tex_bmp_ext != nullptr && tex_bmp_ext->is_static_packed(),
+              "pxp TEX_PICA hero.png resolved via extension alias (static packed)");
     }
 
     const auto run = engine.boot_and_run_scripts();
@@ -582,6 +658,14 @@ void run_game_e2e(pocketxp::ruby::CRubyVm& vm,
         }
     }
     CHECK(run.ok, (label + ": boot_and_run_scripts succeeded").c_str());
+    if (expect_tex_pica) {
+        CHECK(engine.eval("File.exist?('Graphics/Characters/hero.png')", "(alias_img)", 1).output == "true",
+              "pxp TEX_PICA File.exist? with .png extension");
+        CHECK(engine.eval("FileTest.exist?('Graphics/Characters/hero.png')", "(alias_ft)", 1).output == "true",
+              "pxp TEX_PICA FileTest.exist? with .png extension");
+        CHECK(engine.eval("File.exist?('Audio/BGM/theme.wav')", "(alias_aud)", 1).output == "true",
+              "pxp AUD_ADPCM File.exist? with .wav extension");
+    }
     CHECK(run.scripts_rewritten >= 1, (label + ": Ruby 1.8 SyntaxError auto-rewritten").c_str());
     CHECK(engine.frame_index() >= 14, (label + ": transition(4) + 10 frames executed").c_str());
 
