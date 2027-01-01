@@ -109,7 +109,7 @@ configure_ruby() {
   NM=arm-none-eabi-nm \
   OBJDUMP=arm-none-eabi-objdump \
   CPPFLAGS="-I${LIBCTRU}/include -I${PORTLIBS_3DS}/include" \
-  CFLAGS="-O2 -g -std=gnu11 -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft -D__3DS__ -ffunction-sections -fdata-sections" \
+  CFLAGS="-O2 -g -std=gnu11 -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft -D__3DS__ -DTRANSIENT_HEAP_TOTAL_SIZE=4194304 -ffunction-sections -fdata-sections" \
   ASFLAGS="-march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft -D__3DS__" \
   LDFLAGS="-march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft -specs=3dsx.specs -L${LIBCTRU}/lib -L${PORTLIBS_3DS}/lib" \
   LIBS="-lctru -lm" \
@@ -225,6 +225,7 @@ configure_ruby() {
     ac_cv_func_fdatasync=no \
     ac_cv_func_dup=yes \
     ac_cv_func_dup2=yes \
+    ac_cv_func_fcntl=no \
     ac_cv_func_poll=yes \
     ac_cv_func_select=yes \
     ac_cv_func_strlcpy=yes \

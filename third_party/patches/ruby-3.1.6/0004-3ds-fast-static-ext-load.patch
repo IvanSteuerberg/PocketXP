@@ -1,0 +1,28 @@
+Check static_ext_inits before probing $LOAD_PATH on Nintendo 3DS.
+
+On 3DS all built-in extensions are statically linked, and probing nonexistent
+$LOAD_PATH entries on SDMC adds ~280 ms of overhead per require call.
+
+--- a/load.c
++++ b/load.c
+@@ -993,6 +993,20 @@
+ 	return 'r';
+     }
+     tmp = fname;
++#if EXTSTATIC && defined(__3DS__)
++    if (!ft) {
++        VALUE lookup_name = fname;
++        if (!ext) {
++            lookup_name = rb_str_dup(lookup_name);
++            rb_str_cat_cstr(lookup_name, ".so");
++        }
++        const char *static_name = RSTRING_PTR(lookup_name);
++        if (st_lookup(vm->static_ext_inits, (st_data_t)static_name, NULL)) {
++            *path = rb_filesystem_str_new_cstr(static_name);
++            return 's';
++        }
++    }
++#endif
+     type = rb_find_file_ext(&tmp, ft == 's' ? ruby_ext : loadable_ext);
+ #if EXTSTATIC
+     if (!ft && type != 1) { // not already a feature and not found as a dynamic library
