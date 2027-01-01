@@ -1,0 +1,490 @@
+// SPDX-License-Identifier: MIT
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include "host/audio_headless.hpp"
+#include "host/graphics_headless.hpp"
+#include "host/input_headless.hpp"
+#include "pocketxp/ruby/engine.hpp"
+#include "pxp_writer.hpp"
+
+namespace fs = std::filesystem;
+
+namespace {
+
+int g_failures = 0;
+
+void check(bool cond, const char* expr, const char* msg) {
+    if (!cond) {
+        std::fprintf(stderr, "FAIL: %s (%s)\n", msg, expr);
+        ++g_failures;
+    }
+}
+
+#define CHECK(expr, msg) check((expr), #expr, (msg))
+
+void write_text_file(const fs::path& path, const std::string& content) {
+    fs::create_directories(path.parent_path());
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+}
+
+void write_le16(std::vector<std::uint8_t>& buf, std::uint16_t v) {
+    buf.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+    buf.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+}
+
+void write_le32(std::vector<std::uint8_t>& buf, std::uint32_t v) {
+    buf.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+    buf.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+    buf.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFFu));
+    buf.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFFu));
+}
+
+void write_synthetic_wav(const fs::path& path, std::uint32_t sample_rate = 22050, double seconds = 0.5) {
+    const std::uint32_t num_samples = static_cast<std::uint32_t>(sample_rate * seconds);
+    const std::uint32_t data_bytes = num_samples * 2u;
+    std::vector<std::uint8_t> wav;
+    wav.reserve(44 + data_bytes);
+
+    wav.insert(wav.end(), {'R', 'I', 'F', 'F'});
+    write_le32(wav, 36 + data_bytes);
+    wav.insert(wav.end(), {'W', 'A', 'V', 'E'});
+    wav.insert(wav.end(), {'f', 'm', 't', ' '});
+    write_le32(wav, 16);
+    write_le16(wav, 1);  // PCM
+    write_le16(wav, 1);  // mono
+    write_le32(wav, sample_rate);
+    write_le32(wav, sample_rate * 2u);
+    write_le16(wav, 2);
+    write_le16(wav, 16);
+    wav.insert(wav.end(), {'d', 'a', 't', 'a'});
+    write_le32(wav, data_bytes);
+
+    for (std::uint32_t i = 0; i < num_samples; ++i) {
+        const double t = static_cast<double>(i) / static_cast<double>(sample_rate);
+        const auto s = static_cast<std::int16_t>(std::sin(2.0 * 3.14159265358979 * 440.0 * t) * 12000.0);
+        write_le16(wav, static_cast<std::uint16_t>(s));
+    }
+
+    fs::create_directories(path.parent_path());
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    ofs.write(reinterpret_cast<const char*>(wav.data()), static_cast<std::streamsize>(wav.size()));
+}
+
+void write_synthetic_tileset(const fs::path& path) {
+    const std::uint32_t w = 256;
+    const std::uint32_t h = 64;
+    std::vector<std::uint8_t> rgba(w * h * 4, 255);
+    for (std::uint32_t y = 0; y < h; ++y) {
+        for (std::uint32_t x = 0; x < w; ++x) {
+            const std::size_t off = (static_cast<std::size_t>(y) * w + x) * 4;
+            const bool checker = (((x / 16) + (y / 16)) & 1) != 0;
+            rgba[off + 0] = checker ? 48 : 88;
+            rgba[off + 1] = checker ? 132 : 178;
+            rgba[off + 2] = checker ? 72 : 96;
+            rgba[off + 3] = 255;
+        }
+    }
+    std::string err;
+    CHECK(pocketxp::ruby::EngineRuntime::write_png_file(path.string(), rgba.data(), w, h, &err),
+          "write synthetic tileset PNG");
+}
+
+void write_synthetic_sprite(const fs::path& path) {
+    const std::uint32_t w = 32;
+    const std::uint32_t h = 32;
+    std::vector<std::uint8_t> rgba(w * h * 4, 0);
+    for (std::uint32_t y = 2; y < h - 2; ++y) {
+        for (std::uint32_t x = 2; x < w - 2; ++x) {
+            const std::size_t off = (static_cast<std::size_t>(y) * w + x) * 4;
+            rgba[off + 0] = 240;
+            rgba[off + 1] = 80;
+            rgba[off + 2] = 60;
+            rgba[off + 3] = 255;
+        }
+    }
+    std::string err;
+    CHECK(pocketxp::ruby::EngineRuntime::write_png_file(path.string(), rgba.data(), w, h, &err),
+          "write synthetic sprite PNG");
+}
+
+void write_synthetic_windowskin(const fs::path& path) {
+    const std::uint32_t w = 192;
+    const std::uint32_t h = 128;
+    std::vector<std::uint8_t> rgba(w * h * 4, 0);
+    // Fill background area (0..128, 0..128) and frame area (128..192, 0..64)
+    for (std::uint32_t y = 0; y < h; ++y) {
+        for (std::uint32_t x = 0; x < 128; ++x) {
+            const std::size_t off = (static_cast<std::size_t>(y) * w + x) * 4;
+            rgba[off + 0] = 30;
+            rgba[off + 1] = 50;
+            rgba[off + 2] = 120;
+            rgba[off + 3] = 220;
+        }
+    }
+    for (std::uint32_t y = 0; y < 64; ++y) {
+        for (std::uint32_t x = 128; x < 192; ++x) {
+            const std::size_t off = (static_cast<std::size_t>(y) * w + x) * 4;
+            rgba[off + 0] = 220;
+            rgba[off + 1] = 220;
+            rgba[off + 2] = 240;
+            rgba[off + 3] = 255;
+        }
+    }
+    std::string err;
+    CHECK(pocketxp::ruby::EngineRuntime::write_png_file(path.string(), rgba.data(), w, h, &err),
+          "write synthetic windowskin PNG");
+}
+
+std::size_t count_non_black_pixels(const std::vector<std::uint8_t>& rgba) {
+    std::size_t count = 0;
+    for (std::size_t i = 0; i + 3 < rgba.size(); i += 4) {
+        if (rgba[i] > 0 || rgba[i + 1] > 0 || rgba[i + 2] > 0) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+bool build_scripts_rxdata(pocketxp::ruby::CRubyVm& vm, const fs::path& dest_path) {
+    // Use CRuby's Marshal + Zlib directly to build a genuine RGSS1 Scripts.rxdata.
+    const std::string builder_rb = R"RUBY(
+require 'zlib'
+
+legacy18_src = <<~'SRC18'
+  def test_legacy_case(val)
+    case val
+    when 1: 'matched_one'
+    when 2: 'matched_two'
+    else 'other'
+    end
+  end
+SRC18
+
+main_src = <<~'MAIN'
+  raise 'MKXP missing' unless MKXP == true
+  raise 'CFG mismatch' unless CFG.equal?(System::CONFIG)
+  raise 'MiniFFI missing' unless MiniFFI == Win32API
+  raise 'customKey missing' unless System::CONFIG['customKey'] == 'pxp-e2e'
+  raise 'System::VERSION empty' unless System::VERSION.include?('PocketXP')
+  raise 'uptime invalid' unless System.uptime >= 0.0
+  raise 'is_really_windows?' unless System.is_really_windows? == false
+  raise 'Ruby 1.8 rewrite failed' unless test_legacy_case(1) == 'matched_one'
+
+  # Marshal round-trips for all RGSS1 value classes
+  t = Table.new(4, 3, 2)
+  t[2, 1, 1] = 1234
+  t2 = Marshal.load(Marshal.dump(t))
+  raise 'Table round-trip failed' unless t2[2, 1, 1] == 1234 && t2.xsize == 4 && t2.ysize == 3 && t2.zsize == 2
+  t2.resize(6, 2)
+  raise 'Table resize failed' unless t2.xsize == 6 && t2.ysize == 2 && t2.zsize == 1 && t2[2, 1, 0] == 0
+
+  c = Color.new(10, 20, 30, 200)
+  c2 = Marshal.load(Marshal.dump(c))
+  raise 'Color round-trip failed' unless c2 == c
+
+  tn = Tone.new(12, -24, 36, 48)
+  tn2 = Marshal.load(Marshal.dump(tn))
+  raise 'Tone round-trip failed' unless tn2 == tn
+
+  rc = Rect.new(4, 8, 32, 64)
+  rc2 = Marshal.load(Marshal.dump(rc))
+  raise 'Rect round-trip failed' unless rc2 == rc
+  rc2.empty
+  raise 'Rect#empty failed' unless rc2.width == 0 && rc2.height == 0
+
+  # VFS transparency shim checks
+  raise 'File.exist? Game.ini failed' unless File.exist?('Game.ini')
+  raise 'IO.binread failed' unless IO.binread('Game.ini').include?('SyntheticE2E')
+  opened_txt = File.open('Game.ini', 'rb') { |f| f.read }
+  raise 'File.open block failed' unless opened_txt.include?('SyntheticE2E')
+
+  # Bitmap API checks
+  b_tmp = Bitmap.new(16, 16)
+  b_tmp.fill_rect(0, 0, 16, 16, Color.new(255, 0, 0, 255))
+  b_tmp.gradient_fill_rect(0, 0, 16, 8, Color.new(0, 255, 0), Color.new(0, 0, 255), true)
+  b_tmp.hue_change(30)
+  b_tmp.blur
+  b_tmp.radial_blur(15, 2)
+  raw = b_tmp.raw_data
+  raise 'raw_data size mismatch' unless raw.bytesize == 16 * 16 * 4
+  b_tmp.raw_data = raw
+  b_clone = b_tmp.clone
+  raise 'clone mismatch' unless b_clone.width == 16 && !b_tmp.mega?
+  b_tmp.dispose
+  raise 'dispose failed' unless b_tmp.disposed?
+
+  # save_data / load_data round-trip
+  save_data({ 'score' => 777, 'pos' => Rect.new(1, 2, 3, 4) }, 'e2e_save.rxdata')
+  loaded = load_data('e2e_save.rxdata')
+  raise 'save/load mismatch' unless loaded['score'] == 777 && loaded['pos'] == Rect.new(1, 2, 3, 4)
+
+  # Scene graph: Viewport + Tilemap + Sprite + Window
+  vp = Viewport.new(0, 0, 640, 480)
+  vp.tone.set(5, 0, -5, 0)
+
+  tm = Tilemap.new(vp)
+  tm.tileset = Bitmap.new('Graphics/Tilesets/test_tiles')
+  tm.autotiles[0] = Bitmap.new(96, 128)
+  map = Table.new(20, 15, 3)
+  (0...15).each do |y|
+    (0...20).each do |x|
+      map[x, y, 0] = 384 + ((x + y) % 8)
+    end
+  end
+  tm.map_data = map
+  tm.priorities = Table.new(512)
+  tm.ox = 0
+  tm.oy = 0
+
+  sp = Sprite.new(vp)
+  sp.bitmap = Bitmap.new('Graphics/Characters/hero')
+  sp.src_rect.set(0, 0, 32, 32)
+  sp.color.set(255, 255, 255, 32)
+  sp.x = 120
+  sp.y = 100
+  sp.z = 50
+  sp.wave_amp = 2
+  sp.bush_depth = 4
+  sp.flash(Color.new(255, 255, 0, 128), 3)
+
+  win = Window.new(vp)
+  win.windowskin = Bitmap.new('Graphics/Windowskins/skin')
+  win.contents = Bitmap.new(200, 64)
+  win.contents.draw_text(0, 0, 200, 32, 'PocketXP E2E', 1)
+  win.contents.draw_text(Rect.new(0, 32, 200, 32), 'RGSS1 OK', 0)
+  ts = win.contents.text_size('PocketXP')
+  raise 'text_size invalid' unless ts.width > 0 && ts.height > 0
+  win.x = 32
+  win.y = 300
+  win.width = 232
+  win.height = 96
+  win.z = 100
+  win.openness = 255
+  win.cursor_rect.set(0, 0, 80, 24)
+
+  Audio.bgm_play('Audio/BGM/theme', 80, 100)
+
+  # Win32API in-place mutable buffer test
+  Input.update
+  get_cursor = Win32API.new('user32', 'GetCursorPos', 'p', 'i')
+  buf = "\x00" * 8
+  rc_api = get_cursor.call(buf)
+  raise 'Win32API GetCursorPos failed' unless rc_api == 1
+  mx, my = buf.unpack('ll')
+  raise "Win32API buffer mismatch: got #{mx},#{my}" unless mx == 200 && my == 150
+
+  # Graphics freeze + transition + snap_to_bitmap
+  Graphics.freeze
+  Graphics.transition(4)
+
+  saw_c_trigger = false
+  saw_action_trigger = false
+  10.times do |i|
+    Graphics.update
+    saw_c_trigger = true if Input.trigger?(:C) && Input.trigger?(Input::C)
+    saw_action_trigger = true if Input.trigger?(:ACTION)
+    sp.x += 4
+    sp.update
+    tm.ox += 2
+    tm.update
+    win.update
+  end
+
+  raise 'Input.trigger?(:C) not seen' unless saw_c_trigger
+  raise 'Input.trigger?(:ACTION) not seen' unless saw_action_trigger
+  raise 'Input.mouse_x mismatch' unless Input.mouse_x == 200 && Input.mouse_y == 150
+  raise 'Input.raw_key_states mismatch' unless Input.raw_key_states.size == 256
+  raise 'Audio.bgm_pos did not advance' unless Audio.bgm_pos > 0
+
+  snap = Graphics.snap_to_bitmap
+  raise 'snap_to_bitmap size mismatch' unless snap.width == 640 && snap.height == 480
+
+  # Ensure RGSS1 Font defaults and proxies work
+  Font.default_size = 20
+  f = Font.new
+  f.color.red = 123
+  raise 'Font color proxy failed' unless f.color.red == 123
+
+  win.dispose
+  sp.dispose
+  tm.dispose
+  vp.dispose
+  snap.dispose
+  Audio.bgm_stop
+MAIN
+
+entries = [
+  [100, 'Legacy18', Zlib::Deflate.deflate(legacy18_src)],
+  [101, 'Main', Zlib::Deflate.deflate(main_src)]
+]
+File.binwrite('__DEST_PATH__', Marshal.dump(entries))
+'ok'
+)RUBY";
+
+    std::string script = builder_rb;
+    const std::string token = "__DEST_PATH__";
+    const std::size_t pos = script.find(token);
+    if (pos != std::string::npos) {
+        std::string escaped = dest_path.string();
+        for (auto& c : escaped) {
+            if (c == '\\') c = '/';
+        }
+        script.replace(pos, token.size(), escaped);
+    }
+
+    const auto res = vm.eval(script, "(build_scripts_rxdata)", 1);
+    if (!res.ok) {
+        std::fprintf(stderr, "Failed to build Scripts.rxdata: %s: %s\n",
+                     res.error_class.c_str(), res.error_message.c_str());
+        return false;
+    }
+    return true;
+}
+
+void run_game_e2e(pocketxp::ruby::CRubyVm& vm,
+                  const std::string& label,
+                  const fs::path& game_path,
+                  const fs::path& save_dir,
+                  bool expect_tex_pica) {
+    pocketxp::platform::host::GraphicsHeadlessBackend gfx;
+    pocketxp::host::AudioHeadless audio;
+    pocketxp::host::InputHeadless input;
+
+    // Seed touch pointer before game starts so Win32API GetCursorPos & Input.mouse_x/y read (200, 150).
+    // TouchMouseConverter maps 320x240 -> 640x480: (100, 75) => (200, 150).
+    input.set_touch(true, 100, 75, false);
+
+    pocketxp::ruby::EngineOptions opts;
+    opts.game_path = game_path.string();
+    opts.save_dir = save_dir.string();
+    opts.max_frames = 60;
+    opts.on_frame = [&input](std::uint64_t frame_idx) {
+        // Trigger Button::C on frame 5 (after transition's 4 frames).
+        input.set_button(pocketxp::pal::Button::C, frame_idx == 5);
+        input.set_touch(true, 100, 75, false);
+    };
+
+    pocketxp::ruby::EngineRuntime engine(gfx, audio, input, std::move(opts));
+    std::string init_err;
+    CHECK(engine.init(vm, &init_err), (label + ": engine.init").c_str());
+    if (!init_err.empty()) {
+        std::fprintf(stderr, "init_err (%s): %s\n", label.c_str(), init_err.c_str());
+        return;
+    }
+
+    // Seed touch pointer after input_.init() resets InputHeadless state.
+    input.set_touch(true, 100, 75, false);
+
+    if (expect_tex_pica) {
+        std::string bmp_err;
+        auto tex_bmp = engine.resolve_bitmap("Graphics/Characters/hero", &bmp_err);
+        CHECK(tex_bmp != nullptr, "pxp TEX_PICA hero bitmap resolved");
+        if (tex_bmp) {
+            CHECK(tex_bmp->is_static_packed(), "pxp TEX_PICA hero bitmap loaded zero-decode (static packed)");
+        }
+    }
+
+    const auto run = engine.boot_and_run_scripts();
+    if (!run.ok) {
+        std::fprintf(stderr, "FAIL (%s): %s: %s\n", label.c_str(),
+                     run.error_class.c_str(), run.error_message.c_str());
+        for (const auto& bt : run.backtrace) {
+            std::fprintf(stderr, "  %s\n", bt.c_str());
+        }
+    }
+    CHECK(run.ok, (label + ": boot_and_run_scripts succeeded").c_str());
+    CHECK(run.scripts_rewritten >= 1, (label + ": Ruby 1.8 SyntaxError auto-rewritten").c_str());
+    CHECK(engine.frame_index() >= 14, (label + ": transition(4) + 10 frames executed").c_str());
+
+    std::vector<std::uint8_t> rgba;
+    std::uint32_t w = 0, h = 0;
+    CHECK(gfx.snap_to_rgba(rgba, w, h), (label + ": snap_to_rgba").c_str());
+    CHECK(w == 640 && h == 480, (label + ": framebuffer dimensions 640x480").c_str());
+    const std::size_t non_black = count_non_black_pixels(rgba);
+    CHECK(non_black > 50000, (label + ": rendered substantial non-black pixels").c_str());
+
+    engine.shutdown();
+}
+
+}  // namespace
+
+int main(int argc, char* argv[]) {
+    (void)argc;
+    (void)argv;
+
+    const fs::path temp_root = fs::temp_directory_path() / "pocketxp_ruby_rgss_e2e";
+    std::error_code ec;
+    fs::remove_all(temp_root, ec);
+
+    const fs::path game_dir = temp_root / "game_loose";
+    const fs::path save_dir_loose = temp_root / "saves_loose";
+    const fs::path save_dir_pxp = temp_root / "saves_pxp";
+    const fs::path pxp_path = temp_root / "game_packed.pxp";
+    fs::create_directories(game_dir / "Data");
+    fs::create_directories(save_dir_loose);
+    fs::create_directories(save_dir_pxp);
+
+    write_text_file(game_dir / "Game.ini",
+                    "[Game]\n"
+                    "Title=SyntheticE2E\n"
+                    "Scripts=Data\\Scripts.rxdata\n");
+    write_text_file(game_dir / "mkxp.json",
+                    "{\n"
+                    "  // Synthetic test config\n"
+                    "  \"rgssVersion\": 1,\n"
+                    "  \"defScreenW\": 640,\n"
+                    "  \"defScreenH\": 480,\n"
+                    "  \"customKey\": \"pxp-e2e\"\n"
+                    "}\n");
+
+    write_synthetic_tileset(game_dir / "Graphics" / "Tilesets" / "test_tiles.png");
+    write_synthetic_sprite(game_dir / "Graphics" / "Characters" / "hero.png");
+    write_synthetic_windowskin(game_dir / "Graphics" / "Windowskins" / "skin.png");
+    write_synthetic_wav(game_dir / "Audio" / "BGM" / "theme.wav");
+
+    pocketxp::ruby::CRubyVm vm;
+    char arg0[] = "test_ruby_rgss_e2e";
+    char* vm_argv[2] = {arg0, nullptr};
+    CHECK(vm.init(1, vm_argv), "CRubyVm::init");
+    CHECK(build_scripts_rxdata(vm, game_dir / "Data" / "Scripts.rxdata"), "build Scripts.rxdata");
+
+    // 1. Run from loose game directory.
+    run_game_e2e(vm, "loose", game_dir, save_dir_loose, false);
+
+    // 2. Pack into .pxp v1 archive (TEX_PICA + AUD_ADPCM) and run identically!
+    pxp_pack::PackOptions pack_opts;
+    pack_opts.input_path = game_dir.string();
+    pack_opts.output_path = pxp_path.string();
+    pack_opts.tex_format = pxp_pack::TexFormatOption::Rgba8888;
+    pack_opts.audio_mode = pxp_pack::AudioModeOption::Adpcm;
+    pack_opts.compress_raw = pxp_pack::CompressionType::Lz4;
+    pxp_pack::PackStats stats{};
+    std::string pack_err;
+    CHECK(pxp_pack::pack_to_pxp(pack_opts, stats, &pack_err), "pxp_pack::pack_to_pxp");
+    if (!pack_err.empty()) {
+        std::fprintf(stderr, "pack_err: %s\n", pack_err.c_str());
+    }
+    CHECK(stats.tex_count >= 3, "packed at least 3 TEX_PICA textures");
+    CHECK(stats.aud_adpcm_count >= 1, "packed at least 1 AUD_ADPCM stream");
+
+    run_game_e2e(vm, "pxp", pxp_path, save_dir_pxp, true);
+
+    vm.shutdown();
+    fs::remove_all(temp_root, ec);
+
+    if (g_failures > 0) {
+        std::fprintf(stderr, "E2E test FAILED with %d failure(s)\n", g_failures);
+        return 1;
+    }
+    std::puts("E2E test PASSED (loose + .pxp TEX_PICA/AUD_ADPCM)");
+    return 0;
+}

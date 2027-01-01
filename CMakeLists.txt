@@ -84,9 +84,13 @@ target_include_directories(pocketxp_compat PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/r
 target_link_libraries(pocketxp_compat PUBLIC pocketxp_core)
 pocketxp_set_warnings(pocketxp_compat)
 
+include(PocketXPRuby)
+
 if(POCKETXP_TARGET STREQUAL "3ds")
     add_executable(pocketxp runtime/src/main_3ds.cpp)
     target_link_libraries(pocketxp PRIVATE
+        pocketxp_ruby
+        pocketxp_embedded_shaders
         pocketxp_core
         pocketxp_vfs
         pocketxp_graphics
@@ -103,6 +107,7 @@ if(POCKETXP_TARGET STREQUAL "3ds")
 else()
     add_executable(pocketxp runtime/src/main_host.cpp)
     target_link_libraries(pocketxp PRIVATE
+        pocketxp_ruby
         pocketxp_core
         pocketxp_vfs
         pocketxp_graphics
@@ -128,10 +133,23 @@ else()
         target_link_libraries(pocketxp_compat_test PRIVATE pocketxp_compat pocketxp_core)
         pocketxp_set_warnings(pocketxp_compat_test)
 
+        add_executable(pocketxp_ruby_rgss_e2e_test tests/integration/test_ruby_rgss_e2e.cpp)
+        target_link_libraries(pocketxp_ruby_rgss_e2e_test PRIVATE
+            pocketxp_ruby
+            pxp_pack_core
+            pocketxp_core
+            pocketxp_vfs
+            pocketxp_graphics
+            pocketxp_audio_input
+            pocketxp_compat
+        )
+        pocketxp_set_warnings(pocketxp_ruby_rgss_e2e_test)
+
         add_test(NAME pocketxp_version_smoke COMMAND pocketxp_smoke_test)
         add_test(NAME pocketxp_host_cli_smoke COMMAND pocketxp --smoke-test)
         add_test(NAME pocketxp_rgss_values COMMAND pocketxp_rgss_values_test)
         add_test(NAME pocketxp_mkxp_config COMMAND pocketxp_mkxp_config_test)
         add_test(NAME pocketxp_compat COMMAND pocketxp_compat_test)
+        add_test(NAME pocketxp_ruby_rgss_e2e COMMAND pocketxp_ruby_rgss_e2e_test)
     endif()
 endif()
