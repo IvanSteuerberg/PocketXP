@@ -488,6 +488,7 @@ private:
 
     std::vector<Viewport*> viewports_;
     std::vector<Drawable*> drawables_;
+    pal::TextureHandle overlay_tex_{};
 };
 
 }  // namespace pocketxp::rgss

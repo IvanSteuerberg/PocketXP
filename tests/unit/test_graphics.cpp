@@ -325,6 +325,46 @@ void test_bitmap_ops_and_text() {
     CHECK(lit_pixels > 20 && outline_pixels > 10);
     CHECK(FontManager::global().cached_glyph_count() >= 3);
 
+    // Regression test: tall glyphs/descenders/outline/shadow must not be clipped
+    // vertically to a tight draw_text rect height when space remains in the bitmap.
+    Bitmap clip_bmp(160, 48);
+    clip_bmp.set_font(f);
+    // With fallback font size=16 (ascent=11, line_h=16, bearing_y=9, h=7),
+    // y=16, h=4 centers baseline at 16 + (4-16)/2 + 11 = 21: glyph rows span [12..18]
+    // and outline/shadow extend to [11..19], strictly outside [16..19].
+    clip_bmp.draw_text(0, 16, 160, 4, "gy!", 0);
+    int above_rect_pixels = 0;
+    int below_or_bottom_pixels = 0;
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 160; ++x) {
+            if (clip_bmp.get_pixel(x, y).alpha() > 0) ++above_rect_pixels;
+        }
+    }
+    // Check bottom row of glyph+shadow reaches below draw_text rect's bottom when h is tight.
+    Bitmap tight_bmp(160, 48);
+    tight_bmp.set_font(f);
+    // y=16, h=2 -> baseline = 16 + (2-16)/2 + 11 = 20, rect ends at y=17 (exclusive 18);
+    // outline/shadow bottom must still render at y>=18.
+    tight_bmp.draw_text(0, 16, 160, 2, "gy!", 0);
+    for (int y = 18; y < 48; ++y) {
+        for (int x = 0; x < 160; ++x) {
+            if (tight_bmp.get_pixel(x, y).alpha() > 0) ++below_or_bottom_pixels;
+        }
+    }
+    CHECK(above_rect_pixels > 0);
+    CHECK(below_or_bottom_pixels > 0);
+    // Horizontal clipping still bounds text inside [x, x + w).
+    Bitmap hclip_bmp(160, 48);
+    hclip_bmp.set_font(f);
+    hclip_bmp.draw_text(20, 8, 10, 24, "HelloWorld", 0);
+    int outside_horiz = 0;
+    for (int y = 0; y < 48; ++y) {
+        for (int x = 0; x < 160; ++x) {
+            if ((x < 20 || x >= 30) && hclip_bmp.get_pixel(x, y).alpha() > 0) ++outside_horiz;
+        }
+    }
+    CHECK(outside_horiz == 0);
+
     text_bmp.dispose();
     CHECK(text_bmp.disposed());
 }
@@ -485,6 +525,37 @@ void test_scene_graph_pixels() {
     CHECK(near_color(svp->get_pixel(50, 30), 0, 0, 255, 255, 2));  // tinted by viewport color
     vp_sp.dispose();
     vp.dispose();
+
+    // 3b. Root drawable (viewport == nullptr) with high z draws above lower-z Viewport,
+    // and empty Viewport with color alpha > 0 overlays its rect (fadeout/fadein).
+    Viewport bg_vp(&gfx, 0, 0, 160, 128);
+    bg_vp.set_z(0);
+    Sprite bg_vp_sp(&gfx, &bg_vp);
+    Bitmap green_fill(160, 128, &backend);
+    green_fill.fill_rect(0, 0, 160, 128, Color(0, 200, 0, 255));
+    bg_vp_sp.set_bitmap(&green_fill);
+
+    Sprite root_top(&gfx, nullptr);
+    Bitmap red_box(20, 20, &backend);
+    red_box.fill_rect(0, 0, 20, 20, Color(255, 0, 0, 255));
+    root_top.set_bitmap(&red_box);
+    root_top.set_x(10);
+    root_top.set_y(10);
+    root_top.set_z(100);
+
+    Viewport fade_vp(&gfx, 80, 0, 40, 40);
+    fade_vp.set_z(50);
+    fade_vp.set_color(Color(0, 0, 0, 128));
+
+    gfx.update();
+    auto svp_order = gfx.snap_to_bitmap();
+    CHECK(near_color(svp_order->get_pixel(20, 20), 255, 0, 0, 255, 2));   // root z=100 over vp z=0
+    CHECK(near_color(svp_order->get_pixel(50, 20), 0, 200, 0, 255, 2));   // untouched green
+    CHECK(near_color(svp_order->get_pixel(90, 20), 0, 100, 0, 255, 4));   // dimmed by empty fade_vp
+    fade_vp.dispose();
+    root_top.dispose();
+    bg_vp_sp.dispose();
+    bg_vp.dispose();
 
     // 4. Tilemap: >1024 px tall 2D-paged tileset, autotile animation, row Z-priority sorting
     Bitmap tileset(256, 1536, &backend);  // mega! (1x2 pages)

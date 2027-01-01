@@ -187,6 +187,7 @@ legacy_early_exit_src = "def legacy_early_exit(flag); if flag; next; end; 42; en
 
 main_src = <<~'MAIN'
   raise 'MKXP missing' unless defined?(MKXP) && MKXP.is_a?(Module) && MKXP.respond_to?(:puts)
+  raise '$MKXP global missing' unless $MKXP == true
   MKXP.puts('PocketXP E2E MKXP.puts check')
   raise 'CFG mismatch' unless CFG.equal?(System::CONFIG)
   raise 'MiniFFI missing' unless MiniFFI == Win32API
@@ -457,10 +458,14 @@ main_src = <<~'MAIN'
   b_tmp.dispose
   raise 'dispose failed' unless b_tmp.disposed?
 
-  # save_data / load_data round-trip
-  save_data({ 'score' => 777, 'pos' => Rect.new(1, 2, 3, 4) }, 'e2e_save.rxdata')
+  # save_data / load_data round-trip (including Ruby 1.8 ASCII-8BIT UTF-8 text re-tagging)
+  legacy_utf8 = "pidi\xC3\xB3".dup.force_encoding(Encoding::ASCII_8BIT)
+  raw_bin = "\xFF\xFE\x00\x01".dup.force_encoding(Encoding::ASCII_8BIT)
+  save_data({ 'score' => 777, 'pos' => Rect.new(1, 2, 3, 4), 'txt' => legacy_utf8, 'bin' => raw_bin }, 'e2e_save.rxdata')
   loaded = load_data('e2e_save.rxdata')
   raise 'save/load mismatch' unless loaded['score'] == 777 && loaded['pos'] == Rect.new(1, 2, 3, 4)
+  raise 'load_data UTF-8 retag failed' unless loaded['txt'].encoding == Encoding::UTF_8 && loaded['txt'].scan(/./m).length == 5
+  raise 'load_data binary corrupted' unless loaded['bin'].encoding == Encoding::ASCII_8BIT && loaded['bin'].bytes == [0xFF, 0xFE, 0x00, 0x01]
 
   # Scene graph: Viewport + Tilemap + Sprite + Window
   vp = Viewport.new(0, 0, 640, 480)
@@ -790,6 +795,52 @@ int main(int argc, char* argv[]) {
                                " \"" + pxp_path.string() + "\" \n");
     check_game_path_resolution(vm, "pxp-case-insensitive",
                                uppercase_leaf(pxp_path).string());
+
+    // 2c. Verify Ruby-overridden Graphics.width / Graphics.height syncs the backing
+    // framebuffer once on first Graphics.update without explicit resize_screen.
+    {
+        pocketxp::platform::host::GraphicsHeadlessBackend gfx;
+        pocketxp::host::AudioHeadless audio;
+        pocketxp::host::InputHeadless input;
+        pocketxp::ruby::EngineOptions opts;
+        opts.virtual_width = 640;
+        opts.virtual_height = 480;
+        opts.max_frames = 5;
+        pocketxp::ruby::EngineRuntime engine(gfx, audio, input, std::move(opts));
+        std::string init_err;
+        CHECK(engine.init(vm, &init_err), "screen-sync: engine.init");
+        const auto ev = engine.eval(R"RUBY(
+          module Graphics
+            class << self
+              alias __pxp_test_orig_width width
+              alias __pxp_test_orig_height height
+              def width; 512; end
+              def height; 384; end
+            end
+          end
+          begin
+            Graphics.update
+            snap = Graphics.snap_to_bitmap
+            raise "expected 512x384 snap, got #{snap.width}x#{snap.height}" unless snap.width == 512 && snap.height == 384
+            snap.dispose
+          ensure
+            module Graphics
+              class << self
+                alias width __pxp_test_orig_width
+                alias height __pxp_test_orig_height
+                remove_method :__pxp_test_orig_width, :__pxp_test_orig_height
+              end
+            end
+          end
+          true
+        )RUBY", "(screen_sync)", 1);
+        if (!ev.ok) {
+            std::fprintf(stderr, "FAIL (screen-sync): %s: %s\n",
+                         ev.error_class.c_str(), ev.error_message.c_str());
+        }
+        CHECK(ev.ok, "screen-sync: overridden Graphics.width/height resized framebuffer to 512x384");
+        engine.shutdown();
+    }
 
     vm.shutdown();
     fs::remove_all(temp_root, ec);

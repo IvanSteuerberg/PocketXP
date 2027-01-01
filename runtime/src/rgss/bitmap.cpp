@@ -1300,7 +1300,10 @@ void Bitmap::draw_text(std::int32_t x,
     }
     FontManager& fm = font_manager ? *font_manager : FontManager::global();
     const Rect measured = fm.measure_text(font_, text);
-    const Rect clip = clip_rect(Rect(x, y, w, h), width_, height_);
+    // Clip horizontally to the requested draw rect while allowing vertical glyph
+    // extents (descenders, outline, shadow, and tall font metrics) to render
+    // within the bitmap bounds, matching SDL_ttf/RGSS1 extended runtime behavior.
+    const Rect clip = clip_rect(Rect(x, 0, w, height_), width_, height_);
     if (clip.is_empty()) return;
 
     std::int32_t pen_x = x;
@@ -1320,6 +1323,7 @@ void Bitmap::draw_text(std::int32_t x,
     const std::uint8_t out_b = to_u8(font_.out_color.blue());
     const std::uint8_t out_a = to_u8(font_.out_color.alpha());
 
+    Rect dirty{};
     auto stamp_glyph = [&](const FontManager::GlyphBitmap& g, std::int32_t gx, std::int32_t gy,
                            std::uint8_t r, std::uint8_t gr, std::uint8_t b, std::uint8_t a) {
         if (a == 0) return;
@@ -1334,6 +1338,7 @@ void Bitmap::draw_text(std::int32_t x,
                 const std::uint8_t eff_a = static_cast<std::uint8_t>((cov * a + 127) / 255);
                 alpha_over(pixels_.data() + (static_cast<std::size_t>(dy) * width_ + dx) * 4U, r,
                            gr, b, eff_a);
+                union_rect(dirty, Rect(dx, dy, 1, 1));
             }
         }
     };
@@ -1386,7 +1391,9 @@ void Bitmap::draw_text(std::int32_t x,
         stamp_glyph(g.bmp, g.x, g.y, fg_r, fg_g, fg_b, fg_a);
     }
 
-    mark_dirty(clip);
+    if (!dirty.is_empty()) {
+        mark_dirty(dirty);
+    }
 }
 
 }  // namespace pocketxp::rgss

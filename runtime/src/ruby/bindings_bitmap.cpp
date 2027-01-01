@@ -1,10 +1,28 @@
 // SPDX-License-Identifier: MIT
 #include "ruby_internal.hpp"
 
+#include <algorithm>
 #include <cstring>
+#include <vector>
 
 namespace pocketxp::ruby::detail {
 namespace {
+
+// Tracks live Bitmap wrappers so EngineRuntime shutdown detaches GPU backend
+// pointers before the backend is destroyed and before Ruby GC finalizes them.
+std::vector<rgss::Bitmap*> g_live_bitmaps;
+
+void track_bitmap(rgss::Bitmap* bmp) {
+    if (bmp) g_live_bitmaps.push_back(bmp);
+}
+
+void untrack_bitmap(rgss::Bitmap* bmp) {
+    if (!bmp) return;
+    auto it = std::find(g_live_bitmaps.begin(), g_live_bitmaps.end(), bmp);
+    if (it != g_live_bitmaps.end()) {
+        g_live_bitmaps.erase(it);
+    }
+}
 
 void bitmap_mark(void* ptr) {
     auto* w = static_cast<BitmapWrap*>(ptr);
@@ -13,7 +31,13 @@ void bitmap_mark(void* ptr) {
     }
 }
 
-void bitmap_free(void* ptr) { delete static_cast<BitmapWrap*>(ptr); }
+void bitmap_free(void* ptr) {
+    auto* w = static_cast<BitmapWrap*>(ptr);
+    if (w) {
+        if (w->bmp) untrack_bitmap(w->bmp.get());
+        delete w;
+    }
+}
 
 std::size_t bitmap_memsize(const void* ptr) {
     const auto* w = static_cast<const BitmapWrap*>(ptr);
@@ -38,6 +62,7 @@ const rb_data_type_t kBitmapDataType = {
 VALUE wrap_bitmap(std::unique_ptr<rgss::Bitmap> bmp) {
     auto* w = new BitmapWrap();
     w->bmp = std::move(bmp);
+    track_bitmap(w->bmp.get());
     return TypedData_Wrap_Struct(classes().cBitmap, &kBitmapDataType, w);
 }
 
@@ -73,7 +98,9 @@ VALUE bitmap_initialize(int argc, VALUE* argv, VALUE self) {
         if (!bmp) {
             rb_syserr_fail(ENOENT, path.c_str());
         }
+        if (w->bmp) untrack_bitmap(w->bmp.get());
         w->bmp = std::move(bmp);
+        track_bitmap(w->bmp.get());
         w->font_proxy = Qnil;
         return self;
     }
@@ -84,7 +111,9 @@ VALUE bitmap_initialize(int argc, VALUE* argv, VALUE self) {
             rb_raise(classes().eRGSSError, "failed to create bitmap (%dx%d)",
                      static_cast<int>(width), static_cast<int>(height));
         }
+        if (w->bmp) untrack_bitmap(w->bmp.get());
         w->bmp = std::make_unique<rgss::Bitmap>(width, height, &eng->graphics_backend());
+        track_bitmap(w->bmp.get());
         w->font_proxy = Qnil;
         return self;
     }
@@ -96,6 +125,7 @@ VALUE bitmap_initialize_copy(VALUE self, VALUE orig) {
     auto* dst_w = get_bitmap_wrap(self);
     EngineRuntime* eng = active_engine();
     const auto bytes = src->raw_data();
+    if (dst_w->bmp) untrack_bitmap(dst_w->bmp.get());
     dst_w->bmp = rgss::Bitmap::from_rgba(
         bytes.data(),
         static_cast<std::uint32_t>(src->width()),
@@ -104,6 +134,7 @@ VALUE bitmap_initialize_copy(VALUE self, VALUE orig) {
     if (!dst_w->bmp) {
         rb_raise(classes().eRGSSError, "failed to clone bitmap");
     }
+    track_bitmap(dst_w->bmp.get());
     dst_w->bmp->set_font(src->font());
     dst_w->font_proxy = Qnil;
     return self;
@@ -116,6 +147,7 @@ VALUE bitmap_rect(VALUE self) { return wrap_rect(check_bitmap_not_disposed(self)
 VALUE bitmap_dispose(VALUE self) {
     auto* w = get_bitmap_wrap(self);
     if (w && w->bmp) {
+        untrack_bitmap(w->bmp.get());
         w->bmp->dispose();
     }
     return Qnil;
@@ -338,6 +370,15 @@ VALUE bitmap_set_prop(VALUE self, VALUE v) {
 }
 
 }  // namespace
+
+void detach_all_live_bitmaps() {
+    for (auto* bmp : g_live_bitmaps) {
+        if (bmp) {
+            bmp->detach_backend();
+        }
+    }
+    g_live_bitmaps.clear();
+}
 
 void init_bitmap_bindings() {
     auto& cls = classes();
