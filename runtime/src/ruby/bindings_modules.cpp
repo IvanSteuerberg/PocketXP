@@ -13,6 +13,10 @@
 #include "pocketxp/input/input_manager.hpp"
 #include "pocketxp/version.hpp"
 
+#ifndef POCKETXP_VERSION_STRING
+#define POCKETXP_VERSION_STRING "0.1.0"
+#endif
+
 namespace pocketxp::ruby::detail {
 namespace {
 
@@ -796,9 +800,12 @@ void init_module_bindings() {
 
     // System
     cls.mSystem = rb_define_module("System");
-    const std::string ver = std::string(pocketxp::kProjectName) + " " + pocketxp::kVersionString;
+    // Report a semver-compatible 2.4.2 prefix so frameworks designed for
+    // modern RGSS1 runtimes accept this implementation.
+    const std::string ver = std::string("2.4.2/pocketxp-") + pocketxp::kVersionString;
     VALUE version_value = rb_str_new_cstr(ver.c_str());
     rb_define_const(cls.mSystem, "VERSION", version_value);
+    rb_define_const(cls.mPocketXP, "VERSION", rb_str_new_cstr(POCKETXP_VERSION_STRING));
     pxp_define_module_function(cls.mSystem, "uptime", sys_uptime, 0);
     pxp_define_module_function(cls.mSystem, "real_uptime", sys_uptime, 0);
     pxp_define_module_function(cls.mSystem, "unscaled_uptime", sys_uptime, 0);
