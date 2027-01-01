@@ -1,0 +1,459 @@
+// SPDX-License-Identifier: MIT
+#include "pocketxp/vfs/pxp_archive_vfs.hpp"
+
+#include <algorithm>
+#include <climits>
+#include <cstring>
+#include <utility>
+
+#include "lz4_min.hpp"
+
+namespace pocketxp {
+namespace vfs {
+
+namespace {
+
+constexpr std::uint64_t kMaxIndexBytes = 256ULL * 1024ULL * 1024ULL;
+constexpr std::uint64_t kMaxStringsBytes = 256ULL * 1024ULL * 1024ULL;
+constexpr std::uint32_t kMaxUncompressedSize = 256u * 1024u * 1024u;
+constexpr std::size_t kMaxPathLength = 4096;
+
+std::int16_t read_i16(const std::uint8_t* p) noexcept {
+    const std::uint16_t raw = detail::read_le16(p);
+    std::int16_t value = 0;
+    std::memcpy(&value, &raw, sizeof(value));
+    return value;
+}
+
+bool seek_file(std::FILE* file, std::uint64_t offset) {
+    if (offset > static_cast<std::uint64_t>(LONG_MAX)) {
+        return false;
+    }
+    return std::fseek(file, static_cast<long>(offset), SEEK_SET) == 0;
+}
+
+bool read_at(std::FILE* file, std::uint64_t offset, std::uint8_t* dst, std::size_t size) {
+    if (size == 0) {
+        return true;
+    }
+    if (!seek_file(file, offset)) {
+        return false;
+    }
+    return std::fread(dst, 1, size, file) == size;
+}
+
+}  // namespace
+
+PxpArchiveVfs::PxpArchiveVfs() = default;
+
+PxpArchiveVfs::~PxpArchiveVfs() {
+    close();
+}
+
+void PxpArchiveVfs::close() noexcept {
+    if (file_ != nullptr) {
+        std::fclose(file_);
+        file_ = nullptr;
+    }
+    records_.clear();
+    version_major_ = 0;
+    version_minor_ = 0;
+    archive_flags_ = 0;
+}
+
+VfsError PxpArchiveVfs::open(const std::string& archive_path) {
+    close();
+    if (archive_path.empty()) {
+        return VfsError::InvalidPath;
+    }
+
+    std::FILE* file = std::fopen(archive_path.c_str(), "rb");
+    if (file == nullptr) {
+        return VfsError::IoError;
+    }
+    if (std::fseek(file, 0, SEEK_END) != 0) {
+        std::fclose(file);
+        return VfsError::IoError;
+    }
+    const long end_pos = std::ftell(file);
+    if (end_pos < 0) {
+        std::fclose(file);
+        return VfsError::IoError;
+    }
+    if (std::fseek(file, 0, SEEK_SET) != 0) {
+        std::fclose(file);
+        return VfsError::IoError;
+    }
+    const std::uint64_t file_length = static_cast<std::uint64_t>(end_pos);
+
+    const auto fail = [&](VfsError err) {
+        std::fclose(file);
+        return err;
+    };
+
+    if (file_length < kHeaderSize) {
+        return fail(VfsError::CorruptArchive);
+    }
+
+    std::uint8_t header[kHeaderSize];
+    if (std::fread(header, 1, sizeof(header), file) != sizeof(header)) {
+        return fail(VfsError::IoError);
+    }
+    if (std::memcmp(header, "PXP1", 4) != 0) {
+        return fail(VfsError::CorruptArchive);
+    }
+    const std::uint16_t version_major = detail::read_le16(header + 4);
+    const std::uint16_t version_minor = detail::read_le16(header + 6);
+    if (version_major != 1) {
+        return fail(VfsError::Unsupported);
+    }
+    const std::uint32_t archive_flags = detail::read_le32(header + 8);
+    const std::uint32_t entry_count = detail::read_le32(header + 12);
+    const std::uint64_t index_offset = detail::read_le64(header + 16);
+    const std::uint64_t strings_offset = detail::read_le64(header + 24);
+    const std::uint64_t strings_size = detail::read_le64(header + 32);
+
+    // Index table bounds.
+    if (index_offset < kHeaderSize || index_offset > file_length) {
+        return fail(VfsError::CorruptArchive);
+    }
+    const std::uint64_t index_bytes = static_cast<std::uint64_t>(entry_count) * kIndexEntrySize;
+    if (index_bytes > kMaxIndexBytes || index_bytes > file_length - index_offset) {
+        return fail(VfsError::CorruptArchive);
+    }
+
+    // String table bounds.
+    if (strings_offset > file_length || strings_size > file_length - strings_offset ||
+        strings_size > kMaxStringsBytes) {
+        return fail(VfsError::CorruptArchive);
+    }
+
+    std::vector<std::uint8_t> index_raw(static_cast<std::size_t>(index_bytes));
+    if (!read_at(file, index_offset, index_raw.data(), index_raw.size())) {
+        return fail(VfsError::IoError);
+    }
+    std::string strings(static_cast<std::size_t>(strings_size), '\0');
+    if (strings_size > 0 &&
+        !read_at(file, strings_offset, reinterpret_cast<std::uint8_t*>(&strings[0]),
+                 static_cast<std::size_t>(strings_size))) {
+        return fail(VfsError::IoError);
+    }
+
+    std::vector<Record> records;
+    records.reserve(entry_count);
+    for (std::uint32_t i = 0; i < entry_count; ++i) {
+        const std::uint8_t* p = index_raw.data() + static_cast<std::size_t>(i) * kIndexEntrySize;
+        Record rec;
+        rec.path_hash = detail::read_le64(p + 0);
+        rec.data_offset = detail::read_le64(p + 8);
+        rec.stored_size = detail::read_le32(p + 16);
+        rec.uncompressed_size = detail::read_le32(p + 20);
+        rec.name_offset = detail::read_le32(p + 24);
+        rec.asset_type = p[28];
+        rec.compression = p[29];
+        rec.asset_flags = detail::read_le16(p + 30);
+
+        if (!records.empty() && rec.path_hash < records.back().path_hash) {
+            return fail(VfsError::CorruptArchive);  // index must be sorted
+        }
+        if (rec.asset_type > static_cast<std::uint8_t>(VfsAssetType::ScriptPatch)) {
+            return fail(VfsError::CorruptArchive);
+        }
+        if (rec.compression > static_cast<std::uint8_t>(VfsCompression::Lz4)) {
+            return fail(VfsError::Unsupported);
+        }
+        if (rec.data_offset > file_length ||
+            static_cast<std::uint64_t>(rec.stored_size) > file_length - rec.data_offset) {
+            return fail(VfsError::CorruptArchive);
+        }
+        if (rec.compression == static_cast<std::uint8_t>(VfsCompression::None)) {
+            if (rec.uncompressed_size != rec.stored_size) {
+                return fail(VfsError::CorruptArchive);
+            }
+        } else if (rec.uncompressed_size > kMaxUncompressedSize) {
+            return fail(VfsError::CorruptArchive);
+        }
+
+        // Resolve the path from the null-terminated string table.
+        if (rec.name_offset >= strings_size) {
+            return fail(VfsError::CorruptArchive);
+        }
+        const char* start = strings.data() + rec.name_offset;
+        const std::size_t avail = static_cast<std::size_t>(strings_size - rec.name_offset);
+        const void* nul = std::memchr(start, '\0', avail);
+        if (nul == nullptr) {
+            return fail(VfsError::CorruptArchive);
+        }
+        const std::size_t raw_len = static_cast<std::size_t>(
+            static_cast<const char*>(nul) - start);
+        if (raw_len == 0 || raw_len > kMaxPathLength) {
+            return fail(VfsError::CorruptArchive);
+        }
+        const std::string raw_path(start, raw_len);
+        if (!normalize_vfs_path(raw_path, rec.path)) {
+            return fail(VfsError::CorruptArchive);
+        }
+        records.push_back(std::move(rec));
+    }
+
+    file_ = file;
+    version_major_ = version_major;
+    version_minor_ = version_minor;
+    archive_flags_ = archive_flags;
+    records_ = std::move(records);
+    return VfsError::Ok;
+}
+
+const PxpArchiveVfs::Record* PxpArchiveVfs::lookup(const std::string& normalized_path,
+                                                   VfsError& err) const {
+    err = VfsError::NotFound;
+    if (file_ == nullptr) {
+        return nullptr;
+    }
+    const std::uint64_t hash = fnv1a_64(normalized_path);
+    std::size_t lo = 0;
+    std::size_t hi = records_.size();
+    while (lo < hi) {
+        const std::size_t mid = lo + (hi - lo) / 2;
+        if (records_[mid].path_hash < hash) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo == records_.size() || records_[lo].path_hash != hash) {
+        return nullptr;
+    }
+    // Equal-hash range: verify the full normalized path to survive collisions.
+    for (std::size_t i = lo; i < records_.size() && records_[i].path_hash == hash; ++i) {
+        if (records_[i].path == normalized_path) {
+            err = VfsError::Ok;
+            return &records_[i];
+        }
+    }
+    return nullptr;
+}
+
+VfsError PxpArchiveVfs::resolve(const std::string& path, const Record*& out) const {
+    out = nullptr;
+    if (file_ == nullptr) {
+        return VfsError::NotFound;
+    }
+    std::string norm;
+    if (!normalize_vfs_path(path, norm)) {
+        return VfsError::InvalidPath;
+    }
+    VfsError err = VfsError::NotFound;
+    out = lookup(norm, err);
+    return err;
+}
+
+VfsEntry PxpArchiveVfs::make_entry(const Record& record) {
+    VfsEntry out;
+    out.path = record.path;
+    out.size = record.uncompressed_size;
+    out.asset_type = static_cast<VfsAssetType>(record.asset_type);
+    out.compression = static_cast<VfsCompression>(record.compression);
+    out.flags = record.asset_flags;
+    out.data_offset = record.data_offset;
+    out.stored_size = record.stored_size;
+    return out;
+}
+
+VfsError PxpArchiveVfs::read_record(const Record& record,
+                                    std::vector<std::uint8_t>& out) const {
+    out.clear();
+    std::vector<std::uint8_t> raw(record.stored_size);
+    if (record.stored_size > 0) {
+        std::lock_guard<std::mutex> lock(io_mutex_);
+        if (!read_at(file_, record.data_offset, raw.data(), record.stored_size)) {
+            return VfsError::IoError;
+        }
+    }
+    if (record.compression == static_cast<std::uint8_t>(VfsCompression::None)) {
+        if (raw.size() != record.uncompressed_size) {
+            return VfsError::CorruptArchive;
+        }
+        out = std::move(raw);
+        return VfsError::Ok;
+    }
+    if (record.compression == static_cast<std::uint8_t>(VfsCompression::Lz4)) {
+        if (!lz4::decompress_block(raw.data(), raw.size(), out, record.uncompressed_size)) {
+            return VfsError::CorruptArchive;
+        }
+        return VfsError::Ok;
+    }
+    return VfsError::Unsupported;
+}
+
+bool PxpArchiveVfs::exists(const std::string& path) const {
+    const Record* rec = nullptr;
+    return resolve(path, rec) == VfsError::Ok && rec != nullptr;
+}
+
+VfsError PxpArchiveVfs::stat(const std::string& path, VfsEntry& out) const {
+    out = VfsEntry{};
+    const Record* rec = nullptr;
+    const VfsError err = resolve(path, rec);
+    if (err != VfsError::Ok || rec == nullptr) {
+        return err == VfsError::Ok ? VfsError::NotFound : err;
+    }
+    out = make_entry(*rec);
+    return VfsError::Ok;
+}
+
+VfsError PxpArchiveVfs::read_file(const std::string& path,
+                                  std::vector<std::uint8_t>& out) const {
+    out.clear();
+    const Record* rec = nullptr;
+    const VfsError err = resolve(path, rec);
+    if (err != VfsError::Ok || rec == nullptr) {
+        return err == VfsError::Ok ? VfsError::NotFound : err;
+    }
+    return read_record(*rec, out);
+}
+
+std::vector<VfsEntry> PxpArchiveVfs::list_prefix(const std::string& prefix) const {
+    std::vector<VfsEntry> results;
+    if (file_ == nullptr) {
+        return results;
+    }
+    std::string norm_prefix;
+    const bool all = prefix.empty();
+    if (!all && !normalize_vfs_path(prefix, norm_prefix)) {
+        return results;
+    }
+    results.reserve(records_.size());
+    for (const Record& rec : records_) {
+        bool match = all;
+        if (!all) {
+            if (rec.path == norm_prefix) {
+                match = true;
+            } else if (rec.path.size() > norm_prefix.size() &&
+                       rec.path.compare(0, norm_prefix.size(), norm_prefix) == 0 &&
+                       rec.path[norm_prefix.size()] == '/') {
+                match = true;
+            }
+        }
+        if (match) {
+            results.push_back(make_entry(rec));
+        }
+    }
+    std::sort(results.begin(), results.end(),
+              [](const VfsEntry& a, const VfsEntry& b) { return a.path < b.path; });
+    return results;
+}
+
+VfsError PxpArchiveVfs::read_tex_pica_meta(const std::string& path, TexPicaMeta& out) const {
+    out = TexPicaMeta{};
+    const Record* rec = nullptr;
+    VfsError err = resolve(path, rec);
+    if (err != VfsError::Ok || rec == nullptr) {
+        return err == VfsError::Ok ? VfsError::NotFound : err;
+    }
+    if (rec->asset_type != static_cast<std::uint8_t>(VfsAssetType::TexPica)) {
+        return VfsError::Unsupported;
+    }
+    std::vector<std::uint8_t> payload;
+    err = read_record(*rec, payload);
+    if (err != VfsError::Ok) {
+        return err;
+    }
+    if (payload.size() < 7) {
+        return VfsError::CorruptArchive;
+    }
+    const std::uint8_t* data = payload.data();
+    TexPicaMeta meta;
+    meta.orig_width = detail::read_le16(data + 0);
+    meta.orig_height = detail::read_le16(data + 2);
+    meta.page_count = detail::read_le16(data + 4);
+    const std::uint8_t pixel_format = data[6];
+    if (pixel_format > static_cast<std::uint8_t>(PicaPixelFormat::Rgba8888)) {
+        return VfsError::CorruptArchive;
+    }
+    meta.pixel_format = static_cast<PicaPixelFormat>(pixel_format);
+    if (meta.page_count == 0) {
+        return VfsError::CorruptArchive;
+    }
+
+    std::size_t pos = 7;
+    meta.pages.resize(meta.page_count);
+    for (std::uint16_t i = 0; i < meta.page_count; ++i) {
+        if (payload.size() - pos < 12) {
+            return VfsError::CorruptArchive;
+        }
+        TexPicaPage& page = meta.pages[i];
+        page.page_w_pot = detail::read_le16(data + pos);
+        page.page_h_pot = detail::read_le16(data + pos + 2);
+        page.logical_w = detail::read_le16(data + pos + 4);
+        page.logical_h = detail::read_le16(data + pos + 6);
+        page.byte_size = detail::read_le32(data + pos + 8);
+        pos += 12;
+        if (page.page_w_pot == 0 || page.page_h_pot == 0) {
+            return VfsError::CorruptArchive;
+        }
+        if (static_cast<std::size_t>(page.byte_size) > payload.size() - pos) {
+            return VfsError::CorruptArchive;
+        }
+        page.payload_offset = pos;
+        pos += page.byte_size;
+    }
+    out = std::move(meta);
+    return VfsError::Ok;
+}
+
+VfsError PxpArchiveVfs::read_aud_adpcm_meta(const std::string& path, AudAdpcmMeta& out) const {
+    out = AudAdpcmMeta{};
+    const Record* rec = nullptr;
+    VfsError err = resolve(path, rec);
+    if (err != VfsError::Ok || rec == nullptr) {
+        return err == VfsError::Ok ? VfsError::NotFound : err;
+    }
+    if (rec->asset_type != static_cast<std::uint8_t>(VfsAssetType::AudAdpcm)) {
+        return VfsError::Unsupported;
+    }
+    std::vector<std::uint8_t> payload;
+    err = read_record(*rec, payload);
+    if (err != VfsError::Ok) {
+        return err;
+    }
+    if (payload.size() < 18) {
+        return VfsError::CorruptArchive;
+    }
+    const std::uint8_t* data = payload.data();
+    AudAdpcmMeta meta;
+    meta.sample_rate = detail::read_le32(data + 0);
+    meta.channels = data[4];
+    meta.flags = data[5];
+    meta.total_samples = detail::read_le32(data + 6);
+    meta.loop_start = detail::read_le32(data + 10);
+    meta.loop_length = detail::read_le32(data + 14);
+    if (meta.channels != 1 && meta.channels != 2) {
+        return VfsError::CorruptArchive;
+    }
+
+    const std::size_t state_bytes = static_cast<std::size_t>(meta.channels) * 36u;
+    std::size_t pos = 18;
+    if (payload.size() - pos < state_bytes) {
+        return VfsError::CorruptArchive;
+    }
+    meta.channel_states.resize(meta.channels);
+    for (std::uint8_t ch = 0; ch < meta.channels; ++ch) {
+        AdpcmChannelState& state = meta.channel_states[ch];
+        for (int i = 0; i < 16; ++i) {
+            state.coefficients[i] = read_i16(data + pos);
+            pos += 2;
+        }
+        state.initial_predictor = read_i16(data + pos);
+        pos += 2;
+        state.initial_scale = detail::read_le16(data + pos);
+        pos += 2;
+    }
+    meta.data_offset = pos;
+    meta.data_size = payload.size() - pos;
+    out = std::move(meta);
+    return VfsError::Ok;
+}
+
+}  // namespace vfs
+}  // namespace pocketxp
