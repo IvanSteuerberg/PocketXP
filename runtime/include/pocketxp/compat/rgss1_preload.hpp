@@ -168,6 +168,241 @@ end
   end
 end
 
+# --- Ruby 1.8 byte-oriented String indexing --------------------------------
+# RGSS1 scripts were authored for Ruby 1.8, where `str[index]` with an
+# Integer index returned a byte as an Integer. CRuby 3.x returns a
+# one-character String instead, so legacy binary parsers fail on idioms such
+# as `header[26].times`, byte arithmetic, bitwise flags, and numeric
+# comparisons. Single-index results are wrapped in a String subclass that
+# keeps the full Ruby 3 String surface for modern scripts while also
+# exposing the legacy Integer operations.
+module PocketXP
+end unless defined?(PocketXP)
+
+unless defined?(PocketXP::LegacyByte)
+  class PocketXP::LegacyByte < String
+    def self.__pxp_wrap(value)
+      return value unless value.is_a?(String)
+      return value if value.is_a?(PocketXP::LegacyByte)
+      new(value)
+    end
+
+    def __pxp_byte
+      getbyte(0) || 0
+    end
+
+    def __pxp_int(value)
+      value.is_a?(PocketXP::LegacyByte) ? value.__pxp_byte : value
+    end
+
+    def times
+      return enum_for(:times) unless block_given?
+      count = __pxp_byte
+      index = 0
+      while index < count
+        yield index
+        index += 1
+      end
+      count
+    end
+
+    def upto(limit)
+      return enum_for(:upto, limit) unless block_given?
+      __pxp_byte.upto(__pxp_int(limit)) { |i| yield i }
+      self
+    end
+
+    def downto(limit)
+      return enum_for(:downto, limit) unless block_given?
+      __pxp_byte.downto(__pxp_int(limit)) { |i| yield i }
+      self
+    end
+
+    def to_int
+      __pxp_byte
+    end
+
+    def coerce(other)
+      [other, __pxp_byte]
+    end
+
+    def +(other)
+      return __pxp_byte + other if other.is_a?(Numeric)
+      super
+    end
+
+    def -(other)
+      __pxp_byte - __pxp_int(other)
+    end
+
+    def *(other)
+      __pxp_byte * __pxp_int(other)
+    end
+
+    def /(other)
+      __pxp_byte / __pxp_int(other)
+    end
+
+    def %(other)
+      __pxp_byte % __pxp_int(other)
+    end
+
+    def **(other)
+      __pxp_byte ** __pxp_int(other)
+    end
+
+    def &(other)
+      __pxp_byte & __pxp_int(other)
+    end
+
+    def |(other)
+      __pxp_byte | __pxp_int(other)
+    end
+
+    def ^(other)
+      __pxp_byte ^ __pxp_int(other)
+    end
+
+    def <<(other)
+      if other.is_a?(Numeric) || other.is_a?(PocketXP::LegacyByte)
+        return __pxp_byte << __pxp_int(other)
+      end
+      super
+    end
+
+    def >>(other)
+      __pxp_byte >> __pxp_int(other)
+    end
+
+    def ~
+      ~__pxp_byte
+    end
+
+    def -@
+      -__pxp_byte
+    end
+
+    def ==(other)
+      return __pxp_byte == other if other.is_a?(Numeric)
+      super
+    end
+
+    def !=(other)
+      !(self == other)
+    end
+
+    def <=>(other)
+      return __pxp_byte <=> other if other.is_a?(Numeric)
+      super
+    end
+
+    def <(other)
+      return __pxp_byte < other if other.is_a?(Numeric)
+      super
+    end
+
+    def <=(other)
+      return __pxp_byte <= other if other.is_a?(Numeric)
+      super
+    end
+
+    def >(other)
+      return __pxp_byte > other if other.is_a?(Numeric)
+      super
+    end
+
+    def >=(other)
+      return __pxp_byte >= other if other.is_a?(Numeric)
+      super
+    end
+
+    def zero?
+      __pxp_byte == 0
+    end
+
+    def nonzero?
+      __pxp_byte == 0 ? nil : __pxp_byte
+    end
+
+    def even?
+      __pxp_byte.even?
+    end
+
+    def odd?
+      __pxp_byte.odd?
+    end
+
+    def abs
+      __pxp_byte
+    end
+
+    def succ
+      __pxp_byte + 1
+    end
+    alias_method :next, :succ
+
+    def pred
+      __pxp_byte - 1
+    end
+
+    def chr(*args)
+      __pxp_byte.chr(*args)
+    end
+
+    def bit_length
+      __pxp_byte.bit_length
+    end
+
+    def between?(min, max)
+      __pxp_byte >= __pxp_int(min) && __pxp_byte <= __pxp_int(max)
+    end
+
+    def to_s(base = nil)
+      return __pxp_byte.to_s(base) unless base.nil?
+      super()
+    end
+  end
+
+  module PocketXP::LegacyIntegerCase
+    def ===(other)
+      if defined?(PocketXP::LegacyByte) && other.is_a?(PocketXP::LegacyByte)
+        return self == other.__pxp_byte
+      end
+      super
+    end
+  end
+
+  unless Integer.ancestors.include?(PocketXP::LegacyIntegerCase)
+    Integer.prepend(PocketXP::LegacyIntegerCase)
+  end
+end
+
+class String
+  unless method_defined?(:__pxp_orig_aref)
+    alias_method :__pxp_orig_aref, :[]
+    alias_method :__pxp_orig_slice, :slice
+
+    def [](*args)
+      result = __pxp_orig_aref(*args)
+      if args.length == 1 &&
+         (args[0].is_a?(Integer) ||
+          (defined?(PocketXP::LegacyByte) && args[0].is_a?(PocketXP::LegacyByte)))
+        return PocketXP::LegacyByte.__pxp_wrap(result)
+      end
+      result
+    end
+
+    def slice(*args)
+      if args.length == 1 &&
+         (args[0].is_a?(Integer) ||
+          (defined?(PocketXP::LegacyByte) && args[0].is_a?(PocketXP::LegacyByte)))
+        return PocketXP::LegacyByte.__pxp_wrap(__pxp_orig_slice(*args))
+      end
+      __pxp_orig_slice(*args)
+    end
+  end
+end
+
 # --- Removed Ruby 1.8 global thread-critical switch -------------------------
 # Ruby 1.8 exposed Thread.critical / Thread.critical= to guard shared state
 # (legacy cache helpers still toggle it around updates). CRuby 3.x removed

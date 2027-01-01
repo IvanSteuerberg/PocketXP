@@ -747,7 +747,10 @@ void test_preload_header_sync() {
               embedded.find("class RPG::Event::Page::Condition") !=
                   std::string_view::npos &&
               embedded.find("module Warning") != std::string_view::npos &&
-              embedded.find("__pxp_orig_getc") != std::string_view::npos,
+              embedded.find("__pxp_orig_getc") != std::string_view::npos &&
+              embedded.find("class PocketXP::LegacyByte") !=
+                  std::string_view::npos &&
+              embedded.find("__pxp_orig_aref") != std::string_view::npos,
           "preload content markers", "Preload defines required shims/classes");
 }
 
