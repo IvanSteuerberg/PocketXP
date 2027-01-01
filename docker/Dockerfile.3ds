@@ -19,11 +19,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libfreetype-dev \
         libpng-dev \
         libtool \
+        libvorbis-dev \
         libyaml-dev \
         ninja-build \
         pkg-config \
         python3 \
         ruby \
+        ruby-dev \
         zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
 

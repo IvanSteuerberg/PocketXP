@@ -344,11 +344,21 @@ struct TexPageSpec {
 
 Bytes build_tex_pica(std::uint16_t orig_w, std::uint16_t orig_h, std::uint8_t pixel_format,
                      const std::vector<TexPageSpec>& pages) {
+    constexpr std::uint16_t kStride = 1024;
+    const std::uint16_t page_cols =
+        orig_w == 0 ? 0 : static_cast<std::uint16_t>((static_cast<std::uint32_t>(orig_w) + kStride - 1u) / kStride);
+    const std::uint16_t page_rows =
+        orig_h == 0 ? 0 : static_cast<std::uint16_t>((static_cast<std::uint32_t>(orig_h) + kStride - 1u) / kStride);
     Bytes out;
     put_u16(out, orig_w);
     put_u16(out, orig_h);
     put_u16(out, static_cast<std::uint16_t>(pages.size()));
+    put_u16(out, page_cols);
+    put_u16(out, page_rows);
+    put_u16(out, kStride);
+    put_u16(out, kStride);
     out.push_back(pixel_format);
+    out.push_back(0x01);  // row_order_top_to_bottom
     for (const TexPageSpec& page : pages) {
         put_u16(out, page.page_w_pot);
         put_u16(out, page.page_h_pot);
@@ -1118,8 +1128,9 @@ void test_pxp() {
     CHECK(tex.page_cols == 2);
     CHECK(tex.page_rows == 1);
     CHECK(tex.page_stride_x == 1024);
-    CHECK(tex.page_stride_y == 256);
+    CHECK(tex.page_stride_y == 1024);
     CHECK(tex.pixel_format == PicaPixelFormat::Rgba5551);
+    CHECK(tex.flags == 0x01);
     CHECK(tex.pages.size() == 2);
     if (tex.pages.size() == 2) {
         CHECK(tex.pages[0].page_w_pot == 1024);
@@ -1127,13 +1138,13 @@ void test_pxp() {
         CHECK(tex.pages[0].logical_w == 1024);
         CHECK(tex.pages[0].logical_h == 256);
         CHECK(tex.pages[0].byte_size == tex_pages[0].texels.size());
-        CHECK(tex.pages[0].payload_offset == 7 + 12);
+        CHECK(tex.pages[0].payload_offset == 16 + 12);
         CHECK(tex.pages[1].page_w_pot == 128);
         CHECK(tex.pages[1].page_h_pot == 256);
         CHECK(tex.pages[1].logical_w == 76);
         CHECK(tex.pages[1].logical_h == 256);
         CHECK(tex.pages[1].byte_size == tex_pages[1].texels.size());
-        CHECK(tex.pages[1].payload_offset == 7 + 12 + tex_pages[0].texels.size() + 12);
+        CHECK(tex.pages[1].payload_offset == 16 + 12 + tex_pages[0].texels.size() + 12);
     }
     {
         // Verify metadata offsets point at the real texel bytes in the payload.

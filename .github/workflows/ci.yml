@@ -36,7 +36,15 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            ninja-build \
+            pkg-config \
+            libfreetype-dev \
+            libpng-dev \
+            libvorbis-dev \
+            zlib1g-dev \
+            ruby-dev
 
       - name: Configure host build
         run: |

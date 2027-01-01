@@ -4,7 +4,7 @@ title: PXP Archive Format (v1)
 description: Binary specification for .pxp single-file indexed containers, pre-swizzled PICA200 textures, DSP-ADPCM audio, and script patches.
 tags: [spec, archive, pxp-pack, pica200, adpcm, io]
 status: draft
-generated: { by: "antigravity/pocketxp-architect", at: "2027-01-01T17:35:00Z" }
+generated: { by: "antigravity/pocketxp-architect", at: "2027-01-01T18:35:00Z" }
 sources:
   - id: hardware-3ds
     resource: ../architecture/hardware-3ds.md
@@ -66,12 +66,16 @@ Paths are normalized before hashing: lowercase ASCII, forward slashes `/`, no le
 # Asset Payload Formats
 
 ## `TEX_PICA` (`asset_type = 1`)
-Stores one or more pre-swizzled PICA200 texture pages ready for direct upload into `linearAlloc`:
+Stores one or more pre-swizzled PICA200 texture pages in a **2D grid** (`page_cols × page_rows` of ≤`1024×1024` pages) ready for direct upload into `linearAlloc`—handling both tall tilesets (`256×24000`) and wide horizontal animation strips (`45000×128`):[^graphics-pipeline]
 
-* `orig_width` (`uint16`), `orig_height` (`uint16`): Logical RGSS1 dimensions (e.g., `256×6400`).
-* `page_count` (`uint16`): `1` for normal sprites/pictures; `ceil(orig_height / 1024)` for tall tilesets.[^graphics-pipeline]
-* `pixel_format` (`uint8`): `0=ETC1`, `1=ETC1A4`, `2=RGBA5551`, `3=RGBA4444`, `4=RGBA8888`.
-* Per-page descriptor: `{ page_w_pot, page_h_pot, logical_w, logical_h, byte_size }` followed by raw Morton-swizzled texel bytes.
+* **16-byte header (little-endian):**
+  * `0x00`: `orig_width` (`uint16`), `0x02`: `orig_height` (`uint16`)
+  * `0x04`: `page_count` (`uint16`, equals `page_cols * page_rows`)
+  * `0x06`: `page_cols` (`uint16`), `0x08`: `page_rows` (`uint16`)
+  * `0x0A`: `page_stride_x` (`uint16`, `1..1024`, default `1024`), `0x0C`: `page_stride_y` (`uint16`, `1..1024`, default `1024`)
+  * `0x0E`: `pixel_format` (`uint8`): `0=ETC1`, `1=ETC1A4`, `2=RGBA5551`, `3=RGBA4444`, `4=RGBA8888`
+  * `0x0F`: `flags` (`uint8`): `bit 0 = row_order_top_to_bottom (1 => row 0 is top)`, `bit 1 = has_alpha`, `bit 2 = smooth_alpha`, `bit 3 = paginated`
+* **Per-page descriptor (12 bytes, row-major order `row * page_cols + col`):** `{ page_w_pot (u16), page_h_pot (u16), logical_w (u16), logical_h (u16), byte_size (u32) }` followed immediately by `byte_size` bytes of Morton 8×8 swizzled texels.
 
 ## `AUD_ADPCM` (`asset_type = 2`)
 Stores hardware-ready Nintendo DSP-ADPCM streams:

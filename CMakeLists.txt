@@ -67,9 +67,32 @@ pocketxp_set_warnings(pocketxp_core)
 
 if(POCKETXP_TARGET STREQUAL "3ds")
     target_compile_definitions(pocketxp_core PUBLIC POCKETXP_TARGET_3DS=1)
+else()
+    target_compile_definitions(pocketxp_core PUBLIC POCKETXP_TARGET_HOST=1)
+    include(CTest)
+endif()
 
+# Unified subsystem libraries (VFS, Graphics, Audio/Input, Compat, and Host pxp-pack)
+include(PocketXPVfs)
+include(PocketXPGraphics)
+include(PocketXPAudioInput)
+include(PocketXPCompat)
+include(PocketXPPxpPack)
+
+add_library(pocketxp_compat STATIC ${POCKETXP_COMPAT_SOURCES})
+target_include_directories(pocketxp_compat PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include")
+target_link_libraries(pocketxp_compat PUBLIC pocketxp_core)
+pocketxp_set_warnings(pocketxp_compat)
+
+if(POCKETXP_TARGET STREQUAL "3ds")
     add_executable(pocketxp runtime/src/main_3ds.cpp)
-    target_link_libraries(pocketxp PRIVATE pocketxp_core)
+    target_link_libraries(pocketxp PRIVATE
+        pocketxp_core
+        pocketxp_vfs
+        pocketxp_graphics
+        pocketxp_audio_input
+        pocketxp_compat
+    )
     pocketxp_set_warnings(pocketxp)
 
     pocketxp_add_3ds_package(pocketxp
@@ -78,13 +101,16 @@ if(POCKETXP_TARGET STREQUAL "3ds")
         AUTHOR "PocketXP Contributors"
     )
 else()
-    target_compile_definitions(pocketxp_core PUBLIC POCKETXP_TARGET_HOST=1)
-
     add_executable(pocketxp runtime/src/main_host.cpp)
-    target_link_libraries(pocketxp PRIVATE pocketxp_core)
+    target_link_libraries(pocketxp PRIVATE
+        pocketxp_core
+        pocketxp_vfs
+        pocketxp_graphics
+        pocketxp_audio_input
+        pocketxp_compat
+    )
     pocketxp_set_warnings(pocketxp)
 
-    include(CTest)
     if(BUILD_TESTING)
         add_executable(pocketxp_smoke_test tests/smoke/test_smoke.cpp)
         target_link_libraries(pocketxp_smoke_test PRIVATE pocketxp_core)
@@ -98,9 +124,14 @@ else()
         target_link_libraries(pocketxp_mkxp_config_test PRIVATE pocketxp_core)
         pocketxp_set_warnings(pocketxp_mkxp_config_test)
 
+        add_executable(pocketxp_compat_test tests/unit/test_compat.cpp)
+        target_link_libraries(pocketxp_compat_test PRIVATE pocketxp_compat pocketxp_core)
+        pocketxp_set_warnings(pocketxp_compat_test)
+
         add_test(NAME pocketxp_version_smoke COMMAND pocketxp_smoke_test)
         add_test(NAME pocketxp_host_cli_smoke COMMAND pocketxp --smoke-test)
         add_test(NAME pocketxp_rgss_values COMMAND pocketxp_rgss_values_test)
         add_test(NAME pocketxp_mkxp_config COMMAND pocketxp_mkxp_config_test)
+        add_test(NAME pocketxp_compat COMMAND pocketxp_compat_test)
     endif()
 endif()

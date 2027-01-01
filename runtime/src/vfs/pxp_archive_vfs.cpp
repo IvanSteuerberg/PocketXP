@@ -360,7 +360,7 @@ VfsError PxpArchiveVfs::read_tex_pica_meta(const std::string& path, TexPicaMeta&
     if (err != VfsError::Ok) {
         return err;
     }
-    if (payload.size() < 7) {
+    if (payload.size() < 16) {
         return VfsError::CorruptArchive;
     }
     const std::uint8_t* data = payload.data();
@@ -368,28 +368,34 @@ VfsError PxpArchiveVfs::read_tex_pica_meta(const std::string& path, TexPicaMeta&
     meta.orig_width = detail::read_le16(data + 0);
     meta.orig_height = detail::read_le16(data + 2);
     meta.page_count = detail::read_le16(data + 4);
-    const std::uint8_t pixel_format = data[6];
+    meta.page_cols = detail::read_le16(data + 6);
+    meta.page_rows = detail::read_le16(data + 8);
+    meta.page_stride_x = detail::read_le16(data + 10);
+    meta.page_stride_y = detail::read_le16(data + 12);
+    const std::uint8_t pixel_format = data[14];
+    meta.flags = data[15];
     if (pixel_format > static_cast<std::uint8_t>(PicaPixelFormat::Rgba8888)) {
         return VfsError::CorruptArchive;
     }
     meta.pixel_format = static_cast<PicaPixelFormat>(pixel_format);
-    if (meta.orig_width == 0 || meta.orig_height == 0) {
+    if (meta.orig_width == 0 || meta.orig_height == 0 || meta.page_stride_x == 0 ||
+        meta.page_stride_y == 0 || meta.page_stride_x > kMaxPageDimension ||
+        meta.page_stride_y > kMaxPageDimension) {
         return VfsError::CorruptArchive;
     }
-    meta.page_cols = static_cast<std::uint16_t>(
-        (static_cast<std::uint32_t>(meta.orig_width) + kMaxPageDimension - 1u) / kMaxPageDimension);
-    meta.page_rows = static_cast<std::uint16_t>(
-        (static_cast<std::uint32_t>(meta.orig_height) + kMaxPageDimension - 1u) /
-        kMaxPageDimension);
-    meta.page_stride_x = std::min<std::uint16_t>(meta.orig_width, kMaxPageDimension);
-    meta.page_stride_y = std::min<std::uint16_t>(meta.orig_height, kMaxPageDimension);
-    if (meta.page_count == 0 ||
-        static_cast<std::uint32_t>(meta.page_count) !=
-            static_cast<std::uint32_t>(meta.page_cols) * meta.page_rows) {
+    const std::uint32_t expected_cols =
+        (static_cast<std::uint32_t>(meta.orig_width) + meta.page_stride_x - 1u) /
+        meta.page_stride_x;
+    const std::uint32_t expected_rows =
+        (static_cast<std::uint32_t>(meta.orig_height) + meta.page_stride_y - 1u) /
+        meta.page_stride_y;
+    if (meta.page_cols != expected_cols || meta.page_rows != expected_rows ||
+        meta.page_count == 0 ||
+        static_cast<std::uint32_t>(meta.page_count) != expected_cols * expected_rows) {
         return VfsError::CorruptArchive;
     }
 
-    std::size_t pos = 7;
+    std::size_t pos = 16;
     meta.pages.resize(meta.page_count);
     for (std::uint16_t i = 0; i < meta.page_count; ++i) {
         if (payload.size() - pos < 12) {
@@ -409,9 +415,9 @@ VfsError PxpArchiveVfs::read_tex_pica_meta(const std::string& path, TexPicaMeta&
         const std::uint32_t col = i % meta.page_cols;
         const std::uint32_t row = i / meta.page_cols;
         const std::uint32_t expect_w = std::min<std::uint32_t>(
-            kMaxPageDimension, meta.orig_width - col * kMaxPageDimension);
+            meta.page_stride_x, meta.orig_width - col * meta.page_stride_x);
         const std::uint32_t expect_h = std::min<std::uint32_t>(
-            kMaxPageDimension, meta.orig_height - row * kMaxPageDimension);
+            meta.page_stride_y, meta.orig_height - row * meta.page_stride_y);
         if (page.logical_w != expect_w || page.logical_h != expect_h ||
             page.logical_w > page.page_w_pot || page.logical_h > page.page_h_pot) {
             return VfsError::CorruptArchive;
