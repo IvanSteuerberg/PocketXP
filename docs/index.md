@@ -20,6 +20,7 @@ license: MIT
 # Roadmap
 
 * [Project Milestones (M0–M6)](roadmap/milestones.md) - Phased implementation roadmap, exit criteria, and parallel workstreams from CRuby 3DS bring-up to v0.1.0 release.
+* [Implementation Status and Agent Handoff](roadmap/status.md) - Live progress snapshot, verified build/benchmark metrics, active branches, and next steps for seamless handoff across agents.
 
 # Bundle Directory
 
