@@ -12,6 +12,31 @@ inline constexpr std::string_view kRgss1PreloadScript = R"PXP_PRELOAD(# SPDX-Lic
 # Loaded before Scripts.rxdata; every definition is guarded so loading this
 # file more than once is safe and user-defined RPG classes are preserved.
 
+# --- Ruby 1.8 warning noise filter ------------------------------------------
+# The original RGSS1 player was a GUI application without a console, so Ruby
+# 1.8 interpreter warnings were never surfaced. Large projects routinely
+# redefine constants across plugin-style scripts and rely on legacy
+# `if x = literal` conditionals; CRuby 3.1 reports both categories through
+# Warning.warn. Filter only those legacy diagnostics while forwarding genuine
+# warnings (including explicit Kernel#warn calls) to the previous handler.
+module Warning
+  if respond_to?(:warn) && !respond_to?(:__pxp_legacy_warn)
+    class << self
+      alias_method :__pxp_legacy_warn, :warn
+
+      def warn(message, category: nil)
+        text = message.to_s
+        legacy_noise =
+          text.include?('already initialized constant') ||
+          (text.include?('previous definition of') && text.include?('was here')) ||
+          (text.include?('warning: found ') && text.include?(' in conditional, should be '))
+        return nil if legacy_noise
+        __pxp_legacy_warn(message, category: category)
+      end
+    end
+  end
+end
+
 # --- MKXP compatibility module ---------------------------------------------
 # The embedded runtime binds MKXP as a native module before this preload runs;
 # the guarded Ruby definition keeps standalone preload loads and plain CRuby
@@ -104,6 +129,41 @@ class Object
   unless method_defined?(:type)
     def type
       self.class
+    end
+  end
+end
+
+# --- Ruby 1.8 byte-oriented stream reads -----------------------------------
+# RGSS1 ran on Ruby 1.8, where IO#getc and IO#readchar returned a byte as an
+# Integer (0..255) instead of a one-character String. Binary parsers written
+# for RGSS1 consume the result arithmetically (for example `count = io.getc`
+# followed by `count.times`), so restore the 1.8 contract for real files,
+# pipes, and the StringIO buffers used by the VFS transparency shim.
+begin
+  require 'stringio'
+rescue LoadError
+end
+
+[IO, (StringIO if defined?(StringIO))].compact.each do |klass|
+  next if klass.method_defined?(:__pxp_orig_getc)
+  klass.class_eval do
+    alias_method :__pxp_orig_getc, :getc
+    alias_method :__pxp_orig_readchar, :readchar
+
+    def getc
+      if respond_to?(:getbyte)
+        getbyte
+      else
+        ch = __pxp_orig_getc
+        ch.nil? ? nil : ch.getbyte(0)
+      end
+    end
+
+    def readchar
+      byte = getc
+      # Delegate EOF to the original implementation so it raises EOFError.
+      __pxp_orig_readchar if byte.nil?
+      byte
     end
   end
 end
