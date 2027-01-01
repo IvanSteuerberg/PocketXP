@@ -71,6 +71,13 @@ public:
     void set_profile(const Input3dsProfile& profile) noexcept { profile_ = profile; }
     const Input3dsProfile& profile() const noexcept { return profile_; }
 
+    // Blocks touches within a bottom-screen HUD rect from generating game mouse clicks.
+    void set_touch_blocked_rect(bool enabled,
+                                std::int32_t x,
+                                std::int32_t y,
+                                std::int32_t width,
+                                std::int32_t height) noexcept;
+
     // mkxp-z convenience accessors.
     std::int32_t mouse_x() const noexcept { return core_.mouse_x(); }
     std::int32_t mouse_y() const noexcept { return core_.mouse_y(); }
@@ -85,6 +92,11 @@ public:
 private:
     input::InputCore core_{};
     Input3dsProfile profile_{};
+    bool touch_block_enabled_ = false;
+    std::int32_t touch_block_x_ = 0;
+    std::int32_t touch_block_y_ = 0;
+    std::int32_t touch_block_w_ = 0;
+    std::int32_t touch_block_h_ = 0;
     bool initialized_ = false;
     std::uint64_t cstick_scroll_accum_ = 0;
 };

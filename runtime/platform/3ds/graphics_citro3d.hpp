@@ -68,7 +68,18 @@ public:
     void set_virtual_resolution(std::uint32_t width, std::uint32_t height) override;
 
     void set_smooth_scaling(bool smooth) noexcept { smooth_scaling_ = smooth; }
+    bool smooth_scaling() const noexcept { return smooth_scaling_; }
     void set_stretch_top_screen(bool stretch) noexcept { stretch_top_screen_ = stretch; }
+    bool stretch_top_screen() const noexcept { return stretch_top_screen_; }
+
+    // Uploads a 320x240 RGBA8888 software canvas for the bottom-screen HUD/control deck.
+    // Stored in a single bounded 512x256 RGBA5551 linear texture (256 KiB).
+    bool set_bottom_hud_rgba(const std::uint8_t* rgba, std::uint32_t width, std::uint32_t height);
+    void clear_bottom_hud() noexcept;
+
+    std::uint64_t vbo_overflow_count() const noexcept { return vbo_overflows_; }
+    std::size_t pending_delete_count() const noexcept;
+    std::size_t texture_budget_bytes() const noexcept { return metrics_.texture_bytes_budget; }
 
 private:
 #ifdef __3DS__
@@ -87,17 +98,20 @@ private:
         std::uint16_t pot_h = 0;
         pal::PixelFormat format = pal::PixelFormat::RGBA8888;
         std::size_t byte_size = 0;
+        std::uint64_t last_used_frame = 0;
         std::list<std::uint64_t>::iterator lru_it;
     };
 
     bool allocate_offscreen_targets(std::uint32_t virtual_w, std::uint32_t virtual_h);
     void release_offscreen_targets() noexcept;
+    void flush_pending_deletes() noexcept;
     void configure_tev_for_cmd(const pal::SpriteDrawCmd& cmd);
     void configure_blend(pal::BlendType blend_type);
     void emit_quad_vertices(const Vertex2D verts[6]);
     void touch_lru(std::uint64_t id, TextureEntry& entry);
-    void evict_for_bytes(std::size_t incoming_bytes);
+    void evict_for_bytes(std::size_t incoming_bytes, bool force_one = false);
     void blit_scene_to_top_screen();
+    void blit_bottom_hud();
     void reset_tev_passthrough();
 
     const void* shbin_data_ = nullptr;
@@ -108,11 +122,14 @@ private:
     bool smooth_scaling_ = true;
     bool stretch_top_screen_ = false;
     bool has_freeze_ = false;
+    bool has_hud_tex_ = false;
+    bool hud_uploaded_ = false;
 
     std::uint32_t virtual_w_ = 640;
     std::uint32_t virtual_h_ = 480;
     std::uint16_t scene_pot_w_ = 1024;
     std::uint16_t scene_pot_h_ = 512;
+    std::uint64_t render_epoch_ = 1;
 
     DVLB_s* dvlb_ = nullptr;
     shaderProgram_s program_{};
@@ -129,9 +146,11 @@ private:
     C3D_RenderTarget* scene_target_ = nullptr;
     C3D_Tex freeze_tex_{};
     C3D_RenderTarget* freeze_target_ = nullptr;
+    C3D_Tex hud_tex_{};
 
     C3D_Mtx scene_proj_{};
     C3D_Mtx top_proj_{};
+    C3D_Mtx bot_proj_{};
 
     pal::ViewportRect viewport_{};
     bool scissor_enabled_ = false;
@@ -140,7 +159,9 @@ private:
     std::uint64_t next_handle_id_ = 1;
     std::list<std::uint64_t> lru_;
     std::unordered_map<std::uint64_t, TextureEntry> textures_;
+    std::vector<C3D_Tex> pending_deletes_;
 #endif
+    std::uint64_t vbo_overflows_ = 0;
     pal::GraphicsMetrics metrics_{};
 };
 

@@ -136,7 +136,14 @@ void Input3ds::update() {
         }
     }
 
-    const bool touching = (held & KEY_TOUCH) != 0;
+    const bool raw_touching = (held & KEY_TOUCH) != 0;
+    const bool in_blocked_hud =
+        touch_block_enabled_ &&
+        static_cast<std::int32_t>(touch.px) >= touch_block_x_ &&
+        static_cast<std::int32_t>(touch.px) < touch_block_x_ + touch_block_w_ &&
+        static_cast<std::int32_t>(touch.py) >= touch_block_y_ &&
+        static_cast<std::int32_t>(touch.py) < touch_block_y_ + touch_block_h_;
+    const bool touching = raw_touching && !in_blocked_hud;
     const bool right_mod = (held & profile_.right_click_mask) != 0;
     core_.touch_mouse().update(touching,
                                static_cast<std::int32_t>(touch.px),
@@ -206,6 +213,18 @@ void Input3ds::set_touch_mouse_mode(pal::TouchMouseMode mode) {
 
 pal::TouchMouseMode Input3ds::touch_mouse_mode() const {
     return core_.touch_mouse().mode();
+}
+
+void Input3ds::set_touch_blocked_rect(bool enabled,
+                                      std::int32_t x,
+                                      std::int32_t y,
+                                      std::int32_t width,
+                                      std::int32_t height) noexcept {
+    touch_block_enabled_ = enabled;
+    touch_block_x_ = x;
+    touch_block_y_ = y;
+    touch_block_w_ = width;
+    touch_block_h_ = height;
 }
 
 void Input3ds::set_virtual_resolution(std::uint32_t width, std::uint32_t height) {

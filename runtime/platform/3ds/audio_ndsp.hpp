@@ -55,6 +55,10 @@ public:
 
     bool is_hardware_ready() const noexcept;
     int worker_core_id() const noexcept;
+    std::size_t se_cache_bytes_used() const noexcept;
+    std::size_t se_cache_budget_bytes() const noexcept;
+    std::uint32_t active_se_voices() const noexcept;
+    bool any_stream_playing() const noexcept;
 
 private:
     struct Impl;
