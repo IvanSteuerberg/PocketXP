@@ -1,10 +1,13 @@
 Guard DOS setmode(O_BINARY), socket-only fcntl/O_CLOEXEC, SIGVTALRM,
-timer pipe setup, worker-thread stack init, and main-thread ppoll sleep on 3DS.
+timer pipe setup, worker-thread stack init/sizing, and main-thread ppoll sleep on 3DS.
 
 newlib defines O_BINARY without setmode(), and libctru fcntl() only supports
 sockets (returning ENOTSOCK on SDMC file descriptors, which makes CRuby abort
 inside rb_fix_detect_o_cloexec on File.open). 3DS homebrew also lacks fork/exec,
-pipe(), SIGVTALRM, and STACKADDR_AVAILABLE (without which spawned Ruby threads
+pipe(), SIGVTALRM, PTHREAD_STACK_MIN (without which CRuby skips
+pthread_attr_setstacksize() and libsysbase defaults worker threads to a 32 KiB
+stack before thread_start_func_2() alloca's a 512 KiB VM stack, overflowing into
+the malloc heap), and STACKADDR_AVAILABLE (without which spawned Ruby threads
 hit rb_raise(NotImpError) before TLS EC is initialized). libctru poll() sends a
 soc:u IPC request even when all fds are -1 (spinning on InvalidHandle 0xD8E007F7
 when socInit() is not active), so the main thread uses native_cond_sleep.
@@ -78,6 +81,15 @@ when socInit() is not active), so the main thread uses native_cond_sleep.
  #else
  	rb_raise(rb_eNotImpError, "ruby engine can initialize only in the main thread");
  #endif
+@@ -1184,7 +1189,7 @@
+ 
+ 	CHECK_ERR(pthread_attr_init(&attr));
+ 
+-# ifdef PTHREAD_STACK_MIN
++# if defined(PTHREAD_STACK_MIN) || defined(__3DS__)
+ 	thread_debug("create - stack size: %lu\n", (unsigned long)stack_size);
+ 	CHECK_ERR(pthread_attr_setstacksize(&attr, stack_size));
+ # endif
 @@ -1597,6 +1602,7 @@
  static void
  set_nonblock(int fd)

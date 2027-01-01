@@ -843,6 +843,7 @@ int main(int argc, char **argv)
         fclose(g_log_file);
         g_log_file = NULL;
     }
+    g_console_ready = false;
     gfxExit();
     pxp_posix_shims_exit();
     return g_failures == 0 ? 0 : 1;
