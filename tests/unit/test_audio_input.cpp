@@ -12,6 +12,7 @@
 #include "host/audio_headless.hpp"
 #include "host/input_headless.hpp"
 #include "pocketxp/audio/adpcm_stream.hpp"
+#include "pocketxp/audio/audio_state.hpp"
 #include "pocketxp/audio/ogg_decoder.hpp"
 #include "pocketxp/audio/wav_decoder.hpp"
 #include "pocketxp/input/input_manager.hpp"
@@ -476,6 +477,66 @@ void test_adpcm_round_trip_and_streaming() {
     auto bad_blk = hdr;
     bad_blk.block_size = 10;
     CHECK(!pocketxp::audio::validate_adpcm_payload(bad_blk, 1000));
+
+    // Corrupt header rejection: null/short/channels/rate/total/block/loop/truncated.
+    {
+        pocketxp::pal::AdpcmStreamHeader bad{};
+        std::size_t bad_off = 0;
+        std::string perr;
+        CHECK(!pocketxp::audio::parse_adpcm_stream(nullptr, 0, bad, bad_off, &perr));
+        CHECK(!perr.empty());
+        CHECK(!pocketxp::audio::parse_adpcm_stream(stream.data(), 19, bad, bad_off, &perr));
+        CHECK(!pocketxp::audio::parse_adpcm_stream(stream.data(), 20 + 10, bad, bad_off, &perr));
+        CHECK(!pocketxp::audio::parse_adpcm_stream(stream.data(), 20 + 2 * 44, bad, bad_off,
+                                                   &perr));
+
+        auto zero_rate = stream;
+        for (std::size_t i = 0; i < 4; ++i) {
+            zero_rate[i] = 0;
+        }
+        CHECK(!pocketxp::audio::parse_adpcm_stream(zero_rate.data(), zero_rate.size(), bad,
+                                                   bad_off, &perr));
+
+        auto zero_total = stream;
+        for (std::size_t i = 8; i < 12; ++i) {
+            zero_total[i] = 0;
+        }
+        CHECK(!pocketxp::audio::parse_adpcm_stream(zero_total.data(), zero_total.size(), bad,
+                                                   bad_off, &perr));
+
+        auto bad_block = stream;
+        bad_block[6] = 10;
+        bad_block[7] = 0;
+        CHECK(!pocketxp::audio::parse_adpcm_stream(bad_block.data(), bad_block.size(), bad,
+                                                   bad_off, &perr));
+
+        auto bad_loop = stream;
+        // loop_start == total_samples (112) with loop_length == 1.
+        bad_loop[12] = static_cast<std::uint8_t>(kSamples & 0xFFu);
+        bad_loop[13] = static_cast<std::uint8_t>((kSamples >> 8) & 0xFFu);
+        bad_loop[14] = 0;
+        bad_loop[15] = 0;
+        bad_loop[16] = 1;
+        bad_loop[17] = 0;
+        bad_loop[18] = 0;
+        bad_loop[19] = 0;
+        CHECK(!pocketxp::audio::parse_adpcm_stream(bad_loop.data(), bad_loop.size(), bad, bad_off,
+                                                   &perr));
+
+        auto bad_ch = stream;
+        bad_ch[4] = 0;
+        CHECK(!pocketxp::audio::parse_adpcm_stream(bad_ch.data(), bad_ch.size(), bad, bad_off,
+                                                   &perr));
+        bad_ch[4] = 3;
+        CHECK(!pocketxp::audio::parse_adpcm_stream(bad_ch.data(), bad_ch.size(), bad, bad_off,
+                                                   &perr));
+
+        pocketxp::audio::AdpcmBlockStreamer reject;
+        CHECK(!reject.open_memory(stream.data(), stream.size() - 1));
+        CHECK(!reject.is_open());
+        CHECK(!reject.last_error().empty());
+        CHECK(!reject.open_memory(stream.data(), 10));
+    }
 }
 
 void test_headless_audio_state_machine() {
@@ -550,6 +611,57 @@ void test_headless_audio_state_machine() {
     CHECK(audio.se_voice_count() == 0);
     audio.clear_se_cache();
     CHECK(audio.se_cache_size() == 0);
+
+    // ME fade-out completion resumes ducked BGM.
+    CHECK(audio.play_stream(pocketxp::pal::AudioTrackKind::BGM, "bgm/theme", {100, 100, 0, 0, 0}));
+    CHECK(audio.play_stream(pocketxp::pal::AudioTrackKind::ME, "me/fanfare", {100, 100, 0, 0, 0}));
+    CHECK(audio.is_bgm_ducked());
+    audio.fade(pocketxp::pal::AudioTrackKind::ME, 1000);
+    audio.update(0.6);
+    CHECK(audio.is_playing(pocketxp::pal::AudioTrackKind::ME));
+    CHECK(audio.is_bgm_ducked());
+    audio.update(0.5);
+    CHECK(!audio.is_playing(pocketxp::pal::AudioTrackKind::ME));
+    CHECK(!audio.is_bgm_ducked());
+    audio.stop(pocketxp::pal::AudioTrackKind::BGM);
+
+    // Zero-duration fade stops immediately.
+    CHECK(audio.play_stream(pocketxp::pal::AudioTrackKind::BGS, "bgs/rain", {100, 100, 0, 0, 0}));
+    audio.fade(pocketxp::pal::AudioTrackKind::BGS, 0);
+    CHECK(!audio.is_playing(pocketxp::pal::AudioTrackKind::BGS));
+    CHECK(!audio.is_playing(pocketxp::pal::AudioTrackKind::BGM));
+
+    // Volume/pitch clamping helpers and backend enforcement.
+    CHECK(pocketxp::audio::clamp_audio_volume(-10) == 0);
+    CHECK(pocketxp::audio::clamp_audio_volume(0) == 0);
+    CHECK(pocketxp::audio::clamp_audio_volume(50) == 50);
+    CHECK(pocketxp::audio::clamp_audio_volume(100) == 100);
+    CHECK(pocketxp::audio::clamp_audio_volume(250) == 100);
+    CHECK(pocketxp::audio::clamp_audio_pitch(0) == 50);
+    CHECK(pocketxp::audio::clamp_audio_pitch(50) == 50);
+    CHECK(pocketxp::audio::clamp_audio_pitch(100) == 100);
+    CHECK(pocketxp::audio::clamp_audio_pitch(150) == 150);
+    CHECK(pocketxp::audio::clamp_audio_pitch(999) == 150);
+    CHECK(std::fabs(pocketxp::audio::volume_to_gain(-5) - 0.0f) < 1e-6f);
+    CHECK(std::fabs(pocketxp::audio::volume_to_gain(50) - 0.5f) < 1e-6f);
+    CHECK(std::fabs(pocketxp::audio::volume_to_gain(999) - 1.0f) < 1e-6f);
+
+    pocketxp::pal::AudioPlayParams extreme{};
+    extreme.volume = -30;
+    extreme.pitch = 999;
+    CHECK(audio.play_stream(pocketxp::pal::AudioTrackKind::BGM, "bgm/theme", extreme));
+    CHECK(audio.track_volume(pocketxp::pal::AudioTrackKind::BGM) == 0);
+    CHECK(audio.track_pitch(pocketxp::pal::AudioTrackKind::BGM) == 150);
+    CHECK(std::fabs(audio.effective_gain(pocketxp::pal::AudioTrackKind::BGM)) < 1e-6f);
+    audio.set_volume(pocketxp::pal::AudioTrackKind::BGM, 250);
+    audio.set_pitch(pocketxp::pal::AudioTrackKind::BGM, 1);
+    CHECK(audio.track_volume(pocketxp::pal::AudioTrackKind::BGM) == 100);
+    CHECK(audio.track_pitch(pocketxp::pal::AudioTrackKind::BGM) == 50);
+    audio.set_volume(pocketxp::pal::AudioTrackKind::BGM, -10);
+    audio.set_pitch(pocketxp::pal::AudioTrackKind::BGM, 400);
+    CHECK(audio.track_volume(pocketxp::pal::AudioTrackKind::BGM) == 0);
+    CHECK(audio.track_pitch(pocketxp::pal::AudioTrackKind::BGM) == 150);
+    audio.stop(pocketxp::pal::AudioTrackKind::BGM);
 
     audio.shutdown();
 }
@@ -695,6 +807,65 @@ void test_touch_to_mouse_and_text() {
     CHECK(input.pointer().left_down);
     input.update();
     CHECK(!input.pointer().left_down);
+
+    // Absolute mode clamps out-of-range touch coordinates to virtual bounds.
+    input.set_touch(false, 0, 0, false);
+    input.update();
+    input.set_touch_mouse_mode(pocketxp::pal::TouchMouseMode::Absolute);
+    input.set_virtual_resolution(640, 480);
+    input.set_touch(true, -50, -50, false);
+    input.update();
+    CHECK(input.mouse_x() == 0 && input.mouse_y() == 0);
+    input.set_touch(true, 999, 999, false);
+    input.update();
+    CHECK(input.mouse_x() == 638 && input.mouse_y() == 478);
+    input.set_touch(true, 320, 240, false);
+    input.update();
+    CHECK(input.mouse_x() == 638 && input.mouse_y() == 478);
+
+    // Relative mode clamps cursor drags to virtual bounds and ignores tiny panels.
+    {
+        pocketxp::host::InputHeadless rel;
+        CHECK(rel.init());
+        rel.set_virtual_resolution(640, 480);
+        rel.set_touch_mouse_mode(pocketxp::pal::TouchMouseMode::Relative);
+        rel.set_touch(true, 100, 100, false);
+        rel.advance_time_us(10000);
+        rel.update();
+        rel.set_touch(true, 0, 0, false);
+        rel.advance_time_us(10000);
+        rel.update();
+        CHECK(rel.mouse_x() == 0 && rel.mouse_y() == 0);  // negative drag clamps at 0
+        rel.set_touch(true, 319, 239, false);
+        rel.advance_time_us(10000);
+        rel.update();
+        CHECK(rel.mouse_x() == 638 && rel.mouse_y() == 478);  // touches right/bottom edge
+        rel.set_touch(true, 200, 120, false);
+        rel.advance_time_us(10000);
+        rel.update();
+        CHECK(rel.mouse_x() == 400 && rel.mouse_y() == 240);  // 638-238, 478-238
+        // Second stroke accumulates past the virtual edge and clamps to width-1/height-1.
+        rel.set_touch(false, 200, 120, false);
+        rel.advance_time_us(10000);
+        rel.update();
+        rel.set_touch(true, 0, 0, false);
+        rel.advance_time_us(10000);
+        rel.update();
+        rel.set_touch(true, 319, 239, false);
+        rel.advance_time_us(10000);
+        rel.update();
+        CHECK(rel.mouse_x() == 639 && rel.mouse_y() == 479);
+        rel.shutdown();
+
+        pocketxp::host::InputHeadless tiny;
+        CHECK(tiny.init());
+        tiny.set_virtual_resolution(0, 0);
+        tiny.set_touch_mouse_mode(pocketxp::pal::TouchMouseMode::Absolute);
+        tiny.set_touch(true, 160, 120, false);
+        tiny.update();
+        CHECK(tiny.mouse_x() == 0 && tiny.mouse_y() == 0);
+        tiny.shutdown();
+    }
 
     // Scroll, clipboard, text_input, request_text_input, gets.
     input.set_scroll_v(3);

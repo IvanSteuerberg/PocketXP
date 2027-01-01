@@ -286,6 +286,59 @@ void test_table() {
     check(r.dims() == 1 && r.xsize() == 1 && r.ysize() == 1 && r.zsize() == 1 && r.get(0) == 10,
           "resize shrink 1D", "Table shrink");
 
+    // 1D resize preservation, growth zero-fill, bounds, negative clamp.
+    Table t1(5);
+    for (std::int32_t x = 0; x < 5; ++x) {
+        check(t1.set(x, static_cast<std::int16_t>(x + 1)), "t1.set", "Table 1D set");
+    }
+    check(t1.dims() == 1 && t1.xsize() == 5 && t1.ysize() == 1 && t1.zsize() == 1,
+          "1D shape", "Table 1D shape");
+    check(t1.in_bounds(0) && t1.in_bounds(4) && !t1.in_bounds(5) && !t1.in_bounds(-1),
+          "1D bounds", "Table 1D bounds");
+    check(!t1.set(5, 99) && !t1.set(-1, 99) && t1.get(5) == 0 && t1.get(-1) == 0,
+          "1D OOB access", "Table 1D OOB");
+    t1.resize(3);
+    check(t1.dims() == 1 && t1.xsize() == 3 && t1.get(0) == 1 && t1.get(1) == 2 &&
+              t1.get(2) == 3,
+          "1D shrink preserves prefix", "Table 1D shrink");
+    t1.resize(6);
+    check(t1.xsize() == 6 && t1.ysize() == 1 && t1.zsize() == 1 && t1.get(2) == 3 &&
+              t1.get(3) == 0 && t1.get(5) == 0,
+          "1D grow zero-fills", "Table 1D grow");
+    t1.resize(-4);
+    check(t1.dims() == 1 && t1.xsize() == 0 && t1.total_elements() == 0 && t1.get(0) == 0,
+          "1D negative resize", "Table 1D negative clamp");
+
+    // 2D resize preservation, bounds and zero-fill.
+    Table t2(3, 2);
+    for (std::int32_t y = 0; y < 2; ++y) {
+        for (std::int32_t x = 0; x < 3; ++x) {
+            check(t2.set(x, y, static_cast<std::int16_t>(x + y * 10 + 1)), "t2.set",
+                  "Table 2D set");
+        }
+    }
+    check(t2.dims() == 2 && t2.xsize() == 3 && t2.ysize() == 2 && t2.zsize() == 1,
+          "2D shape", "Table 2D shape");
+    check(t2.in_bounds(2, 1) && !t2.in_bounds(3, 0) && !t2.in_bounds(0, 2) &&
+              !t2.in_bounds(0, 0, 1) && !t2.in_bounds(-1, 0),
+          "2D bounds", "Table 2D bounds");
+    check(!t2.set(3, 0, 99) && !t2.set(0, 2, 99) && t2.get(3, 0) == 0 && t2.get(0, 2) == 0,
+          "2D OOB access", "Table 2D OOB");
+    t2.resize(2, 3);
+    check(t2.dims() == 2 && t2.xsize() == 2 && t2.ysize() == 3 && t2.zsize() == 1,
+          "2D grow shape", "Table 2D grow shape");
+    check(t2.get(0, 0) == 1 && t2.get(1, 0) == 2 && t2.get(0, 1) == 11 && t2.get(1, 1) == 12 &&
+              t2.get(0, 2) == 0 && t2.get(1, 2) == 0,
+          "2D grow preserves overlap", "Table 2D grow preserve");
+    t2.resize(4, 1);
+    check(t2.xsize() == 4 && t2.ysize() == 1 && t2.total_elements() == 4 && t2.get(0, 0) == 1 &&
+              t2.get(1, 0) == 2 && t2.get(2, 0) == 0 && t2.get(3, 0) == 0,
+          "2D shrink to 1 row", "Table 2D shrink");
+    // 2D wire round-trip preserves dims and shape.
+    Table t2_loaded;
+    check(Table::load_bytes(t2.dump_bytes(), t2_loaded) && t2_loaded == t2,
+          "2D round-trip", "Table 2D wire");
+
     // Malformed payloads must fail without mutating out.
     Table sentinel(2);
     sentinel.set(0, 77);
@@ -360,6 +413,25 @@ void test_color() {
     check(!Color::load_bytes(nullptr, 32, sentinel), "null rejected", "Color null");
     check(!Color::load_bytes(bytes.data(), 31, sentinel), "short rejected", "Color short");
     check(sentinel == Color(1.0, 2.0, 3.0, 4.0), "sentinel untouched", "Color load safety");
+
+    // Marshal 4.8 wire edge cases: NaN, infinities and negative values clamp on load.
+    {
+        const double neg_inf = -std::numeric_limits<double>::infinity();
+        auto edge = bytes;
+        std::memcpy(edge.data() + 0, &inf, sizeof(inf));
+        std::memcpy(edge.data() + 8, &neg, sizeof(neg));
+        std::memcpy(edge.data() + 16, &nan, sizeof(nan));
+        std::memcpy(edge.data() + 24, &neg_inf, sizeof(neg_inf));
+        Color edge_loaded;
+        check(Color::load_bytes(edge, edge_loaded) && edge_loaded.red() == 255.0 &&
+                  edge_loaded.green() == 0.0 && edge_loaded.blue() == 0.0 &&
+                  edge_loaded.alpha() == 0.0,
+              "Color wire special values clamp", "Color Marshal edge values");
+        Color neg_all(-1.0, -0.5, -255.0, -0.001);
+        check(neg_all.red() == 0.0 && neg_all.green() == 0.0 && neg_all.blue() == 0.0 &&
+                  neg_all.alpha() == 0.0,
+              "Color negative clamp", "Color negative values");
+    }
 }
 
 void test_tone() {
@@ -393,6 +465,28 @@ void test_tone() {
     check(!Tone::load_bytes(nullptr, 32, sentinel), "null rejected", "Tone null");
     check(!Tone::load_bytes(bytes.data(), 16, sentinel), "short rejected", "Tone short");
     check(sentinel == Tone(5.0, -5.0, 10.0, 20.0), "sentinel untouched", "Tone load safety");
+
+    // Marshal 4.8 wire edge cases: out-of-range / NaN / infinite doubles clamp on load.
+    {
+        const double neg_big = -1000.0;
+        const double pos_big = 1000.0;
+        const double neg_inf = -std::numeric_limits<double>::infinity();
+        auto edge = bytes;
+        std::memcpy(edge.data() + 0, &neg_big, sizeof(neg_big));
+        std::memcpy(edge.data() + 8, &pos_big, sizeof(pos_big));
+        std::memcpy(edge.data() + 16, &nan, sizeof(nan));
+        std::memcpy(edge.data() + 24, &neg_inf, sizeof(neg_inf));
+        Tone edge_loaded;
+        check(Tone::load_bytes(edge, edge_loaded) && edge_loaded.red() == -255.0 &&
+                  edge_loaded.green() == 255.0 && edge_loaded.blue() == 0.0 &&
+                  edge_loaded.gray() == 0.0,
+              "Tone wire special values clamp", "Tone Marshal edge values");
+        auto edge_hi = bytes;
+        std::memcpy(edge_hi.data() + 24, &inf, sizeof(inf));
+        Tone hi_loaded;
+        check(Tone::load_bytes(edge_hi, hi_loaded) && hi_loaded.gray() == 255.0,
+              "Tone wire +inf clamp", "Tone Marshal +inf");
+    }
 }
 
 void test_rect() {
@@ -430,6 +524,23 @@ void test_rect() {
     check(!Rect::load_bytes(nullptr, 16, sentinel), "null rejected", "Rect null");
     check(!Rect::load_bytes(bytes.data(), 15, sentinel), "short rejected", "Rect short");
     check(sentinel == Rect(1, 2, 3, 4), "sentinel untouched", "Rect load safety");
+
+    // Marshal 4.8 edge cases: zero/negative dimensions are empty, negative coords round-trip.
+    check(Rect(0, 0, 0, 0).is_empty(), "zero rect empty", "Rect zero size");
+    check(Rect(5, 5, 0, 10).is_empty(), "zero width empty", "Rect zero width");
+    check(Rect(5, 5, 10, 0).is_empty(), "zero height empty", "Rect zero height");
+    check(Rect(5, 5, -3, 10).is_empty(), "negative width empty", "Rect negative width");
+    check(!Rect(0, 0, 1, 1).is_empty(), "1x1 not empty", "Rect 1x1");
+    Rect neg_coords(-100, -200, 50, 25);
+    Rect neg_loaded;
+    check(Rect::load_bytes(neg_coords.dump_bytes(), neg_loaded) && neg_loaded == neg_coords &&
+              !neg_loaded.is_empty(),
+          "negative coords round-trip", "Rect negative coords");
+    Rect neg_size(10, 20, -5, -6);
+    Rect neg_size_loaded;
+    check(Rect::load_bytes(neg_size.dump_bytes(), neg_size_loaded) &&
+              neg_size_loaded == neg_size && neg_size_loaded.is_empty(),
+          "negative size round-trip", "Rect negative size wire");
 }
 
 void test_font() {
@@ -463,6 +574,49 @@ void test_font() {
     Font::reset_defaults();
     Font f3;
     check(f3 == f1, "reset_defaults", "Font reset_defaults");
+    check(Font::default_name.size() == 1 && Font::default_name[0] == "Sans" &&
+              Font::default_size == 22 && !Font::default_bold && !Font::default_italic &&
+              !Font::default_shadow && !Font::default_outline,
+          "defaults restored", "Font defaults after reset");
+
+    // Copy construction/assignment deep-copies names and leaves original untouched.
+    Font clone = f3;
+    check(clone == f3 && !(clone != f3), "copy ctor equal", "Font copy ctor");
+    clone.names.push_back("Mono");
+    clone.size = 33;
+    clone.bold = true;
+    clone.italic = true;
+    clone.shadow = true;
+    clone.outline = true;
+    clone.color = Color(1.0, 2.0, 3.0, 4.0);
+    clone.out_color = Color(5.0, 6.0, 7.0, 8.0);
+    check(clone != f3 && f3.names.size() == 1 && f3.names[0] == "Sans" && f3.size == 22 &&
+              !f3.bold && !f3.italic && !f3.shadow && !f3.outline &&
+              f3.color == Color(255.0, 255.0, 255.0, 255.0) &&
+              f3.out_color == Color(0.0, 0.0, 0.0, 128.0),
+          "clone mutation isolated", "Font copy isolation");
+    check(Font::default_name.size() == 1 && Font::default_name[0] == "Sans",
+          "static defaults untouched", "Font static default isolation");
+
+    Font assigned;
+    assigned = clone;
+    check(assigned == clone, "copy assign equal", "Font copy assignment");
+    assigned.names[0] = "Changed";
+    check(assigned != clone && clone.names[0] == "Sans", "copy assign isolation",
+          "Font assignment deep copy");
+
+    // Two-argument constructor sets names/size and inherits current defaults.
+    Font::reset_defaults();
+    Font::default_bold = true;
+    Font::default_shadow = true;
+    Font::default_color = Color(9.0, 8.0, 7.0, 6.0);
+    Font custom({"Serif", "Mono"}, 16);
+    check(custom.names.size() == 2 && custom.names[0] == "Serif" && custom.names[1] == "Mono" &&
+              custom.size == 16 && custom.bold && !custom.italic && custom.shadow &&
+              !custom.outline && custom.color == Color(9.0, 8.0, 7.0, 6.0) &&
+              custom.out_color == Color(0.0, 0.0, 0.0, 128.0),
+          "two-arg ctor", "Font two-arg ctor");
+    Font::reset_defaults();
 }
 
 }  // namespace

@@ -823,6 +823,19 @@ void test_rgssad() {
         CHECK(v3.exists("GRAPHICS\\SYSTEM\\WINDOW.PNG"));
         CHECK(v3.list_prefix("data/").size() == 2);
 
+        // v3 missing-file & traversal error handling matches v1 semantics.
+        VfsEntry v3_st;
+        Bytes v3_out;
+        CHECK(v3.stat("data/missing.bin", v3_st) == VfsError::NotFound);
+        CHECK(v3.stat("../escape", v3_st) == VfsError::InvalidPath);
+        CHECK(v3.read_file("data/missing.bin", v3_out) == VfsError::NotFound);
+        CHECK(v3_out.empty());
+        CHECK(v3.read_file("../escape", v3_out) == VfsError::InvalidPath);
+        CHECK(v3.find_with_extensions("Data/Nothing", {".bin", ".dat"}).empty());
+        CHECK(v3.find_with_extensions("Graphics/System/Window", {".png"}) ==
+              "graphics/system/window.png");
+        CHECK(v3.find_with_extensions("DATA\\MAP001", {".rvdata2"}) == "data/map001.rvdata2");
+
         // Header-only v3 archive: just the terminator.
         const fs::path v3_empty_path = tmp.path / "empty.rgss3a";
         write_bytes(v3_empty_path, build_rgss3a(1u, {}));
@@ -1095,6 +1108,12 @@ void test_pxp() {
     CHECK(vfs.find_with_extensions("Audio/BGM/Theme", {".ogg"}) == "audio/bgm/theme");
     CHECK(vfs.find_with_extensions("Audio/SE/Click", {".ogg", ".wav"}) == "audio/se/click.wav");
     CHECK(vfs.find_with_extensions("Data/Nope", bin_exts).empty());
+    // Extensionless TEX_PICA/AUD_ADPCM resolution with case/backslash tolerance.
+    CHECK(vfs.find_with_extensions("GRAPHICS\\TILESETS\\OVERWORLD", {".png", ".jpg"}) ==
+          "graphics/tilesets/overworld");
+    CHECK(vfs.find_with_extensions("Audio\\BGM\\THEME", {".ogg", ".wav"}) == "audio/bgm/theme");
+    CHECK(vfs.find_with_extensions("DATA\\RAW.BIN", bin_exts) == "data/raw.bin");
+    CHECK(vfs.find_with_extensions("../Graphics/Tilesets/Overworld", {".png"}).empty());
 
     // list_prefix.
     const std::vector<VfsEntry> all = vfs.list_prefix("");
@@ -1526,12 +1545,18 @@ void test_composite() {
           "data/loose_only.txt");
     CHECK(composite.find_with_extensions("shared/none", image_exts).empty());
     CHECK(composite.find_with_extensions("../shared/banner", image_exts).empty());
+    // Case-insensitivity and backslash normalization in composite resolution.
+    CHECK(composite.find_with_extensions("SHARED\\BANNER", image_exts) == "shared/banner.jpg");
+    CHECK(composite.find_with_extensions("Shared\\Banner.PNG", {".png"}) == "shared/banner.png");
+    CHECK(composite.find_with_extensions("DATA\\LOOSE_ONLY", {".txt"}) == "data/loose_only.txt");
+    CHECK(composite.find_with_extensions("ONLY_LOOSE\\ICON", image_exts) == "only_loose/icon.gif");
 
     // Reversed mount order flips priority.
     CompositeVfs reversed;
     reversed.mount(&loose);
     reversed.mount(&archive);
     CHECK(reversed.find_with_extensions("shared/banner", image_exts) == "shared/banner.png");
+    CHECK(reversed.find_with_extensions("SHARED\\BANNER", image_exts) == "shared/banner.png");
     CHECK(reversed.read_file("data/shared.txt", data) == VfsError::Ok);
     CHECK(data == bytes_of("LOOSE-SHARED-LONGER"));
 

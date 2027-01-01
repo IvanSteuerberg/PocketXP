@@ -26,6 +26,9 @@ jobs:
       - name: Validate OKF v0.3 docs bundle
         run: python3 scripts/validate-okf-docs.py
 
+      - name: Check repository hygiene
+        run: python3 scripts/check-repo-hygiene.py
+
   build-host:
     name: Build & Test (Host)
     runs-on: ubuntu-latest
