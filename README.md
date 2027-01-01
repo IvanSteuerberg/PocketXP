@@ -15,7 +15,7 @@
 
 ## Architecture Overview
 
-PocketXP follows a **hybrid architecture** split into three components (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
+PocketXP follows a **hybrid architecture** split into three components (see the OKF v0.3 documentation bundle at [docs/index.md](docs/index.md) and [docs/architecture/overview.md](docs/architecture/overview.md)):
 
 1. **`runtime/` (C++17 + embedded CRuby):** Shared RGSS1 core, `mkxp-z` extension surface, `Win32API` shims, and platform backends:
    - `platform/3ds`: `libctru`, `citro3d` (PICA200 TEV compositor + linear-RAM hybrid `Bitmap`s), `ndsp` (Core 2 audio streaming).
@@ -33,9 +33,11 @@ PocketXP is strictly **engine-only** and **IP-agnostic**:
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.
 
-## Roadmap
+## Documentation & Roadmap
 
-See [docs/ROADMAP.md](docs/ROADMAP.md) for the milestone breakdown from **M0 (CRuby `devkitARM` Bring-up)** through **M6 (Polish & Release)**.
+Project documentation in [`docs/`](docs/index.md) follows the **Open Knowledge Format (OKF) v0.3** specification for both human maintainers and AI agents.
+
+See [docs/roadmap/milestones.md](docs/roadmap/milestones.md) for the milestone breakdown from **M0 (CRuby `devkitARM` Bring-up)** through **M6 (Polish & Release)**.
 
 ## License
 

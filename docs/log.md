@@ -1,0 +1,7 @@
+# PocketXP Documentation Update Log
+
+## 2027-01-01
+* **Initialization**: Structured `docs/` as an Open Knowledge Format (OKF) v0.3 bundle with root metadata in [index.md](index.md).
+* **Creation**: Authored core architecture concepts: [Architecture Overview](architecture/overview.md), [Nintendo 3DS Hardware Reference](architecture/hardware-3ds.md), [Graphics Pipeline Specification](architecture/graphics-pipeline.md), and [Audio and Input Specification](architecture/audio-and-input.md).
+* **Creation**: Authored technical specifications: [PXP Archive Format (v1)](specs/pxp-archive-format.md) and [RGSS1 and Compatibility Contract](specs/rgss1-compatibility.md).
+* **Creation**: Authored milestone roadmap in [Project Milestones (M0–M6)](roadmap/milestones.md).

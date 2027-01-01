@@ -17,3 +17,4 @@ To keep PocketXP legally clean and 100% open-source, all contributions **must** 
 - Keep PRs focused on a single subsystem or milestone issue.
 - Add synthetic unit tests in `tests/` for any new RGSS1 class, compatibility shim, or `pxp-pack` transformation.
 - Ensure both the desktop host build and the `devkitARM` 3DS build compile cleanly without warnings before merging.
+- Keep [`docs/`](docs/index.md) conformant with **Open Knowledge Format (OKF) v0.3**: every concept `.md` must include valid YAML 1.2 frontmatter with `type`, RFC 3339 timestamps, relative or bundle-root links, updated `index.md` listings, and a `docs/log.md` entry for meaningful changes.
