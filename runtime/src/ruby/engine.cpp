@@ -168,7 +168,7 @@ bool resolve_case_insensitive(const std::string& normalized,
         return false;
     }
     const bool absolute = normalized[0] == '/';
-    std::string current;
+    std::string current = absolute ? "/" : "";
     std::size_t i = absolute ? 1 : 0;
     bool saw_component = false;
     while (i < normalized.size()) {
@@ -190,7 +190,6 @@ bool resolve_case_insensitive(const std::string& normalized,
                     return false;
                 }
                 const std::string needle = lower_ascii(component);
-                bool exact = false;
                 bool found = false;
                 std::string matched;
                 while (const dirent* ent = ::readdir(dir)) {
@@ -199,7 +198,6 @@ bool resolve_case_insensitive(const std::string& normalized,
                     if (lower_ascii(name) != needle) continue;
                     if (name == component) {
                         matched = name;
-                        exact = true;
                         found = true;
                         break;
                     }
@@ -255,7 +253,7 @@ std::string resolve_game_path(const std::string& raw) {
 
     // If the caller omitted the archive extension, try the known ones.
     if (!has_archive_extension(normalized)) {
-        for (const char* ext : {".pxp", ".rgssad", ".rgss3a"}) {
+        for (const char* ext : {".pxp", ".rgssad", ".rgss2a", ".rgss3a"}) {
             const std::string with_ext = normalized + ext;
             if (is_regular_file(with_ext)) {
                 return with_ext;
@@ -285,7 +283,8 @@ std::string resolve_game_path(const std::string& raw) {
         base = base.substr(sep + 1);
     }
     const std::string base_stem = strip_extension(base);
-    if (!base_stem.empty() && DIR* dir = ::opendir(parent.c_str())) {
+    DIR* dir = base_stem.empty() ? nullptr : ::opendir(parent.c_str());
+    if (dir != nullptr) {
         const std::string stem_lower = lower_ascii(base_stem);
         std::string match;
         while (const dirent* ent = ::readdir(dir)) {
@@ -747,60 +746,62 @@ void EngineRuntime::shutdown() {
 }
 
 bool EngineRuntime::mount_game_path(const std::string& path, std::string* out_error) {
-    const std::string ext = file_ext_lower(path);
-    if (is_regular_file(path)) {
+    const std::string resolved = resolve_game_path(path);
+    const std::string& target = resolved.empty() ? path : resolved;
+    const std::string ext = file_ext_lower(target);
+    if (is_regular_file(target)) {
         if (ext == ".pxp") {
             auto pxp = std::make_unique<vfs::PxpArchiveVfs>();
-            const vfs::VfsError err = pxp->open(path);
+            const vfs::VfsError err = pxp->open(target);
             if (err != vfs::VfsError::Ok) {
                 if (out_error) {
-                    *out_error = "Failed to open .pxp archive '" + path + "': " + vfs::vfs_error_string(err);
+                    *out_error = "Failed to open .pxp archive '" + target + "': " + vfs::vfs_error_string(err);
                 }
                 return false;
             }
-            game_directory_ = parent_dir(path);
+            game_directory_ = parent_dir(target);
             vfs_.mount(pxp.get());
             pxp_mounts_.push_back(std::move(pxp));
             return true;
         }
         if (ext == ".rgssad" || ext == ".rgss2a" || ext == ".rgss3a") {
             auto arc = std::make_unique<vfs::RgssadVfs>();
-            const vfs::VfsError err = arc->open(path);
+            const vfs::VfsError err = arc->open(target);
             if (err != vfs::VfsError::Ok) {
                 if (out_error) {
-                    *out_error = "Failed to open RGSSAD archive '" + path + "': " + vfs::vfs_error_string(err);
+                    *out_error = "Failed to open RGSSAD archive '" + target + "': " + vfs::vfs_error_string(err);
                 }
                 return false;
             }
-            game_directory_ = parent_dir(path);
+            game_directory_ = parent_dir(target);
             vfs_.mount(arc.get());
             rgssad_mounts_.push_back(std::move(arc));
             return true;
         }
         if (out_error) {
-            *out_error = "Unsupported game archive extension: " + path;
+            *out_error = "Unsupported game archive extension: " + target;
         }
         return false;
     }
 
-    if (!is_directory(path)) {
+    if (!is_directory(target)) {
         if (out_error) {
-            *out_error = "Game path does not exist: " + path;
+            *out_error = "Game path does not exist: " + target;
         }
         return false;
     }
 
-    game_directory_ = path;
+    game_directory_ = target;
 
     // Look for a sibling .pxp archive inside the folder first (highest priority),
     // then loose directory files, then any Game.rgssad / Game.rgss3a archive.
     std::vector<std::string> found_pxp;
     std::vector<std::string> found_rgssad;
-    if (DIR* dir = ::opendir(path.c_str())) {
+    if (DIR* dir = ::opendir(target.c_str())) {
         while (const dirent* ent = ::readdir(dir)) {
             const std::string name = ent->d_name;
             if (name == "." || name == "..") continue;
-            const std::string full = join_path(path, name);
+            const std::string full = join_path(target, name);
             if (!is_regular_file(full)) continue;
             const std::string e = file_ext_lower(name);
             if (e == ".pxp") found_pxp.push_back(full);
@@ -820,10 +821,10 @@ bool EngineRuntime::mount_game_path(const std::string& path, std::string* out_er
     }
 
     auto loose = std::make_unique<vfs::LooseDirVfs>();
-    const vfs::VfsError err = loose->mount(path);
+    const vfs::VfsError err = loose->mount(target);
     if (err != vfs::VfsError::Ok) {
         if (out_error) {
-            *out_error = "Failed to mount directory '" + path + "': " + vfs::vfs_error_string(err);
+            *out_error = "Failed to mount directory '" + target + "': " + vfs::vfs_error_string(err);
         }
         return false;
     }

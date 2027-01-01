@@ -108,6 +108,34 @@ class Object
   end
 end
 
+# --- Removed Ruby 1.8 global thread-critical switch -------------------------
+# Ruby 1.8 exposed Thread.critical / Thread.critical= to guard shared state
+# (legacy cache helpers still toggle it around updates). CRuby 3.x removed
+# the switch; keep the call surface as a stored boolean no-op so legacy
+# scripts keep booting without touching real thread scheduling.
+class << Thread
+  unless Thread.respond_to?(:critical)
+    def critical
+      @__pxp_thread_critical ? true : false
+    end
+  end
+
+  unless Thread.respond_to?(:critical=)
+    def critical=(value)
+      @__pxp_thread_critical = value ? true : false
+      value
+    end
+  end
+
+  # Thread.exclusive(date) was the block-oriented companion of the critical
+  # switch in Ruby 1.8; keep it callable as a plain yield.
+  unless Thread.respond_to?(:exclusive)
+    def exclusive
+      yield
+    end
+  end
+end
+
 # --- RGSS1 data classes -----------------------------------------------------
 # The class hierarchy and accessor names mirror the RGSS1 Marshal schema so
 # that Actors, Classes, Skills, Items, Weapons, Armors, Enemies, Troops,
