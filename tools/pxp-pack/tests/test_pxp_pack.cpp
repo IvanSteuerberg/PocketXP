@@ -810,6 +810,382 @@ void test_rgssad_inputs(const fs::path& tmp_root) {
     }
 }
 
+void test_tex_lz4_compression(const fs::path& tmp_root) {
+    const fs::path proj = tmp_root / "proj_tex_lz4";
+    fs::remove_all(proj);
+    fs::create_directories(proj);
+
+    // Large pixel-art style sprite with transparent margins and flat color blocks
+    // (TEX_PICA payload compresses heavily with LZ4).
+    const std::uint32_t w = 512;
+    const std::uint32_t h = 512;
+    std::vector<std::uint8_t> sprite(static_cast<std::size_t>(w) * h * 4, 0);
+    for (std::uint32_t y = 0; y < h; ++y) {
+        for (std::uint32_t x = 0; x < w; ++x) {
+            const std::size_t off = (static_cast<std::size_t>(y) * w + x) * 4;
+            const bool inside = (x >= 64 && x < 448 && y >= 64 && y < 448);
+            if (inside) {
+                const std::uint32_t bx = x / 32;
+                const std::uint32_t by = y / 32;
+                sprite[off + 0] = ((bx + by) & 1) ? 0xE0 : 0x20;
+                sprite[off + 1] = 0x80;
+                sprite[off + 2] = ((bx ^ by) & 1) ? 0xFF : 0x00;
+                sprite[off + 3] = 255;
+            }
+        }
+    }
+    CHECK(write_png_rgba(proj / "Graphics" / "Tilesets" / "Big.png", w, h, sprite));
+
+    // High-entropy noise texture (forced RGBA8888) -> TEX_PICA must fall back to NONE.
+    const std::uint32_t nw = 128;
+    const std::uint32_t nh = 128;
+    std::vector<std::uint8_t> noise(static_cast<std::size_t>(nw) * nh * 4);
+    std::uint32_t rng = 0x9E3779B9u;
+    auto next_byte = [&]() {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        return static_cast<std::uint8_t>(rng & 0xFFu);
+    };
+    for (auto& b : noise) {
+        b = next_byte();
+    }
+    CHECK(write_png_rgba(proj / "Graphics" / "Tilesets" / "Noise.png", nw, nh, noise));
+
+    // Defaults: compress-tex is LZ4, audio-mode is hybrid, max rate 0.
+    pxp_pack::PackOptions defaults;
+    CHECK(defaults.compress_tex == pxp_pack::CompressionType::Lz4);
+    CHECK(defaults.audio_mode == pxp_pack::AudioModeOption::Hybrid);
+    CHECK(defaults.audio_max_rate == 0);
+
+    const fs::path out_lz4 = tmp_root / "tex_lz4.pxp";
+    const fs::path report = tmp_root / "tex_lz4_report.json";
+    pxp_pack::PackOptions opts;
+    opts.input_path = proj.string();
+    opts.output_path = out_lz4.string();
+    opts.threads = 2;
+    opts.tex_format = pxp_pack::TexFormatOption::Rgba8888;
+    opts.report_json_path = report.string();
+
+    pxp_pack::PackStats stats{};
+    std::string err;
+    CHECK(pxp_pack::pack_to_pxp(opts, stats, &err));
+    if (!err.empty()) std::cerr << "tex lz4 pack error: " << err << "\n";
+    CHECK(stats.tex_count == 2);
+    CHECK(stats.tex_compressed_count == 1);
+    CHECK(stats.tex_uncompressed_bytes > 0);
+    CHECK(stats.tex_output_bytes < stats.tex_uncompressed_bytes);
+    // Pixel-art sprite should compress at least 2x despite the noise texture in the mix.
+    CHECK(stats.tex_output_bytes * 2 < stats.tex_uncompressed_bytes);
+
+    pxp_pack::PxpHeaderInfo hdr{};
+    std::vector<pxp_pack::PxpIndexEntryInfo> entries;
+    CHECK(pxp_pack::read_pxp_directory(out_lz4.string(), hdr, entries, &err));
+    CHECK(entries.size() == 2);
+
+    const fs::path big_png = proj / "Graphics" / "Tilesets" / "Big.png";
+    auto big_file = read_binary_file(big_png);
+    pxp_pack::RgbaImage big_img;
+    CHECK(pxp_pack::decode_image_memory(big_file.data(), big_file.size(), ".png", big_img, &err));
+    pxp_pack::TexPackResult expected_tpr;
+    CHECK(pxp_pack::pack_texture_pica(big_img, pxp_pack::TexFormatOption::Rgba8888, expected_tpr, &err));
+
+    bool found_big = false;
+    bool found_noise = false;
+    for (const auto& e : entries) {
+        if (e.logical_path == "graphics/tilesets/big") {
+            found_big = true;
+            CHECK(e.asset_type == pxp_pack::AssetType::TexPica);
+            CHECK(e.compression == pxp_pack::CompressionType::Lz4);
+            CHECK(e.uncompressed_size == expected_tpr.payload.size());
+            CHECK(e.stored_size < e.uncompressed_size);
+
+            // Raw stored payload must LZ4-decompress to the exact TEX_PICA payload.
+            auto archive = read_binary_file(out_lz4);
+            CHECK(e.data_offset + e.stored_size <= archive.size());
+            std::vector<std::uint8_t> decoded;
+            CHECK(pxp_pack::lz4_decompress_block(
+                archive.data() + e.data_offset, e.stored_size, e.uncompressed_size, decoded, &err));
+            CHECK(decoded == expected_tpr.payload);
+            const double ratio =
+                static_cast<double>(e.uncompressed_size) / static_cast<double>(e.stored_size);
+            CHECK(ratio > 2.0);
+            std::cout << "  TEX_PICA LZ4 ratio (512x512 sprite): " << std::fixed
+                      << std::setprecision(2) << ratio << "x\n";
+
+            std::vector<std::uint8_t> via_reader;
+            CHECK(pxp_pack::read_pxp_entry_payload(out_lz4.string(), e, via_reader, &err));
+            CHECK(via_reader == expected_tpr.payload);
+        } else if (e.logical_path == "graphics/tilesets/noise") {
+            found_noise = true;
+            CHECK(e.asset_type == pxp_pack::AssetType::TexPica);
+            CHECK(e.compression == pxp_pack::CompressionType::None);
+            CHECK(e.stored_size == e.uncompressed_size);
+        }
+    }
+    CHECK(found_big);
+    CHECK(found_noise);
+
+    const auto report_bytes = read_binary_file(report);
+    const std::string report_text(report_bytes.begin(), report_bytes.end());
+    CHECK(report_text.find("\"compress_tex\": \"lz4\"") != std::string::npos);
+    CHECK(report_text.find("\"tex_output_bytes\": " + std::to_string(stats.tex_output_bytes)) !=
+          std::string::npos);
+    CHECK(report_text.find("\"tex_uncompressed_bytes\": " +
+                           std::to_string(stats.tex_uncompressed_bytes)) != std::string::npos);
+    CHECK(report_text.find("\"tex_compressed_count\": 1") != std::string::npos);
+    CHECK(report_text.find("\"aud_output_bytes\": ") != std::string::npos);
+    CHECK(report_text.find("\"raw_output_bytes\": ") != std::string::npos);
+    CHECK(report_text.find("\"fat32_limit_exceeded\": false") != std::string::npos);
+
+    // --compress-tex none keeps every TEX_PICA payload uncompressed.
+    const fs::path out_none = tmp_root / "tex_none.pxp";
+    opts.output_path = out_none.string();
+    opts.compress_tex = pxp_pack::CompressionType::None;
+    opts.report_json_path.clear();
+    pxp_pack::PackStats stats_none{};
+    CHECK(pxp_pack::pack_to_pxp(opts, stats_none, &err));
+    CHECK(stats_none.tex_compressed_count == 0);
+    CHECK(stats_none.tex_output_bytes == stats_none.tex_uncompressed_bytes);
+    CHECK(stats_none.output_bytes > stats.output_bytes);
+    CHECK(pxp_pack::read_pxp_directory(out_none.string(), hdr, entries, &err));
+    for (const auto& e : entries) {
+        CHECK(e.asset_type == pxp_pack::AssetType::TexPica);
+        CHECK(e.compression == pxp_pack::CompressionType::None);
+        CHECK(e.stored_size == e.uncompressed_size);
+    }
+}
+
+void test_audio_hybrid_and_downsample(const fs::path& tmp_root) {
+    const fs::path proj = tmp_root / "proj_audio_hybrid";
+    fs::remove_all(proj);
+    fs::create_directories(proj);
+
+    // Short SE WAV under audio/se/ (44100 Hz stereo) -> AUD_ADPCM.
+    std::vector<std::int16_t> se_pcm;
+    const auto se_wav = make_sine_wav_stereo(44100, 4410, 441, 4409, se_pcm);
+    write_binary_file(proj / "audio" / "se" / "Blip.wav", se_wav);
+
+    // Short BGM WAV -> AUD_ADPCM (only OGG music is preserved raw).
+    std::vector<std::int16_t> bgm_wav_pcm;
+    const auto bgm_wav = make_sine_wav_stereo(22050, 2205, 0, 2204, bgm_wav_pcm);
+    write_binary_file(proj / "audio" / "bgm" / "Short.wav", bgm_wav);
+
+    // Long OGG music placeholders under audio/bgm/ and audio/bgs/ -> RAW verbatim.
+    std::vector<std::uint8_t> bgm_ogg(70000);
+    for (std::size_t i = 0; i < bgm_ogg.size(); ++i) {
+        bgm_ogg[i] = static_cast<std::uint8_t>((i * 37u + 11u) & 0xFFu);
+    }
+    std::memcpy(bgm_ogg.data(), "OggS", 4);
+    write_binary_file(proj / "audio" / "bgm" / "Theme.ogg", bgm_ogg);
+    std::vector<std::uint8_t> bgs_ogg(9000);
+    for (std::size_t i = 0; i < bgs_ogg.size(); ++i) {
+        bgs_ogg[i] = static_cast<std::uint8_t>((i * 13u + 7u) & 0xFFu);
+    }
+    std::memcpy(bgs_ogg.data(), "OggS", 4);
+    write_binary_file(proj / "audio" / "bgs" / "Rain.ogg", bgs_ogg);
+
+    const fs::path out = tmp_root / "audio_hybrid.pxp";
+    const fs::path report = tmp_root / "audio_hybrid_report.json";
+    pxp_pack::PackOptions opts;
+    opts.input_path = proj.string();
+    opts.output_path = out.string();
+    opts.threads = 2;
+    opts.audio_mode = pxp_pack::AudioModeOption::Hybrid;
+    opts.report_json_path = report.string();
+
+    pxp_pack::PackStats stats{};
+    std::string err;
+    CHECK(pxp_pack::pack_to_pxp(opts, stats, &err));
+    if (!err.empty()) std::cerr << "audio hybrid pack error: " << err << "\n";
+    CHECK(stats.aud_adpcm_count == 2);
+    CHECK(stats.aud_output_bytes > 0);
+    CHECK(stats.raw_output_bytes >= bgm_ogg.size() + bgs_ogg.size());
+
+    pxp_pack::PxpHeaderInfo hdr{};
+    std::vector<pxp_pack::PxpIndexEntryInfo> entries;
+    CHECK(pxp_pack::read_pxp_directory(out.string(), hdr, entries, &err));
+    CHECK(entries.size() == 4);
+
+    std::uint64_t expected_aud_bytes = 0;
+    for (const auto& e : entries) {
+        if (e.logical_path == "audio/se/blip") {
+            CHECK(e.asset_type == pxp_pack::AssetType::AudAdpcm);
+            expected_aud_bytes += e.stored_size;
+        } else if (e.logical_path == "audio/bgm/short") {
+            CHECK(e.asset_type == pxp_pack::AssetType::AudAdpcm);
+            expected_aud_bytes += e.stored_size;
+        } else if (e.logical_path == "audio/bgm/theme.ogg") {
+            CHECK(e.asset_type == pxp_pack::AssetType::Raw);
+            CHECK(e.compression == pxp_pack::CompressionType::None);
+            CHECK(e.stored_size == bgm_ogg.size());
+            std::vector<std::uint8_t> payload;
+            CHECK(pxp_pack::read_pxp_entry_payload(out.string(), e, payload, &err));
+            CHECK(payload == bgm_ogg);
+        } else if (e.logical_path == "audio/bgs/rain.ogg") {
+            CHECK(e.asset_type == pxp_pack::AssetType::Raw);
+            CHECK(e.compression == pxp_pack::CompressionType::None);
+            std::vector<std::uint8_t> payload;
+            CHECK(pxp_pack::read_pxp_entry_payload(out.string(), e, payload, &err));
+            CHECK(payload == bgs_ogg);
+        } else {
+            CHECK(false);
+        }
+    }
+    CHECK(stats.aud_output_bytes == expected_aud_bytes);
+
+    const auto report_bytes = read_binary_file(report);
+    const std::string report_text(report_bytes.begin(), report_bytes.end());
+    CHECK(report_text.find("\"audio_mode\": \"hybrid\"") != std::string::npos);
+    CHECK(report_text.find("\"aud_output_bytes\": " + std::to_string(stats.aud_output_bytes)) !=
+          std::string::npos);
+    CHECK(report_text.find("\"raw_output_bytes\": " + std::to_string(stats.raw_output_bytes)) !=
+          std::string::npos);
+    CHECK(report_text.find("\"audio_max_rate\": 0") != std::string::npos);
+
+    // --audio-mode adpcm: the dummy OGG files cannot be decoded -> raw fallback warnings,
+    // and audio/se + BGM WAV still become AUD_ADPCM.
+    opts.audio_mode = pxp_pack::AudioModeOption::Adpcm;
+    opts.output_path = (tmp_root / "audio_adpcm.pxp").string();
+    opts.report_json_path.clear();
+    pxp_pack::PackStats stats_adpcm{};
+    CHECK(pxp_pack::pack_to_pxp(opts, stats_adpcm, &err));
+    CHECK(stats_adpcm.aud_adpcm_count == 2);
+    CHECK(stats_adpcm.aud_raw_fallback_count >= 2);
+
+    // --audio-mode raw: nothing becomes AUD_ADPCM.
+    opts.audio_mode = pxp_pack::AudioModeOption::Raw;
+    opts.output_path = (tmp_root / "audio_raw.pxp").string();
+    pxp_pack::PackStats stats_raw{};
+    CHECK(pxp_pack::pack_to_pxp(opts, stats_raw, &err));
+    CHECK(stats_raw.aud_adpcm_count == 0);
+    CHECK(stats_raw.raw_count == 4);
+
+    // Downsampling test: 44100 Hz stereo -> 22050 Hz, loop points halved, SNR > 25 dB.
+    const fs::path ds_proj = tmp_root / "proj_audio_ds";
+    fs::remove_all(ds_proj);
+    fs::create_directories(ds_proj);
+    const std::uint32_t orig_rate = 44100;
+    const std::uint32_t orig_frames = 44100;
+    const std::uint32_t orig_loop_start = 4410;
+    const std::uint32_t orig_loop_end_inc = 39689;  // loop_length = 35280
+    std::vector<std::int16_t> ds_src;
+    const auto ds_wav = make_sine_wav_stereo(
+        orig_rate, orig_frames, orig_loop_start, orig_loop_end_inc, ds_src);
+    write_binary_file(ds_proj / "audio" / "se" / "Tone.wav", ds_wav);
+
+    const fs::path ds_out = tmp_root / "audio_ds.pxp";
+    const fs::path ds_report = tmp_root / "audio_ds_report.json";
+    pxp_pack::PackOptions ds_opts;
+    ds_opts.input_path = ds_proj.string();
+    ds_opts.output_path = ds_out.string();
+    ds_opts.threads = 2;
+    ds_opts.audio_mode = pxp_pack::AudioModeOption::Hybrid;
+    ds_opts.audio_max_rate = 22050;
+    ds_opts.report_json_path = ds_report.string();
+
+    pxp_pack::PackStats ds_stats{};
+    CHECK(pxp_pack::pack_to_pxp(ds_opts, ds_stats, &err));
+    if (!err.empty()) std::cerr << "audio downsample pack error: " << err << "\n";
+    CHECK(ds_stats.aud_adpcm_count == 1);
+
+    pxp_pack::PxpHeaderInfo ds_hdr{};
+    std::vector<pxp_pack::PxpIndexEntryInfo> ds_entries;
+    CHECK(pxp_pack::read_pxp_directory(ds_out.string(), ds_hdr, ds_entries, &err));
+    CHECK(ds_entries.size() == 1);
+    if (ds_entries.size() == 1) {
+        const auto& e = ds_entries[0];
+        CHECK(e.logical_path == "audio/se/tone");
+        CHECK(e.asset_type == pxp_pack::AssetType::AudAdpcm);
+        CHECK((e.asset_flags & pxp_pack::kAssetFlagAudHasLoop) != 0);
+        CHECK((e.asset_flags & pxp_pack::kAssetFlagAudStereo) != 0);
+        std::vector<std::uint8_t> payload;
+        CHECK(pxp_pack::read_pxp_entry_payload(ds_out.string(), e, payload, &err));
+
+        pocketxp::audio::AdpcmBlockStreamer streamer;
+        CHECK(streamer.open_memory(payload.data(), payload.size()));
+        CHECK(streamer.header().sample_rate == 22050);
+        CHECK(streamer.header().channels == 2);
+        CHECK(streamer.header().total_samples == 22050);
+        CHECK(streamer.header().loop_start == orig_loop_start / 2);
+        CHECK(streamer.header().loop_length == (orig_loop_end_inc - orig_loop_start + 1) / 2);
+
+        std::vector<std::int16_t> dec_pcm(static_cast<std::size_t>(22050) * 2, 0);
+        const std::size_t got = streamer.read_pcm16(dec_pcm.data(), 22050, false);
+        CHECK(got == 22050);
+
+        // Reference: the same dual-tone sine directly sampled at 22050 Hz.
+        const double pi2 = 6.28318530717958647692;
+        std::vector<std::int16_t> ref_pcm(static_cast<std::size_t>(22050) * 2, 0);
+        for (std::uint32_t i = 0; i < 22050; ++i) {
+            const double t = static_cast<double>(i) / 22050.0;
+            ref_pcm[i * 2 + 0] =
+                static_cast<std::int16_t>(std::lround(0.65 * std::sin(pi2 * 440.0 * t) * 32767.0));
+            ref_pcm[i * 2 + 1] = static_cast<std::int16_t>(
+                std::lround(0.55 * std::sin(pi2 * 660.0 * t + 0.3) * 32767.0));
+        }
+        const double snr_db = compute_snr_db(ref_pcm, dec_pcm);
+        CHECK(snr_db > 25.0);
+        std::cout << "  downsample 44100->22050 Hz loop-scaled AUD_ADPCM SNR: " << std::fixed
+                  << std::setprecision(2) << snr_db << " dB\n";
+    }
+
+    const auto ds_report_bytes = read_binary_file(ds_report);
+    const std::string ds_report_text(ds_report_bytes.begin(), ds_report_bytes.end());
+    CHECK(ds_report_text.find("\"audio_max_rate\": 22050") != std::string::npos);
+
+    // Direct downsample_pcm_linear edge checks: no-op at/below rate, exact loop scaling.
+    {
+        pxp_pack::PcmAudio pcm;
+        pcm.sample_rate = 32000;
+        pcm.channels = 1;
+        pcm.total_frames = 3200;
+        pxp_pack::downsample_pcm_linear(pcm, 44100);
+        CHECK(pcm.sample_rate == 32000 && pcm.total_frames == 3200);  // no upsample
+
+        pcm.channel_samples[0].resize(3200);
+        for (std::uint32_t i = 0; i < 3200; ++i) {
+            pcm.channel_samples[0][i] = static_cast<std::int16_t>(i);
+        }
+        pcm.loop_start = 320;
+        pcm.loop_length = 1600;
+        pxp_pack::downsample_pcm_linear(pcm, 16000);
+        CHECK(pcm.sample_rate == 16000);
+        CHECK(pcm.total_frames == 1600);
+        CHECK(pcm.loop_start == 160);
+        CHECK(pcm.loop_length == 800);
+        CHECK(pcm.channel_samples[0].size() == 1600);
+        CHECK(pcm.channel_samples[0][0] == 0);
+        CHECK(pcm.channel_samples[0][1] == 2);
+        CHECK(pcm.channel_samples[0][1599] == 3198);
+    }
+
+#ifdef PXP_PACK_BIN_PATH
+    // CLI must accept the new options and surface the new report fields.
+    const fs::path cli_out = tmp_root / "audio_cli.pxp";
+    const fs::path cli_report = tmp_root / "audio_cli_report.json";
+    const std::string cmd = std::string("\"") + PXP_PACK_BIN_PATH + "\" \"" +
+                            ds_proj.string() + "\" -o \"" + cli_out.string() +
+                            "\" --audio-mode hybrid --audio-max-rate 22050"
+                            " --compress-tex lz4 --report \"" + cli_report.string() + "\""
+#ifdef _WIN32
+                            " > NUL";
+#else
+                            " > /dev/null";
+#endif
+    CHECK(std::system(cmd.c_str()) == 0);
+    const auto cli_report_bytes = read_binary_file(cli_report);
+    const std::string cli_report_text(cli_report_bytes.begin(), cli_report_bytes.end());
+    CHECK(cli_report_text.find("\"audio_mode\": \"hybrid\"") != std::string::npos);
+    CHECK(cli_report_text.find("\"audio_max_rate\": 22050") != std::string::npos);
+    CHECK(cli_report_text.find("\"compress_tex\": \"lz4\"") != std::string::npos);
+    CHECK(cli_report_text.find("\"tex_output_bytes\": 0") != std::string::npos);
+    CHECK(cli_report_text.find("\"tex_uncompressed_bytes\": 0") != std::string::npos);
+    CHECK(cli_report_text.find("\"aud_output_bytes\": ") != std::string::npos);
+    CHECK(cli_report_text.find("\"raw_output_bytes\": 0") != std::string::npos);
+#endif
+}
+
 void benchmark_throughput(const fs::path& tmp_root) {
     const fs::path bench_dir = tmp_root / "bench";
     fs::create_directories(bench_dir / "Graphics" / "Sprites");
@@ -860,6 +1236,8 @@ int main() {
     test_ruby18_patcher();
     test_full_pipeline_and_determinism(tmp_root);
     test_rgssad_inputs(tmp_root);
+    test_tex_lz4_compression(tmp_root);
+    test_audio_hybrid_and_downsample(tmp_root);
     benchmark_throughput(tmp_root);
 
     std::error_code ec;

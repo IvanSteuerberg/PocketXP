@@ -16,8 +16,10 @@ void print_usage(std::ostream& os) {
        << "  -o, --output <path>        Output .pxp archive path (required)\n"
        << "  --threads <N>              Worker threads (default: auto)\n"
        << "  --tex-format <fmt>         auto|rgba5551|rgba4444|rgba8888|etc1a4 (default: auto)\n"
-       << "  --audio-mode <mode>        adpcm|raw (default: adpcm)\n"
+       << "  --audio-mode <mode>        adpcm|hybrid|raw (default: hybrid)\n"
+       << "  --audio-max-rate <Hz>      Downsample ADPCM audio above this rate (default: 0 = keep)\n"
        << "  --compress-raw <codec>     lz4|none (default: lz4)\n"
+       << "  --compress-tex <codec>     lz4|none (default: lz4)\n"
        << "  --rewrite-ruby18           Emit SCRIPT_PATCH overlays for Ruby 1.8 syntax\n"
        << "  --report <json>            Write summary report JSON to path\n"
        << "  -h, --help                 Show this help message\n";
@@ -35,6 +37,7 @@ bool parse_tex_format(std::string_view v, pxp_pack::TexFormatOption& out) {
 bool parse_audio_mode(std::string_view v, pxp_pack::AudioModeOption& out) {
     if (v == "adpcm") { out = pxp_pack::AudioModeOption::Adpcm; return true; }
     if (v == "raw") { out = pxp_pack::AudioModeOption::Raw; return true; }
+    if (v == "hybrid") { out = pxp_pack::AudioModeOption::Hybrid; return true; }
     return false;
 }
 
@@ -54,6 +57,19 @@ bool parse_size_arg(const char* s, std::size_t& out) {
         return false;
     }
     out = static_cast<std::size_t>(val);
+    return true;
+}
+
+bool parse_u32_arg(const char* s, std::uint32_t& out) {
+    if (s == nullptr || s[0] == '\0' || s[0] == '-') {
+        return false;
+    }
+    char* end = nullptr;
+    const unsigned long long val = std::strtoull(s, &end, 10);
+    if (end == s || *end != '\0' || val > 0xFFFFFFFFULL) {
+        return false;
+    }
+    out = static_cast<std::uint32_t>(val);
     return true;
 }
 
@@ -89,9 +105,19 @@ int main(int argc, char** argv) {
                 std::cerr << "error: invalid value for --audio-mode\n";
                 return 2;
             }
+        } else if (arg == "--audio-max-rate") {
+            if (i + 1 >= argc || !parse_u32_arg(argv[++i], opts.audio_max_rate)) {
+                std::cerr << "error: invalid value for --audio-max-rate\n";
+                return 2;
+            }
         } else if (arg == "--compress-raw") {
             if (i + 1 >= argc || !parse_compress_raw(argv[++i], opts.compress_raw)) {
                 std::cerr << "error: invalid value for --compress-raw\n";
+                return 2;
+            }
+        } else if (arg == "--compress-tex") {
+            if (i + 1 >= argc || !parse_compress_raw(argv[++i], opts.compress_tex)) {
+                std::cerr << "error: invalid value for --compress-tex\n";
                 return 2;
             }
         } else if (arg == "--rewrite-ruby18") {
@@ -134,19 +160,28 @@ int main(int argc, char** argv) {
               << stats.files_skipped_junk << " skipped (" << in_mb << " MB)\n"
               << "  output:   " << opts.output_path << " (" << out_mb << " MB)\n"
               << "  textures: " << stats.tex_count << " (" << stats.tex_pages_total << " pages, "
-              << stats.tex_paginated_count << " paginated)"
+              << stats.tex_paginated_count << " paginated, "
+              << stats.tex_compressed_count << " LZ4)"
               << " [ETC1=" << stats.tex_etc1_count
               << " ETC1A4=" << stats.tex_etc1a4_count
               << " RGBA5551=" << stats.tex_rgba5551_count
               << " RGBA4444=" << stats.tex_rgba4444_count
               << " RGBA8888=" << stats.tex_rgba8888_count << "]\n"
-              << "  audio:    " << stats.aud_adpcm_count << " ADPCM, "
-              << stats.aud_raw_fallback_count << " raw fallback\n"
-              << "  raw:      " << stats.raw_count << " (" << stats.raw_compressed_count << " LZ4)"
+              << "            " << stats.tex_output_bytes << " stored / "
+              << stats.tex_uncompressed_bytes << " uncompressed bytes\n"
+              << "  audio:    " << stats.aud_adpcm_count << " ADPCM (" << stats.aud_output_bytes
+              << " bytes), " << stats.aud_raw_fallback_count << " raw fallback\n"
+              << "  raw:      " << stats.raw_count << " (" << stats.raw_compressed_count << " LZ4, "
+              << stats.raw_output_bytes << " bytes)"
               << " | script patches: " << stats.script_patch_count << "\n"
               << "  warnings: " << stats.warning_count << "\n";
     if (!stats.warnings_summary.empty()) {
         std::cout << stats.warnings_summary << "\n";
+    }
+    if (stats.output_bytes >= pxp_pack::kFat32MaxFileBytes) {
+        std::cerr << "warning: output archive " << stats.output_bytes
+                  << " bytes reaches or exceeds the FAT32 4 GiB limit ("
+                  << pxp_pack::kFat32MaxFileBytes << " bytes); it cannot be copied to an SD card\n";
     }
     return 0;
 }

@@ -630,12 +630,84 @@ bool encode_dsp_adpcm(const PcmAudio& pcm,
     return true;
 }
 
+void downsample_pcm_linear(PcmAudio& pcm, std::uint32_t max_sample_rate) {
+    if (max_sample_rate == 0 || pcm.sample_rate == 0 || pcm.sample_rate <= max_sample_rate ||
+        pcm.total_frames == 0 || pcm.channels == 0 || pcm.channels > 2) {
+        return;
+    }
+    const std::uint64_t old_frames = pcm.total_frames;
+    const std::uint32_t old_rate = pcm.sample_rate;
+    const std::uint32_t new_rate = max_sample_rate;
+
+    std::uint64_t new_frames64 = (old_frames * new_rate + old_rate / 2) / old_rate;
+    if (new_frames64 == 0) {
+        new_frames64 = 1;
+    }
+    if (new_frames64 > std::numeric_limits<std::uint32_t>::max()) {
+        new_frames64 = std::numeric_limits<std::uint32_t>::max();
+    }
+    const std::uint32_t new_frames = static_cast<std::uint32_t>(new_frames64);
+
+    const std::uint32_t last_src = static_cast<std::uint32_t>(old_frames - 1);
+    for (std::uint8_t c = 0; c < pcm.channels; ++c) {
+        const auto& src = pcm.channel_samples[c];
+        if (src.size() < old_frames) {
+            continue;
+        }
+        std::vector<std::int16_t> dst(new_frames);
+        for (std::uint32_t i = 0; i < new_frames; ++i) {
+            const double pos = static_cast<double>(i) * static_cast<double>(old_rate) /
+                               static_cast<double>(new_rate);
+            std::uint32_t i0 = static_cast<std::uint32_t>(pos);
+            if (i0 > last_src) {
+                i0 = last_src;
+            }
+            const std::uint32_t i1 = std::min<std::uint32_t>(i0 + 1, last_src);
+            const double frac = pos - static_cast<double>(i0);
+            const double v = static_cast<double>(src[i0]) * (1.0 - frac) +
+                             static_cast<double>(src[i1]) * frac;
+            dst[i] = clamp_pcm16(static_cast<std::int32_t>(std::lround(v)));
+        }
+        pcm.channel_samples[c].swap(dst);
+    }
+
+    auto scale_pos = [&](std::uint32_t v) -> std::uint32_t {
+        const std::uint64_t scaled =
+            (static_cast<std::uint64_t>(v) * new_rate + old_rate / 2) / old_rate;
+        return static_cast<std::uint32_t>(std::min<std::uint64_t>(scaled, new_frames));
+    };
+
+    if (pcm.loop_length > 0) {
+        const std::uint32_t new_loop_start = scale_pos(pcm.loop_start);
+        if (new_loop_start >= new_frames) {
+            pcm.loop_start = 0;
+            pcm.loop_length = 0;
+        } else {
+            std::uint32_t new_len = scale_pos(pcm.loop_length);
+            if (new_len == 0) {
+                new_len = 1;
+            }
+            if (new_len > new_frames - new_loop_start) {
+                new_len = new_frames - new_loop_start;
+            }
+            pcm.loop_start = new_loop_start;
+            pcm.loop_length = new_len;
+        }
+    } else {
+        pcm.loop_start = 0;
+    }
+
+    pcm.total_frames = new_frames;
+    pcm.sample_rate = new_rate;
+}
+
 bool pack_audio_asset(const std::uint8_t* data,
                       std::size_t size,
                       std::string_view ext,
                       AudioModeOption mode,
                       AudioPackResult& out,
-                      std::string* out_error) {
+                      std::string* out_error,
+                      std::uint32_t max_sample_rate) {
     out = {};
     if (data == nullptr || size == 0) {
         if (out_error) {
@@ -699,6 +771,10 @@ bool pack_audio_asset(const std::uint8_t* data,
         out.warning = "kept raw audio (" + ext_l + "): decoder unavailable" +
                       (decode_err.empty() ? "" : (" [" + decode_err + "]"));
         return true;
+    }
+
+    if (max_sample_rate > 0 && pcm.sample_rate > max_sample_rate) {
+        downsample_pcm_linear(pcm, max_sample_rate);
     }
 
     if (!encode_dsp_adpcm(pcm, out.payload, out.asset_flags, out_error)) {
