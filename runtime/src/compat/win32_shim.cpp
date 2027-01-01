@@ -14,6 +14,10 @@ namespace pocketxp::compat {
 namespace {
 
 constexpr std::int64_t kSyntheticWindowHandle = 0x00010001;
+constexpr std::int64_t kSyntheticRegistryHandle = 0x00030001;
+constexpr std::int64_t kDefaultLangId = 0x0409;
+constexpr std::int64_t kErrorSuccess = 0;
+constexpr std::int64_t kErrorFileNotFound = 2;
 constexpr std::int64_t kPressedReturn = 0x8001;
 constexpr std::size_t kMaxRtlMoveMemoryBytes = 16u * 1024u * 1024u;
 
@@ -620,8 +624,15 @@ Win32CallResult Win32ShimDispatcher::dispatch(
             "GetPrivateProfileStringA", "WritePrivateProfileString",
             "WritePrivateProfileStringA", "RtlMoveMemory",
             "MultiByteToWideChar",  "WideCharToMultiByte",
-            "GetCurrentThreadId",   "GetModuleHandle",
-            "LoadLibrary",          "AllocConsole",
+            "GetCurrentThreadId",   "GetCurrentProcess",
+            "GetCurrentProcessId",  "SetPriorityClass",
+            "GetUserDefaultLangID", "GetSystemDefaultLangID",
+            "GetUserDefaultLCID",   "GetSystemDefaultLCID",
+            "GetUserDefaultUILanguage", "GetSystemDefaultUILanguage",
+            "RegOpenKey",           "RegOpenKeyEx",
+            "RegQueryValueEx",      "RegCloseKey",
+            "GetModuleHandle",      "LoadLibrary",
+            "AllocConsole",
             "CreateConsoleScreenBuffer", "SetConsoleActiveScreenBuffer",
             "WriteConsole",         "ReadConsole",
             "AddFontResource",      "AddFontResourceA",
@@ -903,8 +914,25 @@ Win32CallResult Win32ShimDispatcher::dispatch(
             dest->assign(encoded);
             return make_result(static_cast<std::int64_t>(needed), true);
         }
-        if (func == "GetCurrentThreadId") {
+        if (func == "GetCurrentThreadId" || func == "GetCurrentProcessId") {
             return make_result(1, true);
+        }
+        if (func == "GetCurrentProcess") {
+            // Windows pseudo-handle for the current process is (HANDLE)-1.
+            return make_result(-1, true);
+        }
+        if (func == "SetPriorityClass") {
+            return make_result(1, true);
+        }
+        if (func == "GetUserDefaultLangID" ||
+            func == "GetSystemDefaultLangID" ||
+            func == "GetUserDefaultUILanguage" ||
+            func == "GetSystemDefaultUILanguage") {
+            return make_result(kDefaultLangId, true);
+        }
+        if (func == "GetUserDefaultLCID" ||
+            func == "GetSystemDefaultLCID") {
+            return make_result(kDefaultLangId, true);
         }
         if (func == "GetModuleHandle") {
             return make_result(0x00010002, true);
@@ -970,6 +998,24 @@ Win32CallResult Win32ShimDispatcher::dispatch(
     } else if (dll == "ole32") {
         if (func == "CoTaskMemFree") {
             return make_result(0, true);
+        }
+    } else if (dll == "advapi32") {
+        if (func == "RegOpenKey" || func == "RegOpenKeyEx") {
+            const std::size_t handle_index = (func == "RegOpenKey") ? 2 : 4;
+            std::string* out_handle = buffer_arg(args, handle_index);
+            if (out_handle != nullptr) {
+                write_le32(out_handle, 0,
+                           static_cast<std::uint32_t>(kSyntheticRegistryHandle));
+            }
+            return make_result(kErrorSuccess, true);
+        }
+        if (func == "RegQueryValueEx") {
+            // The synthetic in-memory registry holds no values so scripts
+            // take their existing fallback paths instead of crashing.
+            return make_result(kErrorFileNotFound, true);
+        }
+        if (func == "RegCloseKey") {
+            return make_result(kErrorSuccess, true);
         }
     } else if (dll == "msvcrt") {
         if (func == "_read" || func == "_write") {
