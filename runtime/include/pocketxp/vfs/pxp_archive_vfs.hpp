@@ -23,9 +23,15 @@ enum class PicaPixelFormat : std::uint8_t {
 
 // TEX_PICA payload layout (little-endian, tightly packed):
 //   u16 orig_width, u16 orig_height, u16 page_count, u8 pixel_format
-//   followed by page_count pages, each:
+//   followed by page_count pages in row-major grid order, each:
 //     u16 page_w_pot, u16 page_h_pot, u16 logical_w, u16 logical_h,
 //     u32 byte_size, then byte_size bytes of Morton-swizzled texels.
+// The 2D pagination grid (matching pal::TexPicaHeader in
+// pocketxp/pal/graphics.hpp) is derived from the original dimensions:
+//   page_cols = ceil(orig_width / 1024), page_rows = ceil(orig_height / 1024),
+//   page_stride_x = min(orig_width, 1024), page_stride_y = min(orig_height, 1024),
+//   page_count == page_cols * page_rows. Each page's POT dimensions must be
+// powers of two in [8, 1024] and its logical size must match its grid cell.
 struct TexPicaPage {
     std::uint16_t page_w_pot = 0;
     std::uint16_t page_h_pot = 0;
@@ -40,8 +46,12 @@ struct TexPicaMeta {
     std::uint16_t orig_width = 0;
     std::uint16_t orig_height = 0;
     std::uint16_t page_count = 0;
+    std::uint16_t page_cols = 0;
+    std::uint16_t page_rows = 0;
+    std::uint16_t page_stride_x = 0;
+    std::uint16_t page_stride_y = 0;
     PicaPixelFormat pixel_format = PicaPixelFormat::Etc1;
-    std::vector<TexPicaPage> pages;
+    std::vector<TexPicaPage> pages;  // row-major: index = row * page_cols + col
 };
 
 struct AdpcmChannelState {

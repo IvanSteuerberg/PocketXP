@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: MIT
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "pocketxp/vfs/rgssad_vfs.hpp"
 
 #include <algorithm>
-#include <climits>
 #include <cstring>
 #include <utility>
+
+#include "vfs_file_io.hpp"
 
 namespace pocketxp {
 namespace vfs {
@@ -30,22 +34,7 @@ inline void rgssad_apply_stream(std::uint8_t* data, std::size_t size, std::uint3
     }
 }
 
-bool seek_file(std::FILE* file, std::uint64_t offset) {
-    if (offset > static_cast<std::uint64_t>(LONG_MAX)) {
-        return false;
-    }
-    return std::fseek(file, static_cast<long>(offset), SEEK_SET) == 0;
-}
-
-bool read_at(std::FILE* file, std::uint64_t offset, std::uint8_t* dst, std::size_t size) {
-    if (size == 0) {
-        return true;
-    }
-    if (!seek_file(file, offset)) {
-        return false;
-    }
-    return std::fread(dst, 1, size, file) == size;
-}
+using detail::read_at;
 
 }  // namespace
 
@@ -75,20 +64,11 @@ VfsError RgssadVfs::open(const std::string& archive_path) {
     if (file == nullptr) {
         return VfsError::IoError;
     }
-    if (std::fseek(file, 0, SEEK_END) != 0) {
+    std::uint64_t file_length = 0;
+    if (!detail::file_length(file, file_length)) {
         std::fclose(file);
         return VfsError::IoError;
     }
-    const long end_pos = std::ftell(file);
-    if (end_pos < 0) {
-        std::fclose(file);
-        return VfsError::IoError;
-    }
-    if (std::fseek(file, 0, SEEK_SET) != 0) {
-        std::fclose(file);
-        return VfsError::IoError;
-    }
-    const std::uint64_t file_length = static_cast<std::uint64_t>(end_pos);
 
     const auto fail = [&](VfsError err) {
         std::fclose(file);
@@ -107,66 +87,154 @@ VfsError RgssadVfs::open(const std::string& archive_path) {
         return fail(VfsError::CorruptArchive);
     }
     const std::uint8_t version = header[7];
-    if (version != 1 && version != 2) {
+    if (version != 1 && version != 3) {
         return fail(VfsError::Unsupported);
     }
 
-    std::uint32_t key = kInitialKey;
-    std::uint64_t pos = 8;
     std::unordered_map<std::string, Entry> entries;
 
-    while (pos < file_length) {
-        if (file_length - pos < 4) {
+    if (version == 3) {
+        // Random-access layout: header continues with a raw key; entry table
+        // records are each XOR-obfuscated with base_key and terminated by an
+        // entry whose decoded offset is 0.
+        if (file_length < 12) {
             return fail(VfsError::CorruptArchive);
         }
         std::uint8_t raw[4];
-        if (!read_at(file, pos, raw, sizeof(raw))) {
+        if (!read_at(file, 8, raw, sizeof(raw))) {
             return fail(VfsError::IoError);
         }
-        pos += 4;
-        const std::uint32_t name_len = detail::read_le32(raw) ^ rgssad_advance(key);
-        if (name_len == 0 || name_len > kMaxNameLength) {
-            return fail(VfsError::CorruptArchive);
-        }
-        if (static_cast<std::uint64_t>(name_len) + 4 > file_length - pos) {
-            return fail(VfsError::CorruptArchive);
-        }
+        const std::uint32_t raw_key = detail::read_le32(raw);
+        const std::uint32_t base_key = raw_key * 9u + 3u;
+        const std::uint8_t key_bytes[4] = {
+            static_cast<std::uint8_t>(base_key & 0xFFu),
+            static_cast<std::uint8_t>((base_key >> 8) & 0xFFu),
+            static_cast<std::uint8_t>((base_key >> 16) & 0xFFu),
+            static_cast<std::uint8_t>((base_key >> 24) & 0xFFu),
+        };
 
-        std::string name(name_len, '\0');
-        if (!read_at(file, pos, reinterpret_cast<std::uint8_t*>(&name[0]), name_len)) {
-            return fail(VfsError::IoError);
-        }
-        pos += name_len;
-        for (std::uint32_t i = 0; i < name_len; ++i) {
-            const std::uint8_t mask = static_cast<std::uint8_t>(rgssad_advance(key) & 0xFFu);
-            name[i] = static_cast<char>(static_cast<std::uint8_t>(name[i]) ^ mask);
-        }
+        std::uint64_t pos = 12;
+        for (;;) {
+            if (file_length - pos < 4) {
+                return fail(VfsError::CorruptArchive);  // missing terminator
+            }
+            if (!read_at(file, pos, raw, sizeof(raw))) {
+                return fail(VfsError::IoError);
+            }
+            pos += 4;
+            const std::uint32_t offset = detail::read_le32(raw) ^ base_key;
+            if (offset == 0) {
+                break;  // end-of-table marker
+            }
+            if (file_length - pos < 12) {
+                return fail(VfsError::CorruptArchive);
+            }
+            std::uint8_t entry_header[12];
+            if (!read_at(file, pos, entry_header, sizeof(entry_header))) {
+                return fail(VfsError::IoError);
+            }
+            pos += 12;
+            const std::uint32_t file_size = detail::read_le32(entry_header) ^ base_key;
+            const std::uint32_t entry_key = detail::read_le32(entry_header + 4) ^ base_key;
+            const std::uint32_t name_len =
+                detail::read_le32(entry_header + 8) ^ base_key;
 
-        if (!read_at(file, pos, raw, sizeof(raw))) {
-            return fail(VfsError::IoError);
-        }
-        pos += 4;
-        const std::uint32_t file_size = detail::read_le32(raw) ^ rgssad_advance(key);
-        if (static_cast<std::uint64_t>(file_size) > file_length - pos) {
-            return fail(VfsError::CorruptArchive);
-        }
+            const std::uint64_t data_offset = offset;
+            if (data_offset > file_length ||
+                static_cast<std::uint64_t>(file_size) > file_length - data_offset) {
+                return fail(VfsError::CorruptArchive);
+            }
+            if (name_len == 0 || name_len > kMaxNameLength ||
+                static_cast<std::uint64_t>(name_len) > file_length - pos) {
+                return fail(VfsError::CorruptArchive);
+            }
 
-        // Filenames in archives are not trusted; reject NUL bytes and traversal.
-        if (name.find('\0') != std::string::npos) {
-            return fail(VfsError::CorruptArchive);
-        }
-        std::string norm;
-        if (!normalize_vfs_path(name, norm)) {
-            return fail(VfsError::CorruptArchive);
-        }
+            std::string name(name_len, '\0');
+            if (!read_at(file, pos, reinterpret_cast<std::uint8_t*>(&name[0]), name_len)) {
+                return fail(VfsError::IoError);
+            }
+            pos += name_len;
+            for (std::uint32_t i = 0; i < name_len; ++i) {
+                name[i] = static_cast<char>(static_cast<std::uint8_t>(name[i]) ^
+                                            key_bytes[i & 3u]);
+            }
 
-        Entry entry;
-        entry.data_offset = pos;
-        entry.file_size = file_size;
-        entry.entry_key = key;
-        entries.emplace(std::move(norm), entry);
+            // Filenames in archives are not trusted; reject NUL bytes and
+            // traversal.
+            if (name.find('\0') != std::string::npos) {
+                return fail(VfsError::CorruptArchive);
+            }
+            std::string norm;
+            if (!normalize_vfs_path(name, norm)) {
+                return fail(VfsError::CorruptArchive);
+            }
 
-        pos += file_size;
+            Entry entry;
+            entry.data_offset = data_offset;
+            entry.file_size = file_size;
+            entry.entry_key = entry_key;
+            entries.emplace(std::move(norm), entry);
+        }
+    } else {
+        // Sequential layout: entries follow the header back to back until EOF.
+        std::uint32_t key = kInitialKey;
+        std::uint64_t pos = 8;
+
+        while (pos < file_length) {
+            if (file_length - pos < 4) {
+                return fail(VfsError::CorruptArchive);
+            }
+            std::uint8_t raw[4];
+            if (!read_at(file, pos, raw, sizeof(raw))) {
+                return fail(VfsError::IoError);
+            }
+            pos += 4;
+            const std::uint32_t name_len = detail::read_le32(raw) ^ rgssad_advance(key);
+            if (name_len == 0 || name_len > kMaxNameLength) {
+                return fail(VfsError::CorruptArchive);
+            }
+            if (static_cast<std::uint64_t>(name_len) + 4 > file_length - pos) {
+                return fail(VfsError::CorruptArchive);
+            }
+
+            std::string name(name_len, '\0');
+            if (!read_at(file, pos, reinterpret_cast<std::uint8_t*>(&name[0]), name_len)) {
+                return fail(VfsError::IoError);
+            }
+            pos += name_len;
+            for (std::uint32_t i = 0; i < name_len; ++i) {
+                const std::uint8_t mask =
+                    static_cast<std::uint8_t>(rgssad_advance(key) & 0xFFu);
+                name[i] = static_cast<char>(static_cast<std::uint8_t>(name[i]) ^ mask);
+            }
+
+            if (!read_at(file, pos, raw, sizeof(raw))) {
+                return fail(VfsError::IoError);
+            }
+            pos += 4;
+            const std::uint32_t file_size = detail::read_le32(raw) ^ rgssad_advance(key);
+            if (static_cast<std::uint64_t>(file_size) > file_length - pos) {
+                return fail(VfsError::CorruptArchive);
+            }
+
+            // Filenames in archives are not trusted; reject NUL bytes and
+            // traversal.
+            if (name.find('\0') != std::string::npos) {
+                return fail(VfsError::CorruptArchive);
+            }
+            std::string norm;
+            if (!normalize_vfs_path(name, norm)) {
+                return fail(VfsError::CorruptArchive);
+            }
+
+            Entry entry;
+            entry.data_offset = pos;
+            entry.file_size = file_size;
+            entry.entry_key = key;
+            entries.emplace(std::move(norm), entry);
+
+            pos += file_size;
+        }
     }
 
     file_ = file;

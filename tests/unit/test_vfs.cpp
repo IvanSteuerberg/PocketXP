@@ -189,6 +189,47 @@ Bytes build_rgssad(std::uint8_t version, const std::vector<RgssadSpec>& entries)
     return out;
 }
 
+struct Rgssad3Spec {
+    std::string name;
+    Bytes data;
+    std::uint32_t entry_key = 0;
+};
+
+// Builds a real-layout RGSS3A (version 3) archive: random-access entry table
+// obfuscated with base_key = raw_key * 9 + 3, terminated by offset == 0.
+Bytes build_rgss3a(std::uint32_t raw_key, const std::vector<Rgssad3Spec>& entries) {
+    const std::uint32_t base_key = raw_key * 9u + 3u;
+    Bytes out = {'R', 'G', 'S', 'S', 'A', 'D', 0x00, 3};
+    put_u32(out, raw_key);
+
+    std::uint64_t table_size = 4;  // terminator
+    for (const Rgssad3Spec& e : entries) {
+        table_size += 16 + e.name.size();
+    }
+    std::uint64_t data_pos = out.size() + table_size;
+
+    std::vector<std::uint64_t> offsets;
+    for (const Rgssad3Spec& e : entries) {
+        offsets.push_back(data_pos);
+        put_u32(out, static_cast<std::uint32_t>(data_pos) ^ base_key);
+        put_u32(out, static_cast<std::uint32_t>(e.data.size()) ^ base_key);
+        put_u32(out, e.entry_key ^ base_key);
+        put_u32(out, static_cast<std::uint32_t>(e.name.size()) ^ base_key);
+        for (std::size_t i = 0; i < e.name.size(); ++i) {
+            const std::uint8_t kb = static_cast<std::uint8_t>((base_key >> (8 * (i % 4))) & 0xFFu);
+            out.push_back(static_cast<std::uint8_t>(e.name[i]) ^ kb);
+        }
+        data_pos += e.data.size();
+    }
+    put_u32(out, 0u ^ base_key);  // terminator: decoded offset == 0
+    for (const Rgssad3Spec& e : entries) {
+        Bytes encrypted = e.data;
+        rgssad_xor_stream(encrypted, e.entry_key);
+        out.insert(out.end(), encrypted.begin(), encrypted.end());
+    }
+    return out;
+}
+
 // --- PXP fixture builder ---------------------------------------------------
 
 struct PxpSpec {
@@ -747,17 +788,68 @@ void test_rgssad() {
     CHECK(v1.find_with_extensions("Data/Five", {".dat"}) == "data/five.dat");
     CHECK(v1.find_with_extensions("Data/Nothing", {".dat"}).empty());
 
-    // Version 2 archive.
-    const fs::path v2_path = tmp.path / "game_v2.rgssad";
-    const Bytes v2_data = pattern_bytes(19, 42);
-    write_bytes(v2_path, build_rgssad(2, {{"Data/Version.txt", v2_data}}));
-    RgssadVfs v2;
-    CHECK(v2.open(v2_path.string()) == VfsError::Ok);
-    CHECK(v2.version() == 2);
-    CHECK(v2.entry_count() == 1);
-    Bytes v2_got;
-    CHECK(v2.read_file("DATA\\VERSION.TXT", v2_got) == VfsError::Ok);
-    CHECK(v2_got == v2_data);
+    // Real RGSS3A (version 3) archive.
+    {
+        const fs::path v3_path = tmp.path / "game_v3.rgss3a";
+        const Bytes v3_a = pattern_bytes(300, 7);
+        const Bytes v3_b = pattern_bytes(5, 8);
+        const Bytes v3_c = bytes_of("tail-data");
+        const std::vector<Rgssad3Spec> v3_entries = {
+            {"Graphics\\System\\Window.png", v3_a, 0x12345678u},
+            {"Data/Empty.bin", Bytes(), 0xCAFEBABEu},
+            {"Data/Map001.rvdata2", v3_b, 0u},
+            {"Scripts.rvdata2", v3_c, 0xFFFFFFFFu},
+        };
+        write_bytes(v3_path, build_rgss3a(0xA5C3E1F7u, v3_entries));
+        RgssadVfs v3;
+        CHECK(v3.open(v3_path.string()) == VfsError::Ok);
+        CHECK(v3.is_open());
+        CHECK(v3.version() == 3);
+        CHECK(v3.entry_count() == 4);
+        verify_entry(v3, "graphics/system/window.png", v3_a);
+        verify_entry(v3, "data/empty.bin", Bytes());
+        verify_entry(v3, "data/map001.rvdata2", v3_b);
+        verify_entry(v3, "scripts.rvdata2", v3_c);
+        CHECK(v3.exists("GRAPHICS\\SYSTEM\\WINDOW.PNG"));
+        CHECK(v3.list_prefix("data/").size() == 2);
+
+        // Header-only v3 archive: just the terminator.
+        const fs::path v3_empty_path = tmp.path / "empty.rgss3a";
+        write_bytes(v3_empty_path, build_rgss3a(1u, {}));
+        RgssadVfs v3_empty;
+        CHECK(v3_empty.open(v3_empty_path.string()) == VfsError::Ok);
+        CHECK(v3_empty.version() == 3);
+        CHECK(v3_empty.entry_count() == 0);
+
+        const auto expect_v3_error = [&](const Bytes& bytes, VfsError expected, const char* label) {
+            const fs::path p = tmp.path / "corrupt3.rgss3a";
+            write_bytes(p, bytes);
+            RgssadVfs bad;
+            const VfsError err = bad.open(p.string());
+            CHECK_MSG(err == expected, label);
+            CHECK_MSG(!bad.is_open(), label);
+        };
+        const Bytes v3_valid = build_rgss3a(0xA5C3E1F7u, v3_entries);
+        Bytes v3_trunc_payload = v3_valid;
+        v3_trunc_payload.pop_back();
+        expect_v3_error(v3_trunc_payload, VfsError::CorruptArchive, "v3 truncated payload");
+        Bytes v3_no_terminator(v3_valid.begin(), v3_valid.begin() + 12);
+        expect_v3_error(v3_no_terminator, VfsError::CorruptArchive, "v3 missing terminator");
+        expect_v3_error(Bytes(v3_valid.begin(), v3_valid.begin() + 10), VfsError::CorruptArchive,
+                        "v3 short header");
+        expect_v3_error(build_rgss3a(5u, {{"../evil.txt", one, 1u}}), VfsError::CorruptArchive,
+                        "v3 path traversal");
+    }
+
+    // Version 2 (and any version other than 1 or 3) is unsupported.
+    for (std::uint8_t bad_ver : {std::uint8_t(0), std::uint8_t(2), std::uint8_t(4),
+                                 std::uint8_t(255)}) {
+        const fs::path vx_path = tmp.path / "game_vx.rgssad";
+        write_bytes(vx_path, build_rgssad(bad_ver, {{"Data/Version.txt", pattern_bytes(19, 42)}}));
+        RgssadVfs vx;
+        CHECK(vx.open(vx_path.string()) == VfsError::Unsupported);
+        CHECK(!vx.is_open());
+    }
 
     // Empty archive (header only).
     const fs::path empty_path = tmp.path / "empty.rgssad";
@@ -791,7 +883,7 @@ void test_rgssad() {
         expect_open_error(bad_magic_null, VfsError::CorruptArchive, "bad magic terminator");
 
         Bytes bad_version = valid;
-        bad_version[7] = 3;
+        bad_version[7] = 2;
         expect_open_error(bad_version, VfsError::Unsupported, "bad version");
 
         expect_open_error(Bytes{1, 2, 3, 4}, VfsError::CorruptArchive, "short header");
@@ -846,20 +938,20 @@ void test_pxp() {
 
     const std::vector<TexPageSpec> tex_pages = [] {
         TexPageSpec p1;
-        p1.page_w_pot = 256;
+        p1.page_w_pot = 1024;
         p1.page_h_pot = 256;
-        p1.logical_w = 256;
+        p1.logical_w = 1024;
         p1.logical_h = 256;
         p1.texels = pattern_bytes(300, 31);
         TexPageSpec p2;
-        p2.page_w_pot = 512;
-        p2.page_h_pot = 128;
-        p2.logical_w = 256;
-        p2.logical_h = 128;
+        p2.page_w_pot = 128;
+        p2.page_h_pot = 256;
+        p2.logical_w = 76;
+        p2.logical_h = 256;
         p2.texels = pattern_bytes(160, 32);
         return std::vector<TexPageSpec>{p1, p2};
     }();
-    const Bytes tex_payload = build_tex_pica(256, 6400, 2, tex_pages);
+    const Bytes tex_payload = build_tex_pica(1100, 256, 2, tex_pages);
 
     AudSpec aud_spec;
     aud_spec.sample_rate = 32768;
@@ -877,9 +969,6 @@ void test_pxp() {
     aud_spec.frames = pattern_bytes(128, 77);
     const Bytes aud_payload = build_aud_adpcm(aud_spec);
 
-    const std::string collision_hash_path = "collision/beta";
-    const std::uint64_t collision_hash = fnv1a_64(std::string(collision_hash_path));
-
     std::vector<PxpSpec> specs = {
         {"Data/Raw.bin", raw_payload, VfsAssetType::Raw, VfsCompression::None, 0},
         {"Data/Compressed.bin", lz4_payload, VfsAssetType::Raw, VfsCompression::Lz4, 0},
@@ -890,10 +979,7 @@ void test_pxp() {
         {"Data/Empty.bin", Bytes(), VfsAssetType::Raw, VfsCompression::None, 0},
         {"Data/EmptyLz4.bin", Bytes(), VfsAssetType::Raw, VfsCompression::Lz4, 0},
         {"Patches/Scripts", script_payload, VfsAssetType::ScriptPatch, VfsCompression::None, 1},
-        {"collision/alpha", bytes_of("alpha"), VfsAssetType::Raw, VfsCompression::None, 0, true,
-         collision_hash},
-        {"collision/beta", bytes_of("beta"), VfsAssetType::Raw, VfsCompression::None, 0, false,
-         0},
+        {"collision/beta", bytes_of("beta"), VfsAssetType::Raw, VfsCompression::None, 0},
     };
     const Bytes archive_bytes = build_pxp(specs);
     const fs::path pxp_path = tmp.path / "test.pxp";
@@ -920,7 +1006,6 @@ void test_pxp() {
     CHECK(vfs.exists("data/emptylz4.bin"));
     CHECK(vfs.exists("patches/scripts"));
     CHECK(vfs.exists("collision/beta"));
-    CHECK(!vfs.exists("collision/alpha"));
     CHECK(!vfs.exists("data/missing.bin"));
     CHECK(!vfs.exists("../test.pxp"));
     CHECK(!vfs.exists(""));
@@ -989,8 +1074,6 @@ void test_pxp() {
     CHECK(data == script_payload);
     CHECK(vfs.read_file("collision/beta", data) == VfsError::Ok);
     CHECK(data == bytes_of("beta"));
-    CHECK(vfs.read_file("collision/alpha", data) == VfsError::NotFound);
-    CHECK(data.empty());
     CHECK(vfs.read_file("nope", data) == VfsError::NotFound);
     CHECK(vfs.read_file("../nope", data) == VfsError::InvalidPath);
 
@@ -1029,22 +1112,26 @@ void test_pxp() {
     // TEX_PICA metadata.
     TexPicaMeta tex;
     CHECK(vfs.read_tex_pica_meta("Graphics\\Tilesets\\Overworld", tex) == VfsError::Ok);
-    CHECK(tex.orig_width == 256);
-    CHECK(tex.orig_height == 6400);
+    CHECK(tex.orig_width == 1100);
+    CHECK(tex.orig_height == 256);
     CHECK(tex.page_count == 2);
+    CHECK(tex.page_cols == 2);
+    CHECK(tex.page_rows == 1);
+    CHECK(tex.page_stride_x == 1024);
+    CHECK(tex.page_stride_y == 256);
     CHECK(tex.pixel_format == PicaPixelFormat::Rgba5551);
     CHECK(tex.pages.size() == 2);
     if (tex.pages.size() == 2) {
-        CHECK(tex.pages[0].page_w_pot == 256);
+        CHECK(tex.pages[0].page_w_pot == 1024);
         CHECK(tex.pages[0].page_h_pot == 256);
-        CHECK(tex.pages[0].logical_w == 256);
+        CHECK(tex.pages[0].logical_w == 1024);
         CHECK(tex.pages[0].logical_h == 256);
         CHECK(tex.pages[0].byte_size == tex_pages[0].texels.size());
         CHECK(tex.pages[0].payload_offset == 7 + 12);
-        CHECK(tex.pages[1].page_w_pot == 512);
-        CHECK(tex.pages[1].page_h_pot == 128);
-        CHECK(tex.pages[1].logical_w == 256);
-        CHECK(tex.pages[1].logical_h == 128);
+        CHECK(tex.pages[1].page_w_pot == 128);
+        CHECK(tex.pages[1].page_h_pot == 256);
+        CHECK(tex.pages[1].logical_w == 76);
+        CHECK(tex.pages[1].logical_h == 256);
         CHECK(tex.pages[1].byte_size == tex_pages[1].texels.size());
         CHECK(tex.pages[1].payload_offset == 7 + 12 + tex_pages[0].texels.size() + 12);
     }
@@ -1194,6 +1281,12 @@ void test_pxp() {
         Bytes bad_name_offset = simple_pxp;
         set_u32(bad_name_offset, 64 + 24, 0xFFFFu);
         expect_open_error(bad_name_offset, VfsError::CorruptArchive, "name offset out of range");
+
+        Bytes bad_hash = build_pxp({
+            {"data/badhash.bin", bytes_of("x"), VfsAssetType::Raw, VfsCompression::None, 0, true,
+             0x123456789ABCDEF0ULL},
+        });
+        expect_open_error(bad_hash, VfsError::CorruptArchive, "path hash mismatch");
     }
 
     // Corrupt LZ4 payload is detected on read (not on open).
@@ -1259,6 +1352,30 @@ void test_pxp() {
         PxpArchiveVfs np_vfs;
         CHECK(np_vfs.open(np_path.string()) == VfsError::Ok);
         CHECK(np_vfs.read_tex_pica_meta("graphics/np", tex_meta) == VfsError::CorruptArchive);
+
+        const auto expect_tex_bad = [&](const Bytes& tex_bytes, const char* label) {
+            const Bytes arch = build_pxp({
+                {"graphics/bad", tex_bytes, VfsAssetType::TexPica, VfsCompression::None, 0},
+            });
+            const fs::path tp = tmp.path / "bad_tex.pxp";
+            write_bytes(tp, arch);
+            PxpArchiveVfs tvfs;
+            CHECK_MSG(tvfs.open(tp.string()) == VfsError::Ok, label);
+            CHECK_MSG(tvfs.read_tex_pica_meta("graphics/bad", tex_meta) == VfsError::CorruptArchive,
+                      label);
+        };
+        expect_tex_bad(build_tex_pica(16, 16, 0, {TexPageSpec{24, 16, 16, 16, Bytes()}}),
+                       "non-POT page_w_pot");
+        expect_tex_bad(build_tex_pica(4, 16, 0, {TexPageSpec{4, 16, 4, 16, Bytes()}}),
+                       "page dim below 8");
+        expect_tex_bad(build_tex_pica(16, 16, 0, {TexPageSpec{2048, 16, 16, 16, Bytes()}}),
+                       "page dim above 1024");
+        expect_tex_bad(build_tex_pica(16, 16, 0, {TexPageSpec{16, 16, 12, 16, Bytes()}}),
+                       "mismatched logical_w");
+        expect_tex_bad(build_tex_pica(1100, 16, 0, {TexPageSpec{1024, 16, 1024, 16, Bytes()}}),
+                       "wrong page_count for grid");
+        expect_tex_bad(build_tex_pica(0, 16, 0, {TexPageSpec{16, 16, 0, 16, Bytes()}}),
+                       "zero orig_width");
 
         AudSpec ch3 = aud_spec;
         ch3.channels = 3;
@@ -1349,6 +1466,8 @@ void test_composite() {
         CHECK(composite.find_with_extensions("data/loose_only", {".txt"}).empty());
     }
     composite.mount(nullptr);
+    CHECK(composite.mount_count() == 0);
+    composite.mount(&composite);
     CHECK(composite.mount_count() == 0);
     composite.mount(&archive);
     composite.mount(&loose);

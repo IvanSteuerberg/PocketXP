@@ -24,7 +24,7 @@ public:
     CompositeVfs& operator=(const CompositeVfs&) = delete;
 
     // Appends a non-owning store at the end of the priority list. First
-    // mounted has the highest priority. Null pointers are ignored. The caller
+    // mounted has the highest priority. Null pointers and self-mounts (`store == this`) are rejected. The caller
     // must keep each store alive for as long as it is mounted.
     void mount(const IVfs* store);
     void clear() noexcept { mounts_.clear(); }

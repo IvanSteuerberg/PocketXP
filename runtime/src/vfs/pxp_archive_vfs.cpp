@@ -1,22 +1,41 @@
 // SPDX-License-Identifier: MIT
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "pocketxp/vfs/pxp_archive_vfs.hpp"
 
 #include <algorithm>
-#include <climits>
 #include <cstring>
 #include <utility>
 
 #include "lz4_min.hpp"
+#include "vfs_file_io.hpp"
 
 namespace pocketxp {
 namespace vfs {
 
 namespace {
 
-constexpr std::uint64_t kMaxIndexBytes = 256ULL * 1024ULL * 1024ULL;
-constexpr std::uint64_t kMaxStringsBytes = 256ULL * 1024ULL * 1024ULL;
-constexpr std::uint32_t kMaxUncompressedSize = 256u * 1024u * 1024u;
+// Platform-safe memory bounds. The 3DS has 64-128 MiB of FCRAM shared with
+// the game, so archive metadata and single-asset inflation are capped tightly.
+#ifdef __3DS__
+constexpr std::uint32_t kMaxEntryCount = 250000u;
+constexpr std::uint64_t kMaxIndexBytes = 16ULL * 1024ULL * 1024ULL;
+constexpr std::uint64_t kMaxStringsBytes = 16ULL * 1024ULL * 1024ULL;
+constexpr std::uint32_t kMaxUncompressedSize = 32u * 1024u * 1024u;
+#else
+constexpr std::uint32_t kMaxEntryCount = 1000000u;
+constexpr std::uint64_t kMaxIndexBytes = 64ULL * 1024ULL * 1024ULL;
+constexpr std::uint64_t kMaxStringsBytes = 64ULL * 1024ULL * 1024ULL;
+constexpr std::uint32_t kMaxUncompressedSize = 128u * 1024u * 1024u;
+#endif
 constexpr std::size_t kMaxPathLength = 4096;
+constexpr std::uint16_t kMaxPageDimension = 1024;
+constexpr std::uint16_t kMinPageDimension = 8;
+
+bool is_pow2_page_dim(std::uint16_t v) noexcept {
+    return v >= kMinPageDimension && v <= kMaxPageDimension && (v & (v - 1u)) == 0;
+}
 
 std::int16_t read_i16(const std::uint8_t* p) noexcept {
     const std::uint16_t raw = detail::read_le16(p);
@@ -25,22 +44,7 @@ std::int16_t read_i16(const std::uint8_t* p) noexcept {
     return value;
 }
 
-bool seek_file(std::FILE* file, std::uint64_t offset) {
-    if (offset > static_cast<std::uint64_t>(LONG_MAX)) {
-        return false;
-    }
-    return std::fseek(file, static_cast<long>(offset), SEEK_SET) == 0;
-}
-
-bool read_at(std::FILE* file, std::uint64_t offset, std::uint8_t* dst, std::size_t size) {
-    if (size == 0) {
-        return true;
-    }
-    if (!seek_file(file, offset)) {
-        return false;
-    }
-    return std::fread(dst, 1, size, file) == size;
-}
+using detail::read_at;
 
 }  // namespace
 
@@ -71,20 +75,11 @@ VfsError PxpArchiveVfs::open(const std::string& archive_path) {
     if (file == nullptr) {
         return VfsError::IoError;
     }
-    if (std::fseek(file, 0, SEEK_END) != 0) {
+    std::uint64_t file_length = 0;
+    if (!detail::file_length(file, file_length)) {
         std::fclose(file);
         return VfsError::IoError;
     }
-    const long end_pos = std::ftell(file);
-    if (end_pos < 0) {
-        std::fclose(file);
-        return VfsError::IoError;
-    }
-    if (std::fseek(file, 0, SEEK_SET) != 0) {
-        std::fclose(file);
-        return VfsError::IoError;
-    }
-    const std::uint64_t file_length = static_cast<std::uint64_t>(end_pos);
 
     const auto fail = [&](VfsError err) {
         std::fclose(file);
@@ -115,6 +110,9 @@ VfsError PxpArchiveVfs::open(const std::string& archive_path) {
 
     // Index table bounds.
     if (index_offset < kHeaderSize || index_offset > file_length) {
+        return fail(VfsError::CorruptArchive);
+    }
+    if (entry_count > kMaxEntryCount) {
         return fail(VfsError::CorruptArchive);
     }
     const std::uint64_t index_bytes = static_cast<std::uint64_t>(entry_count) * kIndexEntrySize;
@@ -192,6 +190,9 @@ VfsError PxpArchiveVfs::open(const std::string& archive_path) {
         const std::string raw_path(start, raw_len);
         if (!normalize_vfs_path(raw_path, rec.path)) {
             return fail(VfsError::CorruptArchive);
+        }
+        if (fnv1a_64(rec.path) != rec.path_hash) {
+            return fail(VfsError::CorruptArchive);  // index hash must match the path
         }
         records.push_back(std::move(rec));
     }
@@ -372,7 +373,19 @@ VfsError PxpArchiveVfs::read_tex_pica_meta(const std::string& path, TexPicaMeta&
         return VfsError::CorruptArchive;
     }
     meta.pixel_format = static_cast<PicaPixelFormat>(pixel_format);
-    if (meta.page_count == 0) {
+    if (meta.orig_width == 0 || meta.orig_height == 0) {
+        return VfsError::CorruptArchive;
+    }
+    meta.page_cols = static_cast<std::uint16_t>(
+        (static_cast<std::uint32_t>(meta.orig_width) + kMaxPageDimension - 1u) / kMaxPageDimension);
+    meta.page_rows = static_cast<std::uint16_t>(
+        (static_cast<std::uint32_t>(meta.orig_height) + kMaxPageDimension - 1u) /
+        kMaxPageDimension);
+    meta.page_stride_x = std::min<std::uint16_t>(meta.orig_width, kMaxPageDimension);
+    meta.page_stride_y = std::min<std::uint16_t>(meta.orig_height, kMaxPageDimension);
+    if (meta.page_count == 0 ||
+        static_cast<std::uint32_t>(meta.page_count) !=
+            static_cast<std::uint32_t>(meta.page_cols) * meta.page_rows) {
         return VfsError::CorruptArchive;
     }
 
@@ -389,7 +402,18 @@ VfsError PxpArchiveVfs::read_tex_pica_meta(const std::string& path, TexPicaMeta&
         page.logical_h = detail::read_le16(data + pos + 6);
         page.byte_size = detail::read_le32(data + pos + 8);
         pos += 12;
-        if (page.page_w_pot == 0 || page.page_h_pot == 0) {
+        if (!is_pow2_page_dim(page.page_w_pot) || !is_pow2_page_dim(page.page_h_pot)) {
+            return VfsError::CorruptArchive;
+        }
+        // Logical size must match this page's cell in the pagination grid.
+        const std::uint32_t col = i % meta.page_cols;
+        const std::uint32_t row = i / meta.page_cols;
+        const std::uint32_t expect_w = std::min<std::uint32_t>(
+            kMaxPageDimension, meta.orig_width - col * kMaxPageDimension);
+        const std::uint32_t expect_h = std::min<std::uint32_t>(
+            kMaxPageDimension, meta.orig_height - row * kMaxPageDimension);
+        if (page.logical_w != expect_w || page.logical_h != expect_h ||
+            page.logical_w > page.page_w_pot || page.logical_h > page.page_h_pot) {
             return VfsError::CorruptArchive;
         }
         if (static_cast<std::size_t>(page.byte_size) > payload.size() - pos) {

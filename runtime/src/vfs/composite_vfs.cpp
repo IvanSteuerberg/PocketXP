@@ -9,7 +9,7 @@ namespace pocketxp {
 namespace vfs {
 
 void CompositeVfs::mount(const IVfs* store) {
-    if (store != nullptr) {
+    if (store != nullptr && store != this) {
         mounts_.push_back(store);
     }
 }

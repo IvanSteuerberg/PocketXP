@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <utility>
+#include <vector>
 
 namespace pocketxp {
 namespace vfs {
@@ -78,12 +79,21 @@ void LooseDirVfs::scan_dir(const std::string& real_dir, const std::string& logic
     if (dir == nullptr) {
         return;
     }
+    // Collect and sort child names so that insertion into the case-insensitive
+    // index is deterministic regardless of readdir() order.
+    std::vector<std::string> names;
     struct dirent* ent = nullptr;
     while ((ent = readdir(dir)) != nullptr) {
         const char* name = ent->d_name;
         if (name == nullptr || std::strcmp(name, ".") == 0 || std::strcmp(name, "..") == 0) {
             continue;
         }
+        names.emplace_back(name);
+    }
+    closedir(dir);
+    std::sort(names.begin(), names.end());
+
+    for (const std::string& name : names) {
         const std::string real_child = join_os_path(real_dir, name);
         struct stat st;
         if (::stat(real_child.c_str(), &st) != 0) {
@@ -103,12 +113,11 @@ void LooseDirVfs::scan_dir(const std::string& real_dir, const std::string& logic
             FileInfo info;
             info.real_path = real_child;
             info.size = st.st_size > 0 ? static_cast<std::uint64_t>(st.st_size) : 0;
-            // Keep the first match for duplicate case-insensitive names so the
-            // index is deterministic regardless of readdir order.
+            // Names are visited in sorted order, so the first match for
+            // duplicate case-insensitive names is deterministic.
             files_.emplace(std::move(norm), std::move(info));
         }
     }
-    closedir(dir);
 }
 
 const LooseDirVfs::FileInfo* LooseDirVfs::find_file(const std::string& normalized_path) const {
