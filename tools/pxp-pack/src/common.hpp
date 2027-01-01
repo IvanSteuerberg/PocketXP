@@ -35,7 +35,17 @@ enum class TexFormatOption : std::uint8_t {
 enum class AudioModeOption : std::uint8_t {
     Adpcm = 0,
     Raw = 1,
+    // Short SFX (and audio/se/, audio/me/) become AUD_ADPCM; long OGG music
+    // (audio/bgm/, audio/bgs/) is preserved verbatim as RAW for Tremor streaming.
+    Hybrid = 2,
 };
+
+// Threshold for hybrid audio mode: audio larger than this that is not an SE path
+// needs a preserved OGG stream rather than ADPCM.
+inline constexpr std::size_t kHybridShortAudioBytes = 512u * 1024u;
+
+// FAT32 single-file size limit used to guard SD-card copyability.
+inline constexpr std::uint64_t kFat32MaxFileBytes = 4294967295ULL;
 
 // Archive header flags (docs/specs/pxp-archive-format.md).
 inline constexpr std::uint32_t kPxpHeaderSize = 64;
@@ -217,8 +227,10 @@ struct PackOptions {
     std::string output_path;
     std::size_t threads = 0;  // 0 = auto-detect hardware concurrency
     TexFormatOption tex_format = TexFormatOption::Auto;
-    AudioModeOption audio_mode = AudioModeOption::Adpcm;
+    AudioModeOption audio_mode = AudioModeOption::Hybrid;
     CompressionType compress_raw = CompressionType::Lz4;
+    CompressionType compress_tex = CompressionType::Lz4;
+    std::uint32_t audio_max_rate = 0;  // 0 = keep original sample rate
     bool rewrite_ruby18 = false;
     std::string report_json_path;
 };
@@ -239,8 +251,13 @@ struct PackStats {
     std::uint64_t tex_rgba5551_count = 0;
     std::uint64_t tex_rgba4444_count = 0;
     std::uint64_t tex_rgba8888_count = 0;
+    std::uint64_t tex_output_bytes = 0;
+    std::uint64_t tex_uncompressed_bytes = 0;
+    std::uint64_t tex_compressed_count = 0;
     std::uint64_t aud_adpcm_count = 0;
     std::uint64_t aud_raw_fallback_count = 0;
+    std::uint64_t aud_output_bytes = 0;
+    std::uint64_t raw_output_bytes = 0;
     std::uint64_t script_patch_count = 0;
     double elapsed_ms = 0.0;
     std::string warnings_summary;

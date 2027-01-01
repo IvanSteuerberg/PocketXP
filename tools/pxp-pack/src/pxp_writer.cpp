@@ -55,7 +55,34 @@ struct WorkOutput {
     bool aud_raw_fallback = false;
     bool raw_compressed = false;
     bool script_patched = false;
+    bool tex_compressed = false;
 };
+
+bool has_path_prefix(std::string_view path, std::string_view prefix) noexcept {
+    return path.size() >= prefix.size() && path.compare(0, prefix.size(), prefix) == 0;
+}
+
+bool is_se_audio_path(std::string_view norm) noexcept {
+    return has_path_prefix(norm, "audio/se/") || has_path_prefix(norm, "audio/me/");
+}
+
+bool is_long_music_path(std::string_view norm) noexcept {
+    return has_path_prefix(norm, "audio/bgm/") || has_path_prefix(norm, "audio/bgs/");
+}
+
+// Hybrid audio policy: short SFX (audio/se/, audio/me/, or small non-music files)
+// are encoded to AUD_ADPCM for zero-latency playback; long OGG music streams under
+// audio/bgm/ and audio/bgs/ (or any large OGG) are preserved verbatim as RAW so the
+// runtime can stream them with Tremor without re-compression.
+bool hybrid_preserve_raw_audio(std::string_view norm, std::string_view ext, std::size_t size) noexcept {
+    if (is_se_audio_path(norm)) {
+        return false;
+    }
+    if (ext == ".ogg" && (is_long_music_path(norm) || size >= kHybridShortAudioBytes)) {
+        return true;
+    }
+    return false;
+}
 
 int collision_priority(std::string_view ext) noexcept {
     if (ext == ".png") return 0;
@@ -128,13 +155,24 @@ WorkOutput process_item(const SourceItem& item, const PackOptions& opts) {
             if (pack_texture_pica(img, opts.tex_format, tpr, &pack_err)) {
                 res.asset_type = AssetType::TexPica;
                 res.preferred_key = strip_extension(item.norm_path);
-                res.compression = CompressionType::None;
                 res.asset_flags = tpr.asset_flags;
                 res.uncompressed_size = static_cast<std::uint32_t>(tpr.payload.size());
-                res.stored_payload = std::move(tpr.payload);
                 res.tex_pages = tpr.header.page_count;
                 res.tex_paginated = (tpr.header.page_count > 1);
                 res.tex_fmt = tpr.header.pixel_format;
+                if (opts.compress_tex == CompressionType::Lz4 && tpr.payload.size() >= 32) {
+                    std::vector<std::uint8_t> comp =
+                        lz4_compress_block(tpr.payload.data(), tpr.payload.size());
+                    if (comp.size() < tpr.payload.size()) {
+                        res.compression = CompressionType::Lz4;
+                        res.stored_payload = std::move(comp);
+                        res.tex_compressed = true;
+                        res.ok = true;
+                        return res;
+                    }
+                }
+                res.compression = CompressionType::None;
+                res.stored_payload = std::move(tpr.payload);
                 res.ok = true;
                 return res;
             }
@@ -143,9 +181,16 @@ WorkOutput process_item(const SourceItem& item, const PackOptions& opts) {
             res.warning = item.norm_path + ": image decode failed (" + dec_err + "), storing raw";
         }
     } else if (is_audio_ext(item.ext)) {
+        AudioModeOption effective_mode = opts.audio_mode;
+        if (effective_mode == AudioModeOption::Hybrid) {
+            effective_mode = hybrid_preserve_raw_audio(item.norm_path, item.ext, raw_size)
+                                 ? AudioModeOption::Raw
+                                 : AudioModeOption::Adpcm;
+        }
         AudioPackResult apr;
         std::string aud_err;
-        if (pack_audio_asset(raw_ptr, raw_size, item.ext, opts.audio_mode, apr, &aud_err)) {
+        if (pack_audio_asset(raw_ptr, raw_size, item.ext, effective_mode, apr, &aud_err,
+                             opts.audio_max_rate)) {
             if (apr.converted_to_adpcm) {
                 res.asset_type = AssetType::AudAdpcm;
                 res.preferred_key = strip_extension(item.norm_path);
@@ -157,7 +202,7 @@ WorkOutput process_item(const SourceItem& item, const PackOptions& opts) {
                 res.ok = true;
                 return res;
             }
-            res.aud_raw_fallback = (opts.audio_mode == AudioModeOption::Adpcm);
+            res.aud_raw_fallback = (effective_mode == AudioModeOption::Adpcm);
             if (!apr.warning.empty()) {
                 res.warning = item.norm_path + ": " + apr.warning;
             }
@@ -257,6 +302,19 @@ const char* tex_opt_name(TexFormatOption opt) noexcept {
     return "auto";
 }
 
+const char* audio_mode_name(AudioModeOption opt) noexcept {
+    switch (opt) {
+        case AudioModeOption::Adpcm: return "adpcm";
+        case AudioModeOption::Raw: return "raw";
+        case AudioModeOption::Hybrid: return "hybrid";
+    }
+    return "hybrid";
+}
+
+const char* compression_name(CompressionType type) noexcept {
+    return type == CompressionType::Lz4 ? "lz4" : "none";
+}
+
 }  // namespace
 
 std::string format_pack_report_json(const PackOptions& options, const PackStats& stats) {
@@ -272,10 +330,10 @@ std::string format_pack_report_json(const PackOptions& options, const PackStats&
         << "  \"input\": \"" << json_escape(options.input_path) << "\",\n"
         << "  \"output\": \"" << json_escape(options.output_path) << "\",\n"
         << "  \"tex_format\": \"" << tex_opt_name(options.tex_format) << "\",\n"
-        << "  \"audio_mode\": \""
-        << (options.audio_mode == AudioModeOption::Adpcm ? "adpcm" : "raw") << "\",\n"
-        << "  \"compress_raw\": \""
-        << (options.compress_raw == CompressionType::Lz4 ? "lz4" : "none") << "\",\n"
+        << "  \"audio_mode\": \"" << audio_mode_name(options.audio_mode) << "\",\n"
+        << "  \"audio_max_rate\": " << options.audio_max_rate << ",\n"
+        << "  \"compress_raw\": \"" << compression_name(options.compress_raw) << "\",\n"
+        << "  \"compress_tex\": \"" << compression_name(options.compress_tex) << "\",\n"
         << "  \"rewrite_ruby18\": " << (options.rewrite_ruby18 ? "true" : "false") << ",\n"
         << "  \"files_scanned\": " << stats.files_scanned << ",\n"
         << "  \"files_packed\": " << stats.files_packed << ",\n"
@@ -295,9 +353,16 @@ std::string format_pack_report_json(const PackOptions& options, const PackStats&
         << "  \"tex_rgba5551_count\": " << stats.tex_rgba5551_count << ",\n"
         << "  \"tex_rgba4444_count\": " << stats.tex_rgba4444_count << ",\n"
         << "  \"tex_rgba8888_count\": " << stats.tex_rgba8888_count << ",\n"
+        << "  \"tex_output_bytes\": " << stats.tex_output_bytes << ",\n"
+        << "  \"tex_uncompressed_bytes\": " << stats.tex_uncompressed_bytes << ",\n"
+        << "  \"tex_compressed_count\": " << stats.tex_compressed_count << ",\n"
         << "  \"aud_adpcm_count\": " << stats.aud_adpcm_count << ",\n"
         << "  \"aud_raw_fallback_count\": " << stats.aud_raw_fallback_count << ",\n"
+        << "  \"aud_output_bytes\": " << stats.aud_output_bytes << ",\n"
+        << "  \"raw_output_bytes\": " << stats.raw_output_bytes << ",\n"
         << "  \"script_patch_count\": " << stats.script_patch_count << ",\n"
+        << "  \"fat32_limit_exceeded\": "
+        << (stats.output_bytes >= kFat32MaxFileBytes ? "true" : "false") << ",\n"
         << "  \"warning_count\": " << stats.warning_count << ",\n"
         << "  \"elapsed_ms\": " << stats.elapsed_ms << "\n"
         << "}\n";
@@ -529,6 +594,11 @@ bool pack_to_pxp(const PackOptions& options, PackStats& out_stats, std::string* 
         } else if (r.asset_type == AssetType::TexPica) {
             ++out_stats.tex_count;
             out_stats.tex_pages_total += r.tex_pages;
+            out_stats.tex_output_bytes += stored_sz;
+            out_stats.tex_uncompressed_bytes += r.uncompressed_size;
+            if (r.tex_compressed || r.compression == CompressionType::Lz4) {
+                ++out_stats.tex_compressed_count;
+            }
             if (r.tex_paginated) ++out_stats.tex_paginated_count;
             switch (r.tex_fmt) {
                 case pocketxp::pal::PixelFormat::ETC1: ++out_stats.tex_etc1_count; break;
@@ -539,8 +609,10 @@ bool pack_to_pxp(const PackOptions& options, PackStats& out_stats, std::string* 
             }
         } else if (r.asset_type == AssetType::AudAdpcm) {
             ++out_stats.aud_adpcm_count;
+            out_stats.aud_output_bytes += stored_sz;
         } else {
             ++out_stats.raw_count;
+            out_stats.raw_output_bytes += stored_sz;
             if (r.raw_compressed) ++out_stats.raw_compressed_count;
             if (r.aud_raw_fallback) ++out_stats.aud_raw_fallback_count;
         }
@@ -606,6 +678,10 @@ bool pack_to_pxp(const PackOptions& options, PackStats& out_stats, std::string* 
 
     out_stats.files_packed = static_cast<std::uint64_t>(order.size());
     out_stats.output_bytes = file_pos;
+    if (out_stats.output_bytes >= kFat32MaxFileBytes) {
+        warnings.push_back(
+            "output archive is " + std::to_string(out_stats.output_bytes) + " bytes, which reaches or exceeds the FAT32 4 GiB file-size limit (4294967295 bytes); it cannot be copied to an SD card");
+    }
     out_stats.warning_count = static_cast<std::uint64_t>(warnings.size());
     if (!warnings.empty()) {
         std::ostringstream ws;

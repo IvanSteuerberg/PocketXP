@@ -40,15 +40,22 @@ bool encode_dsp_adpcm(const PcmAudio& pcm,
                       std::uint16_t& out_asset_flags,
                       std::string* out_error = nullptr);
 
+// Linearly resamples PCM in place to at most max_sample_rate Hz, scaling
+// total_frames and loop_start/loop_length proportionally. No-op if max_sample_rate
+// is 0 or the input is already at/below the target rate.
+void downsample_pcm_linear(PcmAudio& pcm, std::uint32_t max_sample_rate);
+
 // Packs WAV (via WavDecoder), OGG (via libvorbisfile if compiled or ffmpeg fallback,
 // always preserving native LOOPSTART/LOOPLENGTH comment parsing), or MP3/MID
-// (via ffmpeg subprocess if installed on PATH). Falls back cleanly to raw bytes with
-// a warning if decoding is unavailable.
+// (via ffmpeg subprocess if installed on PATH). `max_sample_rate` > 0 downsamples
+// decoded PCM before DSP-ADPCM encoding (loop points are scaled proportionally).
+// Falls back cleanly to raw bytes with a warning if decoding is unavailable.
 bool pack_audio_asset(const std::uint8_t* data,
                       std::size_t size,
                       std::string_view ext,
                       AudioModeOption mode,
                       AudioPackResult& out,
-                      std::string* out_error = nullptr);
+                      std::string* out_error = nullptr,
+                      std::uint32_t max_sample_rate = 0);
 
 }  // namespace pxp_pack
