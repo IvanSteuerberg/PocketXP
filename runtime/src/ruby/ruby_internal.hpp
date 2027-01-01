@@ -167,7 +167,7 @@ void init_bitmap_bindings();
 void init_scene_bindings();
 void init_module_bindings();
 
-// Refreshes per-engine Ruby globals/constants (MKXP, CFG, System::CONFIG).
+// Refreshes per-engine Ruby globals/constants (CFG, System::CONFIG).
 void refresh_engine_globals(EngineRuntime* engine);
 
 // Detaches all live scene drawables/viewports bound to `ctx` so C++ destruction is safe.

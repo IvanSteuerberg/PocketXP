@@ -43,7 +43,8 @@ public:
 private:
     struct FileInfo {
         std::string real_path;
-        std::uint64_t size = 0;
+        mutable std::uint64_t size = 0;
+        mutable bool size_known = false;
     };
 
     static VfsEntry make_entry(const std::string& norm_path, const FileInfo& info);

@@ -170,7 +170,8 @@ legacy18_src = <<~'SRC18'
 SRC18
 
 main_src = <<~'MAIN'
-  raise 'MKXP missing' unless MKXP == true
+  raise 'MKXP missing' unless defined?(MKXP) && MKXP.is_a?(Module) && MKXP.respond_to?(:puts)
+  MKXP.puts('PocketXP E2E MKXP.puts check')
   raise 'CFG mismatch' unless CFG.equal?(System::CONFIG)
   raise 'MiniFFI missing' unless MiniFFI == Win32API
   raise 'customKey missing' unless System::CONFIG['customKey'] == 'pxp-e2e'

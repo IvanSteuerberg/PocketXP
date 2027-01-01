@@ -628,7 +628,9 @@ Win32CallResult Win32ShimDispatcher::dispatch(
             "RemoveFontResource",   "RemoveFontResourceA",
             "timeGetTime",          "mciSendString",
             "waveOutClose",         "SHGetFolderPath",
-            "SHGetFolderPathA",     "_read",
+            "SHGetFolderPathA",     "SHGetKnownFolderPath",
+            "RegisterHotKey",       "UnregisterHotKey",
+            "CoTaskMemFree",        "_read",
             "_write",
         };
         for (const char* known : kKnown) {
@@ -717,7 +719,8 @@ Win32CallResult Win32ShimDispatcher::dispatch(
             return make_result(1, true);
         }
         if (func == "ShowCursor" || func == "ShowWindow" ||
-            func == "SetWindowPos" || func == "SetWindowLong") {
+            func == "SetWindowPos" || func == "SetWindowLong" ||
+            func == "RegisterHotKey" || func == "UnregisterHotKey") {
             return make_result(1, true);
         }
         if (func == "SetWindowText") {
@@ -955,6 +958,17 @@ Win32CallResult Win32ShimDispatcher::dispatch(
                 buffer->assign(host_->save_directory);
                 buffer->push_back('\0');
             }
+            return make_result(0, true);
+        }
+        if (func == "SHGetKnownFolderPath") {
+            std::string* out_ptr = buffer_arg(args, 3);
+            if (out_ptr != nullptr && out_ptr->size() >= 4) {
+                std::fill(out_ptr->begin(), out_ptr->end(), '\0');
+            }
+            return make_result(0, true);
+        }
+    } else if (dll == "ole32") {
+        if (func == "CoTaskMemFree") {
             return make_result(0, true);
         }
     } else if (dll == "msvcrt") {
