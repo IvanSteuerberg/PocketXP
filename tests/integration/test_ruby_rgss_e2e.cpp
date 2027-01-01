@@ -204,6 +204,21 @@ main_src = <<~'MAIN'
   raise 'legacy_early_exit(true) failed' unless legacy_early_exit(true).nil?
   raise 'legacy_early_exit(false) failed' unless legacy_early_exit(false) == 42
 
+  # Ruby 1.8 thread-critical compatibility surface
+  raise 'Thread.critical default' unless Thread.critical == false
+  Thread.critical = true
+  raise 'Thread.critical= true' unless Thread.critical == true
+  Thread.critical = false
+  raise 'Thread.critical= false' unless Thread.critical == false
+  raise 'Thread.exclusive return value' unless Thread.exclusive { 123 } == 123
+  exclusive_raised = false
+  begin
+    Thread.exclusive { raise 'exclusive-inner' }
+  rescue RuntimeError => e
+    exclusive_raised = e.message == 'exclusive-inner'
+  end
+  raise 'Thread.exclusive did not propagate exception' unless exclusive_raised
+
   # Marshal round-trips for all RGSS1 value classes
   t = Table.new(4, 3, 2)
   t[2, 1, 1] = 1234
@@ -442,6 +457,37 @@ void run_game_e2e(pocketxp::ruby::CRubyVm& vm,
     engine.shutdown();
 }
 
+fs::path uppercase_leaf(const fs::path& path) {
+    std::string leaf = path.filename().string();
+    for (char& ch : leaf) {
+        if (ch >= 'a' && ch <= 'z') {
+            ch = static_cast<char>(ch - 'a' + 'A');
+        }
+    }
+    return path.parent_path() / leaf;
+}
+
+void check_game_path_resolution(pocketxp::ruby::CRubyVm& vm,
+                                const std::string& label,
+                                const std::string& raw_game_path) {
+    pocketxp::platform::host::GraphicsHeadlessBackend gfx;
+    pocketxp::host::AudioHeadless audio;
+    pocketxp::host::InputHeadless input;
+
+    pocketxp::ruby::EngineOptions opts;
+    opts.game_path = raw_game_path;
+    opts.max_frames = 0;
+
+    pocketxp::ruby::EngineRuntime engine(gfx, audio, input, std::move(opts));
+    std::string init_err;
+    CHECK(engine.init(vm, &init_err), (label + ": engine.init").c_str());
+    if (!init_err.empty()) {
+        std::fprintf(stderr, "init_err (%s): %s\n", label.c_str(), init_err.c_str());
+    }
+    CHECK(engine.vfs_exists("Game.ini"), (label + ": mounted Game.ini").c_str());
+    engine.shutdown();
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -487,6 +533,15 @@ int main(int argc, char* argv[]) {
     // 1. Run from loose game directory.
     run_game_e2e(vm, "loose", game_dir, save_dir_loose, false);
 
+    // 1b. Tolerant game path resolution: padding/quotes, shell newlines,
+    // and case-insensitive paths (Windows-authored paths on a case-sensitive FS).
+    check_game_path_resolution(vm, "padded-quoted-dir",
+                               "  \"" + game_dir.string() + "\"\r\n");
+    check_game_path_resolution(vm, "case-insensitive-dir",
+                               uppercase_leaf(game_dir).string());
+    check_game_path_resolution(vm, "trailing-newline-dir",
+                               game_dir.string() + "\n");
+
     // 2. Pack into .pxp v1 archive (TEX_PICA + AUD_ADPCM) and run identically!
     pxp_pack::PackOptions pack_opts;
     pack_opts.input_path = game_dir.string();
@@ -504,6 +559,15 @@ int main(int argc, char* argv[]) {
     CHECK(stats.aud_adpcm_count >= 1, "packed at least 1 AUD_ADPCM stream");
 
     run_game_e2e(vm, "pxp", pxp_path, save_dir_pxp, true);
+
+    // 2b. Tolerant .pxp path resolution: omitted extension, quotes/whitespace,
+    // and directory/file casing differences.
+    const fs::path pxp_no_ext = temp_root / "game_packed";
+    check_game_path_resolution(vm, "pxp-omitted-extension", pxp_no_ext.string());
+    check_game_path_resolution(vm, "pxp-padded-quoted",
+                               " \"" + pxp_path.string() + "\" \n");
+    check_game_path_resolution(vm, "pxp-case-insensitive",
+                               uppercase_leaf(pxp_path).string());
 
     vm.shutdown();
     fs::remove_all(temp_root, ec);
