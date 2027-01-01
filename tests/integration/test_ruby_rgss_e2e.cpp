@@ -303,6 +303,58 @@ main_src = <<~'MAIN'
   seg_count.times { seg_sum += hdr.getc }
   raise 'header segment loop mismatch' unless seg_sum == 60
 
+  # Ruby 1.8 byte-oriented String#[] indexing (RGSS1 binary parser idiom)
+  page_header = 'OggS' + ("\x00" * 22) + "\x01"
+  raise 'page header size' unless page_header.bytesize == 28
+  page_segments = page_header[26]
+  raise 'String#[] must stay String-compatible' unless page_segments.is_a?(String)
+  raise 'String#[] string equality' unless page_header[0] == 'O' && page_header[0, 4] == 'OggS'
+  raise 'String#[] integer equality' unless page_segments == 1 && page_header[0] == 79
+  times_seen = 0
+  page_segments.times { |i| times_seen += i + 1 }
+  raise 'String#[] Integer#times' unless times_seen == 1
+  raise 'String#[] slice' unless page_header.slice(0) == 'O' && page_header.slice(26) == 1
+  raise 'String#[] nil bounds' unless 'abc'[9].nil?
+
+  # Modern Ruby 3 string operations keep working on indexed characters
+  modern_char = 'OggS'[0]
+  raise 'String#[] modern concat' unless modern_char + 'K' == 'OK'
+  raise 'String#[] modern compare' unless modern_char == 'O' && modern_char < 'P'
+  raise 'String#[] modern case' unless modern_char.upcase == 'O'
+  raise 'String#[] modern encoding' unless "\xff".b[0].encoding == Encoding::ASCII_8BIT
+
+  # Legacy byte arithmetic, bitwise flags and integer coercion
+  seg_table = "\x0a\x14\x1e"
+  seg_total = 0
+  3.times { |i| seg_total += seg_table[i] }
+  raise 'String#[] byte arithmetic' unless seg_total == 60
+  flags = "\x05"[0]
+  raise 'String#[] bitwise' unless (flags & 1) == 1 && (flags | 2) == 7 && (flags ^ 4) == 1 && (flags >> 1) == 2
+  raise 'String#[] comparison' unless flags > 4 && flags <= 5 && flags != 4 && (flags <=> 5) == 0
+  flag_case = case flags
+              when 1 then 'one'
+              when 5 then 'five'
+              else 'other'
+              end
+  raise 'String#[] Integer#=== case' unless flag_case == 'five'
+
+  # Legacy length-prefixed table read (String#[] result used as Integer)
+  page_io = StringIO.new("\x03\x0a\x14\x1e" + ('x' * 60))
+  count_byte = page_io.getc
+  table = page_io.read(count_byte)
+  table_sum = 0
+  count_byte.times { |i| table_sum += table[i] }
+  raise 'segment table sum mismatch' unless table_sum == 60
+  payload = page_io.read(table[0])
+  raise 'segment read length coercion' unless payload == 'x' * 10
+
+  # VFS stream byte indexing
+  vfs_first = File.open('Game.ini', 'rb') { |f| f.read(1)[0] }
+  raise 'VFS String#[] byte mismatch' unless vfs_first == '['.ord
+  vfs_loops = 0
+  File.open('Game.ini', 'rb') { |f| f.read(1)[0].times { vfs_loops += 1 } }
+  raise 'VFS String#[] times mismatch' unless vfs_loops == '['.ord
+
   # Legacy RGSS1 warning noise filter with genuine warnings preserved
   warn_saved = $stderr
   warn_capture = StringIO.new
