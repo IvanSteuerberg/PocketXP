@@ -3,6 +3,31 @@
 # Loaded before Scripts.rxdata; every definition is guarded so loading this
 # file more than once is safe and user-defined RPG classes are preserved.
 
+# --- Ruby 1.8 warning noise filter ------------------------------------------
+# The original RGSS1 player was a GUI application without a console, so Ruby
+# 1.8 interpreter warnings were never surfaced. Large projects routinely
+# redefine constants across plugin-style scripts and rely on legacy
+# `if x = literal` conditionals; CRuby 3.1 reports both categories through
+# Warning.warn. Filter only those legacy diagnostics while forwarding genuine
+# warnings (including explicit Kernel#warn calls) to the previous handler.
+module Warning
+  if respond_to?(:warn) && !respond_to?(:__pxp_legacy_warn)
+    class << self
+      alias_method :__pxp_legacy_warn, :warn
+
+      def warn(message, category: nil)
+        text = message.to_s
+        legacy_noise =
+          text.include?('already initialized constant') ||
+          (text.include?('previous definition of') && text.include?('was here')) ||
+          (text.include?('warning: found ') && text.include?(' in conditional, should be '))
+        return nil if legacy_noise
+        __pxp_legacy_warn(message, category: category)
+      end
+    end
+  end
+end
+
 # --- MKXP compatibility module ---------------------------------------------
 # The embedded runtime binds MKXP as a native module before this preload runs;
 # the guarded Ruby definition keeps standalone preload loads and plain CRuby
