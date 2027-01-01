@@ -1,0 +1,51 @@
+Save and restore callee-saved VFP registers (d8-d15) on ARMv6K hard-float.
+
+AAPCS-VFP requires d8-d15 (64 bytes, 16 32-bit words) to be preserved across
+calls and Fiber coroutine switches when targeting -mfloat-abi=hard.
+Enable .fpu vfpv2 explicitly so GAS accepts vpush/vpop under -march=armv6k.
+
+--- a/coroutine/arm32/Context.S	2024-05-29 03:54:36.000000000 +0000
++++ b/coroutine/arm32/Context.S	2027-01-01 18:14:51.767681056 +0000
+@@ -15,9 +15,17 @@
+ .type PREFIXED_SYMBOL(SYMBOL_PREFIX,coroutine_transfer),%function
+ .syntax unified
+ 
++#if defined(__VFP_FP__) && !defined(__SOFTFP__)
++.fpu vfpv2
++#endif
++
+ PREFIXED_SYMBOL(SYMBOL_PREFIX,coroutine_transfer):
+ 	# Save caller state (8 registers + return address)
+ 	push {r4-r11,lr}
++#if defined(__VFP_FP__) && !defined(__SOFTFP__)
++	# Save callee-saved VFP registers (d8-d15) for hard-float ABI
++	vpush {d8-d15}
++#endif
+ 
+ 	# Save caller stack pointer
+ 	str sp, [r0]
+@@ -25,6 +33,10 @@
+ 	# Restore callee stack pointer
+ 	ldr sp, [r1]
+ 
++#if defined(__VFP_FP__) && !defined(__SOFTFP__)
++	# Restore callee-saved VFP registers (d8-d15)
++	vpop {d8-d15}
++#endif
+ 	# Restore callee state (8 registers program counter)
+ 	pop {r4-r11,pc}
+ 
+--- a/coroutine/arm32/Context.h	2024-05-29 03:54:36.000000000 +0000
++++ b/coroutine/arm32/Context.h	2027-01-01 18:14:51.767681056 +0000
+@@ -18,7 +18,11 @@
+ #define COROUTINE __attribute__((noreturn)) void
+ #define COROUTINE_LIMITED_ADDRESS_SPACE
+ 
++#if defined(__VFP_FP__) && !defined(__SOFTFP__)
++enum {COROUTINE_REGISTERS = 8 + 16};
++#else
+ enum {COROUTINE_REGISTERS = 8};
++#endif
+ 
+ struct coroutine_context
+ {

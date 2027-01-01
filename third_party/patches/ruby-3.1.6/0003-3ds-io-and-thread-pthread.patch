@@ -1,0 +1,28 @@
+Guard DOS setmode(O_BINARY) in io.c and SIGVTALRM setup in thread_pthread.c on 3DS.
+
+newlib defines O_BINARY in <fcntl.h> without providing setmode(), and 3DS
+SDMC/FAT32 performs no CR/LF translation. 3DS also lacks POSIX SIGVTALRM delivery.
+
+--- a/io.c	2024-05-29 03:54:36.000000000 +0000
++++ b/io.c	2027-01-01 18:05:14.670627071 +0000
+@@ -5751,7 +5751,7 @@
+     fptr->mode |= FMODE_BINMODE;
+     fptr->mode &= ~FMODE_TEXTMODE;
+     fptr->writeconv_pre_ecflags &= ~ECONV_NEWLINE_DECORATOR_MASK;
+-#ifdef O_BINARY
++#if defined(O_BINARY) && !defined(__3DS__)
+     if (!fptr->readconv) {
+ 	SET_BINARY_MODE_WITH_SEEK_CUR(fptr);
+     }
+--- a/thread_pthread.c	2024-05-29 03:54:36.000000000 +0000
++++ b/thread_pthread.c	2027-01-01 18:05:14.674627705 +0000
+@@ -659,7 +659,9 @@
+     ruby_thread_set_native(th);
+     fill_thread_id_str(th);
+     native_thread_init(th);
++#ifndef __3DS__
+     posix_signal(SIGVTALRM, null_func);
++#endif
+ }
+ 
+ #ifdef RB_THREAD_T_HAS_NATIVE_ID
