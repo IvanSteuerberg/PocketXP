@@ -780,6 +780,10 @@ GraphicsContext::GraphicsContext(pal::IGraphicsBackend& backend,
       last_tick_ns_(monotonic_ns()) {}
 
 GraphicsContext::~GraphicsContext() {
+    if (overlay_tex_) {
+        backend_.destroy_texture(overlay_tex_);
+        overlay_tex_ = {};
+    }
     for (auto* vp : viewports_) {
         if (vp) vp->ctx_ = nullptr;
     }
@@ -836,53 +840,71 @@ void GraphicsContext::render_scene() {
                                         static_cast<std::int32_t>(height_)};
     backend_.set_viewport(screen_rect);
 
-    struct ViewportBucket {
-        Viewport* vp = nullptr;
-        std::int32_t z = 0;
+    const std::array<float, 4> zero_rgba = {0.0f, 0.0f, 0.0f, 0.0f};
+    std::vector<Drawable::RenderItem> root_items;
+    for (auto* d : drawables_) {
+        if (!d || d->disposed() || d->viewport() != nullptr) continue;
+        d->collect_draw_commands(*this, 0, 0, screen_rect, false, zero_rgba, zero_rgba, root_items);
+    }
+
+    // RGSS1 interleaves viewports and viewport-less drawables in a single Z list
+    // (tie-broken by rank then creation order) so a root Window/Sprite with high z
+    // always renders above lower-z viewports.
+    struct SceneSlot {
+        Viewport* vp = nullptr;           // non-null for a Viewport bucket
+        std::size_t item_index = 0;       // index into root_items when vp == nullptr
+        std::int32_t sort_z = 0;
+        std::uint8_t sort_rank = 1;
         std::uint64_t order = 0;
     };
-    std::vector<ViewportBucket> buckets;
-    buckets.push_back(ViewportBucket{nullptr, 0, 0});
+    std::vector<SceneSlot> slots;
+    slots.reserve(viewports_.size() + root_items.size());
     for (auto* vp : viewports_) {
-        if (vp && !vp->disposed()) {
-            buckets.push_back(ViewportBucket{vp, vp->z(), vp->creation_order_});
+        if (vp && !vp->disposed() && vp->visible() && !vp->flash_hidden()) {
+            slots.push_back(SceneSlot{vp, 0, vp->z(), 1, vp->creation_order_});
         }
     }
-    std::stable_sort(buckets.begin(), buckets.end(),
-                     [](const ViewportBucket& a, const ViewportBucket& b) {
-                         if (a.z != b.z) return a.z < b.z;
+    for (std::size_t i = 0; i < root_items.size(); ++i) {
+        const auto& item = root_items[i];
+        slots.push_back(SceneSlot{nullptr, i, item.sort_z, item.sort_rank, item.order});
+    }
+    std::stable_sort(slots.begin(), slots.end(),
+                     [](const SceneSlot& a, const SceneSlot& b) {
+                         if (a.sort_z != b.sort_z) return a.sort_z < b.sort_z;
+                         if (a.sort_rank != b.sort_rank) return a.sort_rank < b.sort_rank;
                          return a.order < b.order;
                      });
 
-    for (const auto& bucket : buckets) {
-        Viewport* vp = bucket.vp;
-        if (vp && (!vp->visible() || vp->flash_hidden())) {
+    for (const auto& slot : slots) {
+        if (!slot.vp) {
+            const auto& item = root_items[slot.item_index];
+            if (item.use_scissor) {
+                backend_.set_scissor(true, item.clip_rect);
+            } else {
+                backend_.set_scissor(false, screen_rect);
+            }
+            backend_.draw_quad(item.cmd);
             continue;
         }
-        pal::ViewportRect clip = screen_rect;
-        bool use_scissor = false;
-        std::int32_t vp_ox = 0;
-        std::int32_t vp_oy = 0;
-        std::array<float, 4> vp_color = {0.0f, 0.0f, 0.0f, 0.0f};
-        std::array<float, 4> vp_tone = {0.0f, 0.0f, 0.0f, 0.0f};
-        if (vp) {
-            const Rect r = vp->rect();
-            clip = intersect_clips(screen_rect, pal::ViewportRect{r.x, r.y, r.width, r.height});
-            if (clip.width <= 0 || clip.height <= 0) {
-                continue;
-            }
-            use_scissor = true;
-            vp_ox = vp->ox() - r.x;
-            vp_oy = vp->oy() - r.y;
-            vp_color = vp->effective_color();
-            vp_tone = vp->effective_tone();
+
+        Viewport* vp = slot.vp;
+        const Rect r = vp->rect();
+        const pal::ViewportRect clip =
+            intersect_clips(screen_rect, pal::ViewportRect{r.x, r.y, r.width, r.height});
+        if (clip.width <= 0 || clip.height <= 0) {
+            continue;
         }
+        const std::int32_t vp_ox = vp->ox() - r.x;
+        const std::int32_t vp_oy = vp->oy() - r.y;
+        const std::array<float, 4> vp_color = vp->effective_color();
+        const std::array<float, 4> vp_tone = vp->effective_tone();
 
         std::vector<Drawable::RenderItem> items;
         for (auto* d : drawables_) {
             if (!d || d->disposed() || d->viewport() != vp) continue;
-            d->collect_draw_commands(*this, vp_ox, vp_oy, clip, use_scissor, vp_color, vp_tone,
-                                     items);
+            // Viewport#color is applied as a screen-space overlay over the whole
+            // viewport rect below so empty fade viewports also tint properly.
+            d->collect_draw_commands(*this, vp_ox, vp_oy, clip, true, zero_rgba, vp_tone, items);
         }
 
         std::stable_sort(items.begin(), items.end(),
@@ -893,12 +915,42 @@ void GraphicsContext::render_scene() {
                          });
 
         for (const auto& item : items) {
-            if (item.use_scissor) {
-                backend_.set_scissor(true, item.clip_rect);
-            } else {
-                backend_.set_scissor(false, screen_rect);
-            }
+            backend_.set_scissor(true, item.clip_rect);
             backend_.draw_quad(item.cmd);
+        }
+
+        if (vp_color[3] > 0.0f) {
+            if (!overlay_tex_) {
+                constexpr std::uint16_t kWhiteDim = 8;
+                const std::vector<std::uint8_t> white(
+                    static_cast<std::size_t>(kWhiteDim) * kWhiteDim * 4U, 255);
+                pal::BitmapDesc desc;
+                desc.width = kWhiteDim;
+                desc.height = kWhiteDim;
+                desc.format = pal::PixelFormat::RGBA8888;
+                desc.pre_swizzled = false;
+                desc.mutable_cpu = false;
+                overlay_tex_ = backend_.create_texture(desc, white.data(), white.size());
+            }
+            if (overlay_tex_) {
+                pal::SpriteDrawCmd ov;
+                ov.texture = overlay_tex_;
+                ov.src_x = 0.0f;
+                ov.src_y = 0.0f;
+                ov.src_w = 8.0f;
+                ov.src_h = 8.0f;
+                ov.dst_x = static_cast<float>(clip.x);
+                ov.dst_y = static_cast<float>(clip.y);
+                ov.zoom_x = static_cast<float>(clip.width) / 8.0f;
+                ov.zoom_y = static_cast<float>(clip.height) / 8.0f;
+                ov.opacity = clamp_opacity(static_cast<std::int32_t>(std::lround(vp_color[3] * 255.0f)));
+                ov.blend_type = pal::BlendType::Normal;
+                ov.color = {vp_color[0], vp_color[1], vp_color[2], 1.0f};
+                ov.tone = zero_rgba;
+                ov.z = vp->z();
+                backend_.set_scissor(true, clip);
+                backend_.draw_quad(ov);
+            }
         }
     }
     backend_.set_scissor(false, screen_rect);

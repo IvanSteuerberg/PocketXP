@@ -29,9 +29,10 @@ module Warning
 end
 
 # --- MKXP compatibility module ---------------------------------------------
-# The embedded runtime binds MKXP as a native module before this preload runs;
-# the guarded Ruby definition keeps standalone preload loads and plain CRuby
-# hosts working with the same surface.
+# The embedded runtime binds MKXP as a native module and sets $MKXP = true
+# before this preload runs; the guarded Ruby definitions keep standalone
+# preload loads and plain CRuby hosts working with the same surface.
+$MKXP = true if $MKXP.nil?
 module MKXP
   unless const_defined?(:VERSION)
     VERSION = (defined?(System) && System.const_defined?(:VERSION)) ? System::VERSION : 'PocketXP'
