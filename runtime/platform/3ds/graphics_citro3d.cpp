@@ -296,9 +296,11 @@ void GraphicsCitro3DBackend::evict_for_bytes(std::size_t incoming_bytes, bool fo
         if (budget_bytes_ > 0 && metrics_.texture_bytes_used + incoming_bytes > budget_bytes_) {
             return true;
         }
-        const std::size_t lin_free = static_cast<std::size_t>(linearSpaceFree());
-        if (lin_free < incoming_bytes + kLinearHeadroomFloorBytes) {
-            return true;
+        if (!in_frame_) {
+            const std::size_t lin_free = static_cast<std::size_t>(linearSpaceFree());
+            if (lin_free < incoming_bytes + kLinearHeadroomFloorBytes) {
+                return true;
+            }
         }
         return false;
     };
@@ -909,6 +911,9 @@ bool GraphicsCitro3DBackend::set_bottom_hud_rgba(const std::uint8_t* rgba,
     if (!initialized_ || !has_hud_tex_ || !rgba || width == 0 || height == 0 ||
         width > kHudTexPotW || height > kHudTexPotH) {
         return false;
+    }
+    if (!in_frame_) {
+        C3D_FrameSync();
     }
     const std::size_t tex_bytes =
         rgss::pica::calc_texture_bytes(kHudTexPotW, kHudTexPotH, pal::PixelFormat::RGBA5551);
