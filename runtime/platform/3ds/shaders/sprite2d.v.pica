@@ -1,0 +1,32 @@
+; SPDX-License-Identifier: MIT
+; Minimal 2D orthographic sprite vertex shader for PICA200 (PICASO syntax).
+
+.fvec projection[4]
+
+.constf constants(0.0, 1.0, 0.0, 0.0)
+.alias  ones constants.y
+
+.out outpos position
+.out outclr color
+.out outtc0 texcoord0
+.out outtc1 texcoord1
+
+.alias inpos v0
+.alias intex v1
+.alias inclr v2
+
+.entry main
+.proc main
+    mov r0.xyz, inpos.xyz
+    mov r0.w,   ones
+
+    dp4 outpos.x, projection[0], r0
+    dp4 outpos.y, projection[1], r0
+    dp4 outpos.z, projection[2], r0
+    dp4 outpos.w, projection[3], r0
+
+    mov outclr, inclr
+    mov outtc0, intex
+    mov outtc1, intex.zwxy
+    end
+.end
