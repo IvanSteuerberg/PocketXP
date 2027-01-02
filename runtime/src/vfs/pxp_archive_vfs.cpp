@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "lz4_min.hpp"
+#include "lz4_window.hpp"
 #include "vfs_file_io.hpp"
 
 namespace pocketxp {
@@ -47,6 +48,134 @@ std::int16_t read_i16(const std::uint8_t* p) noexcept {
 }
 
 using detail::read_at;
+
+// Release the file lock between refills so the audio thread can also seek.
+struct BufferedInput {
+    static constexpr std::size_t kChunk = 8192;
+    std::FILE* file;
+    std::mutex& mutex;
+    std::uint64_t offset;
+    std::size_t left;
+    std::uint8_t* buffer;
+    std::size_t cursor = 0;
+    std::size_t valid = 0;
+    bool io_error = false;
+
+    bool read(std::uint8_t* dst, std::size_t size) {
+        while (size) {
+            if (cursor == valid) {
+                if (!left) return false;
+                const auto n = std::min(kChunk, left);
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    if (!detail::read_at(file, offset, buffer, n)) {
+                        io_error = true;
+                        return false;
+                    }
+                }
+                offset += n;
+                left -= n;
+                valid = n;
+                cursor = 0;
+            }
+            const auto take = std::min(size, valid - cursor);
+            std::memcpy(dst, buffer + cursor, take);
+            dst += take;
+            cursor += take;
+            size -= take;
+        }
+        return true;
+    }
+};
+
+template<class Operation>
+VfsError with_window(std::FILE* file, std::mutex& mutex, std::uint64_t offset,
+                     std::size_t stored, std::size_t decoded, Operation operation) {
+    std::unique_ptr<std::uint8_t[]> scratch(
+        new (std::nothrow) std::uint8_t[lz4::kWindowSize + BufferedInput::kChunk]);
+    if (!scratch) return VfsError::IoError;
+    BufferedInput input{file, mutex, offset, stored, scratch.get() + lz4::kWindowSize};
+    lz4::WindowReader<BufferedInput> reader(input, stored, decoded, scratch.get());
+    if (operation(reader)) return VfsError::Ok;
+    return input.io_error ? VfsError::IoError : VfsError::CorruptArchive;
+}
+
+// All three sources (memory, raw entries, LZ4 streams) use the same grid
+// checks. Only the header and descriptors need to be copied into this parser.
+template<class Read>
+VfsError parse_texture(Read read, std::size_t size, TexPicaMeta& out) {
+    out = TexPicaMeta{};
+    std::uint8_t data[16]{};
+    if (size < 16 || !read(0, data, 16)) return VfsError::CorruptArchive;
+    TexPicaMeta meta;
+    meta.orig_width = detail::read_le16(data + 0);
+    meta.orig_height = detail::read_le16(data + 2);
+    meta.page_count = detail::read_le16(data + 4);
+    meta.page_cols = detail::read_le16(data + 6);
+    meta.page_rows = detail::read_le16(data + 8);
+    meta.page_stride_x = detail::read_le16(data + 10);
+    meta.page_stride_y = detail::read_le16(data + 12);
+    const std::uint8_t pixel_format = data[14];
+    meta.flags = data[15];
+    if (pixel_format > static_cast<std::uint8_t>(PicaPixelFormat::Rgba8888)) {
+        return VfsError::CorruptArchive;
+    }
+    meta.pixel_format = static_cast<PicaPixelFormat>(pixel_format);
+    if (meta.orig_width == 0 || meta.orig_height == 0 || meta.page_stride_x == 0 ||
+        meta.page_stride_y == 0 || meta.page_stride_x > kMaxPageDimension ||
+        meta.page_stride_y > kMaxPageDimension) {
+        return VfsError::CorruptArchive;
+    }
+    const std::uint32_t expected_cols =
+        (static_cast<std::uint32_t>(meta.orig_width) + meta.page_stride_x - 1u) /
+        meta.page_stride_x;
+    const std::uint32_t expected_rows =
+        (static_cast<std::uint32_t>(meta.orig_height) + meta.page_stride_y - 1u) /
+        meta.page_stride_y;
+    if (meta.page_cols != expected_cols || meta.page_rows != expected_rows ||
+        meta.page_count == 0 ||
+        static_cast<std::uint32_t>(meta.page_count) != expected_cols * expected_rows) {
+        return VfsError::CorruptArchive;
+    }
+
+    std::size_t pos = 16;
+    if (meta.page_count > (size - pos) / 12) return VfsError::CorruptArchive;
+    meta.pages.resize(meta.page_count);
+    for (std::uint16_t i = 0; i < meta.page_count; ++i) {
+        if (size - pos < 12) {
+            return VfsError::CorruptArchive;
+        }
+        if (!read(pos, data, 12)) return VfsError::CorruptArchive;
+        TexPicaPage& page = meta.pages[i];
+        page.page_w_pot = detail::read_le16(data);
+        page.page_h_pot = detail::read_le16(data + 2);
+        page.logical_w = detail::read_le16(data + 4);
+        page.logical_h = detail::read_le16(data + 6);
+        page.byte_size = detail::read_le32(data + 8);
+        pos += 12;
+        if (!is_pow2_page_dim(page.page_w_pot) || !is_pow2_page_dim(page.page_h_pot)) {
+            return VfsError::CorruptArchive;
+        }
+        // Logical size must match this page's cell in the pagination grid.
+        const std::uint32_t col = i % meta.page_cols;
+        const std::uint32_t row = i / meta.page_cols;
+        const std::uint32_t expect_w = std::min<std::uint32_t>(
+            meta.page_stride_x, meta.orig_width - col * meta.page_stride_x);
+        const std::uint32_t expect_h = std::min<std::uint32_t>(
+            meta.page_stride_y, meta.orig_height - row * meta.page_stride_y);
+        if (page.logical_w != expect_w || page.logical_h != expect_h ||
+            page.logical_w > page.page_w_pot || page.logical_h > page.page_h_pot) {
+            return VfsError::CorruptArchive;
+        }
+        if (static_cast<std::size_t>(page.byte_size) > size - pos) {
+            return VfsError::CorruptArchive;
+        }
+        page.payload_offset = pos;
+        pos += page.byte_size;
+    }
+    out = std::move(meta);
+    return VfsError::Ok;
+}
 
 }  // namespace
 
@@ -343,6 +472,16 @@ VfsError PxpArchiveVfs::read_file_into(const std::string& path,
         return VfsError::Ok;
     }
     if (rec->compression == static_cast<std::uint8_t>(VfsCompression::Lz4)) {
+        // Avoid a second large allocation on the fragmented 3DS heap.
+        if (rec->stored_size > 128u * 1024u) {
+            const auto result = with_window(file_, io_mutex_, rec->data_offset,
+                                            rec->stored_size, rec->uncompressed_size,
+                                            [&](auto& reader) {
+                return reader.read_at(0, dst, rec->uncompressed_size) && reader.finish();
+            });
+            if (result == VfsError::Ok) out_size = rec->uncompressed_size;
+            return result;
+        }
         std::unique_ptr<std::uint8_t[]> raw;
         if (rec->stored_size) {
             raw.reset(new (std::nothrow) std::uint8_t[rec->stored_size]);
@@ -437,87 +576,61 @@ VfsError PxpArchiveVfs::read_tex_pica_meta(const std::string& path, TexPicaMeta&
     if (rec->asset_type != static_cast<std::uint8_t>(VfsAssetType::TexPica)) {
         return VfsError::Unsupported;
     }
-    std::vector<std::uint8_t> payload;
-    err = read_record(*rec, payload);
-    if (err != VfsError::Ok) {
-        return err;
+    if (rec->compression == static_cast<std::uint8_t>(VfsCompression::None)) {
+        bool io_error = false;
+        auto read = [&](std::size_t offset, std::uint8_t* dst, std::size_t n) {
+            std::lock_guard<std::mutex> lock(io_mutex_);
+            io_error = !read_at(file_, rec->data_offset + offset, dst, n);
+            return !io_error;
+        };
+        err = parse_texture(read, rec->uncompressed_size, out);
+        return io_error ? VfsError::IoError : err;
     }
-    return parse_tex_pica_meta(payload.data(), payload.size(), out);
+
+    TexPicaMeta meta;
+    err = with_window(file_, io_mutex_, rec->data_offset, rec->stored_size, rec->uncompressed_size,
+                      [&](auto& reader) {
+        auto read = [&](std::size_t offset, std::uint8_t* dst, std::size_t n) {
+            return reader.read_at(offset, dst, n);
+        };
+        return parse_texture(read, rec->uncompressed_size, meta) == VfsError::Ok && reader.finish();
+    });
+    if (err == VfsError::Ok) out = std::move(meta);
+    return err;
 }
 
 VfsError PxpArchiveVfs::parse_tex_pica_meta(const std::uint8_t* data, std::size_t size,
                                              TexPicaMeta& out) {
-    out = TexPicaMeta{};
-    if (!data || size < 16) {
-        return VfsError::CorruptArchive;
-    }
-    TexPicaMeta meta;
-    meta.orig_width = detail::read_le16(data + 0);
-    meta.orig_height = detail::read_le16(data + 2);
-    meta.page_count = detail::read_le16(data + 4);
-    meta.page_cols = detail::read_le16(data + 6);
-    meta.page_rows = detail::read_le16(data + 8);
-    meta.page_stride_x = detail::read_le16(data + 10);
-    meta.page_stride_y = detail::read_le16(data + 12);
-    const std::uint8_t pixel_format = data[14];
-    meta.flags = data[15];
-    if (pixel_format > static_cast<std::uint8_t>(PicaPixelFormat::Rgba8888)) {
-        return VfsError::CorruptArchive;
-    }
-    meta.pixel_format = static_cast<PicaPixelFormat>(pixel_format);
-    if (meta.orig_width == 0 || meta.orig_height == 0 || meta.page_stride_x == 0 ||
-        meta.page_stride_y == 0 || meta.page_stride_x > kMaxPageDimension ||
-        meta.page_stride_y > kMaxPageDimension) {
-        return VfsError::CorruptArchive;
-    }
-    const std::uint32_t expected_cols =
-        (static_cast<std::uint32_t>(meta.orig_width) + meta.page_stride_x - 1u) /
-        meta.page_stride_x;
-    const std::uint32_t expected_rows =
-        (static_cast<std::uint32_t>(meta.orig_height) + meta.page_stride_y - 1u) /
-        meta.page_stride_y;
-    if (meta.page_cols != expected_cols || meta.page_rows != expected_rows ||
-        meta.page_count == 0 ||
-        static_cast<std::uint32_t>(meta.page_count) != expected_cols * expected_rows) {
-        return VfsError::CorruptArchive;
-    }
+    auto read = [data](std::size_t offset, std::uint8_t* dst, std::size_t n) {
+        if (!data) return false;
+        std::memcpy(dst, data + offset, n);
+        return true;
+    };
+    return parse_texture(read, size, out);
+}
 
-    std::size_t pos = 16;
-    if (meta.page_count > (size - pos) / 12) return VfsError::CorruptArchive;
-    meta.pages.resize(meta.page_count);
-    for (std::uint16_t i = 0; i < meta.page_count; ++i) {
-        if (size - pos < 12) {
-            return VfsError::CorruptArchive;
-        }
-        TexPicaPage& page = meta.pages[i];
-        page.page_w_pot = detail::read_le16(data + pos);
-        page.page_h_pot = detail::read_le16(data + pos + 2);
-        page.logical_w = detail::read_le16(data + pos + 4);
-        page.logical_h = detail::read_le16(data + pos + 6);
-        page.byte_size = detail::read_le32(data + pos + 8);
-        pos += 12;
-        if (!is_pow2_page_dim(page.page_w_pot) || !is_pow2_page_dim(page.page_h_pot)) {
-            return VfsError::CorruptArchive;
-        }
-        // Logical size must match this page's cell in the pagination grid.
-        const std::uint32_t col = i % meta.page_cols;
-        const std::uint32_t row = i / meta.page_cols;
-        const std::uint32_t expect_w = std::min<std::uint32_t>(
-            meta.page_stride_x, meta.orig_width - col * meta.page_stride_x);
-        const std::uint32_t expect_h = std::min<std::uint32_t>(
-            meta.page_stride_y, meta.orig_height - row * meta.page_stride_y);
-        if (page.logical_w != expect_w || page.logical_h != expect_h ||
-            page.logical_w > page.page_w_pot || page.logical_h > page.page_h_pot) {
-            return VfsError::CorruptArchive;
-        }
-        if (static_cast<std::size_t>(page.byte_size) > size - pos) {
-            return VfsError::CorruptArchive;
-        }
-        page.payload_offset = pos;
-        pos += page.byte_size;
+VfsError PxpArchiveVfs::read_tex_pica_page(const std::string& path, const TexPicaPage& page,
+                                            std::uint8_t* dst, std::size_t capacity) const {
+    const Record* rec = nullptr;
+    const auto err = resolve(path, rec);
+    if (err != VfsError::Ok || !rec) return err == VfsError::Ok ? VfsError::NotFound : err;
+    if (rec->asset_type != static_cast<std::uint8_t>(VfsAssetType::TexPica) ||
+        !dst || !page.byte_size || page.byte_size > capacity) {
+        return VfsError::Unsupported;
     }
-    out = std::move(meta);
-    return VfsError::Ok;
+    if (page.payload_offset > rec->uncompressed_size ||
+        page.byte_size > rec->uncompressed_size - page.payload_offset) {
+        return VfsError::CorruptArchive;
+    }
+    if (rec->compression == static_cast<std::uint8_t>(VfsCompression::None)) {
+        std::lock_guard<std::mutex> lock(io_mutex_);
+        return read_at(file_, rec->data_offset + page.payload_offset, dst, page.byte_size)
+                   ? VfsError::Ok : VfsError::IoError;
+    }
+    return with_window(file_, io_mutex_, rec->data_offset, rec->stored_size, rec->uncompressed_size,
+                       [&](auto& reader) {
+        return reader.read_at(static_cast<std::size_t>(page.payload_offset), dst, page.byte_size);
+    });
 }
 
 VfsError PxpArchiveVfs::read_aud_adpcm_meta(const std::string& path, AudAdpcmMeta& out) const {

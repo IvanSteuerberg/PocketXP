@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "lz4_min.hpp"
+#include "lz4_window.hpp"
 #include "pocketxp/vfs/composite_vfs.hpp"
 #include "pocketxp/vfs/loose_dir_vfs.hpp"
 #include "pocketxp/vfs/pxp_archive_vfs.hpp"
@@ -474,6 +475,53 @@ void check_lz4_roundtrip(const Bytes& input, const char* label) {
                                           input.size());
     CHECK_MSG(ok, label);
     CHECK_MSG(decoded == input, label);
+}
+
+void test_lz4_window() {
+    struct MemoryInput {
+        const Bytes& src;
+        std::size_t offset = 0;
+        bool read(std::uint8_t* dst, std::size_t n) {
+            if (n > src.size() - offset) return false;
+            std::memcpy(dst, src.data() + offset, n);
+            offset += n;
+            return true;
+        }
+    };
+    Bytes history(lz4::kWindowSize);
+    // A long overlapping match crosses the dictionary wrap, the start of
+    // the requested range and the start of a subsequent range.
+    Bytes input(2 * lz4::kWindowSize + 123);
+    for (std::size_t i = 0; i < input.size(); ++i) input[i] = static_cast<std::uint8_t>(i % 3);
+    Bytes encoded;
+    CHECK(lz4::compress_block(input.data(), input.size(), encoded));
+    MemoryInput source{encoded};
+    lz4::WindowReader<MemoryInput> reader(source, encoded.size(), input.size(), history.data());
+    std::uint8_t dst[24]{};
+    for (const std::size_t pos : {lz4::kWindowSize - 7, 2 * lz4::kWindowSize - 1}) {
+        CHECK(reader.read_at(pos, dst, sizeof(dst)));
+        CHECK(std::memcmp(dst, input.data() + pos, sizeof(dst)) == 0);
+        CHECK(!reader.read_at(pos, dst, 1));
+    }
+    CHECK(!reader.read_at(input.size() - 2, dst, 3));
+    CHECK(!reader.read_at(input.size() - 2, nullptr, 1));
+    CHECK(reader.finish());
+
+    const auto validate = [&](const Bytes& block, std::size_t decoded) {
+        MemoryInput in{block};
+        lz4::WindowReader<MemoryInput> r(in, block.size(), decoded, history.data());
+        return r.finish();
+    };
+    CHECK(validate({}, 0));
+    CHECK(validate({0}, 0));
+    CHECK(!validate({0x10, 'a', 0, 0}, 5));  // zero offset
+    CHECK(!validate({0x10, 'a', 2, 0}, 5));  // before beginning of block
+    CHECK(!validate({0xF0, 255}, 300));      // missing literal extension
+    CHECK(!validate({0x1F, 'a', 1, 0, 255}, 300));
+    CHECK(!validate({0x20, 'a'}, 2));
+    CHECK(!validate({0x10, 'a'}, 2));
+    CHECK(!validate({0x20, 'a', 'b'}, 1));
+    CHECK(!validate({0x10, 'a', 1}, 1));
 }
 
 void test_lz4() {
@@ -1460,6 +1508,52 @@ void test_pxp() {
 // PxpArchiveVfs range reads (read_slice / read_file_into)
 // ---------------------------------------------------------------------------
 
+void test_texture_page_reads() {
+    TempDir tmp("pxppages");
+    // Literal-heavy page 0 exercises many file refills. Page 1 exercises
+    // the match path and is requested before page 0, like a scrolled map.
+    const std::vector<TexPageSpec> pages = {
+        {1024, 128, 1024, 128, pattern_bytes(1024 * 128 * 2, 25)},
+        {512, 128, 400, 128, Bytes(512 * 128 * 2, 0xD5)},
+    };
+    const Bytes payload = build_tex_pica(1424, 128, 2, pages);
+    const auto path = tmp.path / "pages.pxp";
+    write_bytes(path, build_pxp({
+        {"tex/raw", payload, VfsAssetType::TexPica, VfsCompression::None, 0},
+        {"tex/lz4", payload, VfsAssetType::TexPica, VfsCompression::Lz4, 0},
+        {"data/raw", payload, VfsAssetType::Raw, VfsCompression::None, 0},
+    }));
+    PxpArchiveVfs vfs;
+    CHECK(vfs.open(path.string()) == VfsError::Ok);
+    for (const char* key : {"tex/raw", "tex/lz4"}) {
+        TexPicaMeta meta;
+        CHECK(vfs.read_tex_pica_meta(key, meta) == VfsError::Ok);
+        CHECK(meta.pages.size() == 2);
+        if (meta.pages.size() != 2) continue;
+        for (const auto i : {1u, 0u}) {
+            const auto& page = meta.pages[i];
+            Bytes buf(page.byte_size + 1, 0x81);
+            CHECK(vfs.read_tex_pica_page(key, page, buf.data(), page.byte_size - 1) ==
+                  VfsError::Unsupported);
+            CHECK(buf.front() == 0x81);
+            CHECK(vfs.read_tex_pica_page(key, page, buf.data(), buf.size()) == VfsError::Ok);
+            CHECK(buf.back() == 0x81);
+            buf.pop_back();
+            CHECK(buf == pages[i].texels);
+        }
+        Bytes full(payload.size());
+        std::size_t actual = 0;
+        CHECK(vfs.read_file_into(key, full.data(), full.size(), actual) == VfsError::Ok);
+        CHECK(actual == full.size() && full == payload);
+        auto invalid = meta.pages.back();
+        ++invalid.payload_offset;
+        CHECK(vfs.read_tex_pica_page(key, invalid, full.data(), full.size()) ==
+              VfsError::CorruptArchive);
+        CHECK(vfs.read_tex_pica_page("data/raw", meta.pages[0], full.data(), full.size()) ==
+              VfsError::Unsupported);
+    }
+}
+
 void test_pxp_range_reads() {
     TempDir tmp("pxprange");
 
@@ -1747,10 +1841,12 @@ void test_composite() {
 int main() {
     test_path_helpers();
     test_lz4();
+    test_lz4_window();
     test_loose_dir();
     test_rgssad();
     test_pxp();
     test_pxp_range_reads();
+    test_texture_page_reads();
     test_composite();
 
     if (g_failures > 0) {
