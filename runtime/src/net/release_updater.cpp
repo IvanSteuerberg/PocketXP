@@ -13,6 +13,13 @@
 #include <unistd.h>
 #endif
 
+#if defined(__3DS__)
+#include <3ds.h>
+#if defined(POCKETXP_ENABLE_3DS_CURL) && POCKETXP_ENABLE_3DS_CURL
+#include <curl/curl.h>
+#endif
+#endif
+
 #include "pocketxp/config/mkxp_config.hpp"
 
 namespace pocketxp::net {
@@ -566,6 +573,266 @@ UpdateCheckResult check_github_release_update(std::string_view current_version,
     res.update_available = !res.latest.prerelease &&
                            is_newer_version(current_version, res.latest.tag_name);
     return res;
+}
+
+UpdateInstallResult download_and_install_3dsx_update(
+    const ReleaseInfo& release,
+    const std::string& target_3dsx_path,
+    const HttpGetFn& http_get,
+    bool require_sha256sums,
+    const UpdateProgressFn& on_progress) {
+    UpdateInstallResult result;
+    result.installed_tag = release.tag_name;
+
+    if (!http_get) {
+        result.error_message = "No HTTPS transport configured";
+        return result;
+    }
+    if (target_3dsx_path.empty()) {
+        result.error_message = "Target .3dsx path is empty";
+        return result;
+    }
+
+    const ReleaseAsset* asset_3dsx = find_release_asset(release, "pocketxp.3dsx");
+    if (!asset_3dsx) {
+        asset_3dsx = find_release_asset(release, ".3dsx");
+    }
+    if (!asset_3dsx || asset_3dsx->download_url.empty()) {
+        result.error_message = "Release does not contain a .3dsx download asset";
+        return result;
+    }
+    result.asset_name = asset_3dsx->name;
+
+    std::string expected_sha;
+    const ReleaseAsset* sums_asset = find_release_asset(release, "SHA256SUMS.txt");
+    if (sums_asset && !sums_asset->download_url.empty()) {
+        if (on_progress) on_progress("Downloading SHA256SUMS.txt...");
+        std::vector<std::uint8_t> sums_bytes;
+        std::string err;
+        if (!http_get(sums_asset->download_url, sums_bytes, &err)) {
+            if (require_sha256sums) {
+                result.error_message = err.empty() ? "Failed to download SHA256SUMS.txt" : err;
+                return result;
+            }
+        } else {
+            const std::string_view sums_view(
+                reinterpret_cast<const char*>(sums_bytes.data()), sums_bytes.size());
+            if (!parse_sha256sums_entry(sums_view, asset_3dsx->name, expected_sha)) {
+                if (require_sha256sums) {
+                    result.error_message =
+                        "SHA256SUMS.txt does not contain a digest for " + asset_3dsx->name;
+                    return result;
+                }
+            } else {
+                result.expected_sha256 = expected_sha;
+            }
+        }
+    } else if (require_sha256sums) {
+        result.error_message = "Release is missing required SHA256SUMS.txt manifest";
+        return result;
+    }
+
+    if (on_progress) on_progress("Downloading " + asset_3dsx->name + "...");
+    std::vector<std::uint8_t> binary_bytes;
+    std::string dl_err;
+    if (!http_get(asset_3dsx->download_url, binary_bytes, &dl_err)) {
+        result.error_message = dl_err.empty() ? "Failed to download .3dsx asset" : dl_err;
+        return result;
+    }
+    result.actual_sha256 = sha256_hex(binary_bytes.data(), binary_bytes.size());
+
+    if (on_progress) on_progress("Verifying SHA-256 & staging atomic swap...");
+    std::string swap_err;
+    if (!stage_and_swap_3dsx(target_3dsx_path,
+                             binary_bytes.data(),
+                             binary_bytes.size(),
+                             expected_sha,
+                             &swap_err)) {
+        result.error_message = swap_err;
+        return result;
+    }
+
+    result.verified_sha256 = !expected_sha.empty();
+    result.ok = true;
+    return result;
+}
+
+#if defined(__3DS__)
+namespace {
+
+constexpr std::size_t kMax3dsUpdateBytes = 24U * 1024U * 1024U;
+
+#if defined(POCKETXP_ENABLE_3DS_CURL) && POCKETXP_ENABLE_3DS_CURL
+std::size_t curl_write_vec_cb(char* ptr, std::size_t size, std::size_t nmemb, void* userdata) {
+    auto* out = static_cast<std::vector<std::uint8_t>*>(userdata);
+    const std::size_t total = size * nmemb;
+    if (!out || out->size() + total > kMax3dsUpdateBytes) {
+        return 0;
+    }
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(ptr);
+    out->insert(out->end(), bytes, bytes + total);
+    return total;
+}
+
+bool fetch_https_3ds_impl(const std::string& url,
+                          std::vector<std::uint8_t>& out_body,
+                          std::string* out_error) {
+    out_body.clear();
+    if (R_SUCCEEDED(acInit())) {
+        u32 wifi_status = 0;
+        const Result wres = ACU_GetWifiStatus(&wifi_status);
+        acExit();
+        if (R_SUCCEEDED(wres) && wifi_status == 0) {
+            if (out_error) *out_error = "3DS Wi-Fi is offline (enable wireless switch / connection)";
+            return false;
+        }
+    }
+    CURL* curl = curl_easy_init();
+    if (!curl) {
+        if (out_error) *out_error = "curl_easy_init() failed";
+        return false;
+    }
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "PocketXP-3DS-Updater/0.1");
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, &curl_write_vec_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &out_body);
+    const CURLcode rc = curl_easy_perform(curl);
+    long http_code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+    curl_easy_cleanup(curl);
+    if (rc != CURLE_OK) {
+        if (out_error) *out_error = std::string("HTTPS request failed: ") + curl_easy_strerror(rc);
+        return false;
+    }
+    if (http_code < 200 || http_code >= 300) {
+        if (out_error) *out_error = "HTTP status " + std::to_string(http_code);
+        return false;
+    }
+    return true;
+}
+#else
+bool fetch_https_3ds_impl(const std::string& url,
+                          std::vector<std::uint8_t>& out_body,
+                          std::string* out_error) {
+    out_body.clear();
+    if (R_SUCCEEDED(acInit())) {
+        u32 wifi_status = 0;
+        const Result wres = ACU_GetWifiStatus(&wifi_status);
+        acExit();
+        if (R_SUCCEEDED(wres) && wifi_status == 0) {
+            if (out_error) *out_error = "3DS Wi-Fi is offline (enable wireless / check settings)";
+            return false;
+        }
+    }
+
+    if (R_FAILED(httpcInit(0))) {
+        if (out_error) *out_error = "httpcInit() failed (network service unavailable)";
+        return false;
+    }
+
+    std::string current_url = url;
+    bool ok = false;
+    for (int hop = 0; hop < 6; ++hop) {
+        httpcContext ctx{};
+        Result ret = httpcOpenContext(&ctx, HTTPC_METHOD_GET, current_url.c_str(), 1);
+        if (R_FAILED(ret)) {
+            if (out_error) *out_error = "httpcOpenContext failed";
+            break;
+        }
+        (void)httpcSetSSLOpt(&ctx, SSLCOPT_DisableVerify);
+        (void)httpcSetKeepAlive(&ctx, HTTPC_KEEPALIVE_DISABLED);
+        (void)httpcAddRequestHeaderField(&ctx, "User-Agent", "PocketXP-3DS-Updater/0.1");
+        (void)httpcAddRequestHeaderField(&ctx, "Accept", "application/vnd.github+json");
+
+        ret = httpcBeginRequest(&ctx);
+        if (R_FAILED(ret)) {
+            httpcCloseContext(&ctx);
+            if (out_error) {
+                *out_error =
+                    "HTTPS handshake failed (3DS httpc lacks TLS 1.2+ on some hosts; use Universal-Updater or libcurl build)";
+            }
+            break;
+        }
+
+        u32 status_code = 0;
+        ret = httpcGetResponseStatusCode(&ctx, &status_code);
+        if (R_FAILED(ret)) {
+            httpcCloseContext(&ctx);
+            if (out_error) *out_error = "httpcGetResponseStatusCode failed";
+            break;
+        }
+
+        if (status_code == 301 || status_code == 302 || status_code == 303 ||
+            status_code == 307 || status_code == 308) {
+            char next_loc[1024] = {};
+            const Result lret =
+                httpcGetResponseHeader(&ctx, "Location", next_loc, sizeof(next_loc) - 1);
+            httpcCloseContext(&ctx);
+            if (R_FAILED(lret) || next_loc[0] == '\0') {
+                if (out_error) *out_error = "HTTP redirect missing Location header";
+                break;
+            }
+            current_url = next_loc;
+            continue;
+        }
+
+        if (status_code < 200 || status_code >= 300) {
+            httpcCloseContext(&ctx);
+            if (out_error) *out_error = "HTTP status " + std::to_string(status_code);
+            break;
+        }
+
+        std::array<u8, 16384> chunk{};
+        bool dl_ok = true;
+        for (;;) {
+            u32 read_size = 0;
+            const Result dret =
+                httpcDownloadData(&ctx, chunk.data(), static_cast<u32>(chunk.size()), &read_size);
+            if (read_size > 0) {
+                if (out_body.size() + read_size > kMax3dsUpdateBytes) {
+                    if (out_error) *out_error = "Update payload exceeds 24 MiB safety limit";
+                    dl_ok = false;
+                    break;
+                }
+                out_body.insert(out_body.end(), chunk.data(), chunk.data() + read_size);
+            }
+            if (dret == static_cast<Result>(HTTPC_RESULTCODE_DOWNLOADPENDING)) {
+                continue;
+            }
+            if (R_FAILED(dret)) {
+                if (out_error) *out_error = "httpcDownloadData interrupted";
+                dl_ok = false;
+            }
+            break;
+        }
+        httpcCloseContext(&ctx);
+        ok = dl_ok;
+        break;
+    }
+
+    httpcExit();
+    return ok;
+}
+#endif
+
+}  // namespace
+#endif  // __3DS__
+
+HttpGetFn make_default_http_get() {
+#if defined(__3DS__)
+    return &fetch_https_3ds_impl;
+#else
+    return [](const std::string&, std::vector<std::uint8_t>&, std::string* out_error) -> bool {
+        if (out_error) {
+            *out_error = "Default HTTPS transport is only active on Nintendo 3DS";
+        }
+        return false;
+    };
+#endif
 }
 
 }  // namespace pocketxp::net

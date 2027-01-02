@@ -194,6 +194,117 @@ void test_unistore_manifest_valid() {
 #endif
 }
 
+void test_e2e_mock_check_verify_and_install_flow() {
+    using namespace pocketxp::net;
+    std::error_code ec;
+    const fs::path tmp_dir = fs::temp_directory_path(ec) / "pocketxp_updater_e2e_test";
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+
+    const fs::path live_3dsx = tmp_dir / "pocketxp.3dsx";
+    const std::string old_bin = "3DSX_OLD_0_1_0";
+    {
+        std::ofstream ofs(live_3dsx, std::ios::binary);
+        ofs.write(old_bin.data(), static_cast<std::streamsize>(old_bin.size()));
+    }
+
+    const std::string new_bin = "3DSX_NEW_0_2_0_VERIFIED_PAYLOAD";
+    const std::string new_sha = sha256_hex(new_bin);
+    const std::string sums_txt = new_sha + "  pocketxp.3dsx\n";
+    const std::string rel_json = R"JSON({
+      "tag_name": "v0.2.0",
+      "html_url": "https://github.com/IvanSteuerberg/PocketXP/releases/tag/v0.2.0",
+      "prerelease": false,
+      "assets": [
+        {
+          "name": "pocketxp.3dsx",
+          "size": 31,
+          "browser_download_url": "https://mock.local/pocketxp.3dsx"
+        },
+        {
+          "name": "SHA256SUMS.txt",
+          "size": 80,
+          "browser_download_url": "https://mock.local/SHA256SUMS.txt"
+        }
+      ]
+    })JSON";
+
+    // 1. Offline / transport failure returns structured error cleanly.
+    const HttpGetFn offline_http = [](const std::string&,
+                                      std::vector<std::uint8_t>&,
+                                      std::string* out_err) -> bool {
+        if (out_err) *out_err = "Wi-Fi offline";
+        return false;
+    };
+    const auto offline_check = check_github_release_update("0.1.0", offline_http);
+    check(!offline_check.ok && offline_check.error_message == "Wi-Fi offline",
+          "offline error surfaced cleanly");
+
+    // 2. Full check -> SHA256SUMS.txt download -> verify -> atomic .3dsx swap!
+    bool tamper_payload = false;
+    const HttpGetFn mock_http = [&](const std::string& url,
+                                    std::vector<std::uint8_t>& out_body,
+                                    std::string* out_err) -> bool {
+        if (url == kDefaultLatestReleaseApiUrl) {
+            out_body.assign(rel_json.begin(), rel_json.end());
+            return true;
+        }
+        if (url == "https://mock.local/SHA256SUMS.txt") {
+            out_body.assign(sums_txt.begin(), sums_txt.end());
+            return true;
+        }
+        if (url == "https://mock.local/pocketxp.3dsx") {
+            const std::string payload = tamper_payload ? "3DSX_TAMPERED_DATA" : new_bin;
+            out_body.assign(payload.begin(), payload.end());
+            return true;
+        }
+        if (out_err) *out_err = "404 Not Found: " + url;
+        return false;
+    };
+
+    const auto chk = check_github_release_update("0.1.0", mock_http);
+    check(chk.ok && chk.update_available && chk.latest.tag_name == "v0.2.0",
+          "mock E2E detects v0.2.0 update");
+
+    // 2a. Tampered binary is rejected before touching live .3dsx.
+    tamper_payload = true;
+    const auto bad_install = download_and_install_3dsx_update(
+        chk.latest, live_3dsx.string(), mock_http, true);
+    check(!bad_install.ok && !bad_install.error_message.empty(),
+          "tampered download rejected");
+    check(verify_file_sha256(live_3dsx.string(), sha256_hex(old_bin)),
+          "live .3dsx untouched after tampered update");
+
+    // 2b. Missing SHA256SUMS.txt rejected when require_sha256sums=true.
+    ReleaseInfo no_sums = chk.latest;
+    no_sums.assets.pop_back();
+    tamper_payload = false;
+    const auto missing_sums = download_and_install_3dsx_update(
+        no_sums, live_3dsx.string(), mock_http, true);
+    check(!missing_sums.ok, "missing SHA256SUMS.txt rejected when required");
+
+    // 2c. Clean verified install succeeds and swaps atomically.
+    std::vector<std::string> stages;
+    const auto good_install = download_and_install_3dsx_update(
+        chk.latest, live_3dsx.string(), mock_http, true,
+        [&](std::string_view st) { stages.emplace_back(st); });
+    check(good_install.ok && good_install.verified_sha256,
+          "verified E2E install succeeded");
+    check(good_install.installed_tag == "v0.2.0" && good_install.actual_sha256 == new_sha,
+          "installed tag and digest recorded");
+    check(stages.size() == 3, "progress callback invoked for sums, download, and swap");
+    check(verify_file_sha256(live_3dsx.string(), new_sha),
+          "swapped live .3dsx matches new SHA-256");
+    check(!fs::exists(live_3dsx.string() + ".new"), "no leftover .new");
+    check(!fs::exists(live_3dsx.string() + ".prev"), "no leftover .prev");
+
+    // 3. Default host transport returns graceful offline error.
+    const auto def_chk = check_github_release_update("0.1.0", make_default_http_get());
+    check(!def_chk.ok && !def_chk.error_message.empty(), "default host transport fails gracefully");
+
+    fs::remove_all(tmp_dir, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -202,6 +313,7 @@ int main() {
     test_github_release_json_and_mock_check();
     test_atomic_3dsx_stage_and_swap();
     test_unistore_manifest_valid();
+    test_e2e_mock_check_verify_and_install_flow();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "Release updater tests FAILED with %d failure(s)\n", g_failures);

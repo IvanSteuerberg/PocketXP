@@ -29,6 +29,7 @@
 #include "pocketxp/core/frame_timing.hpp"
 #include "pocketxp/core/hud_companion.hpp"
 #include "pocketxp/input/control_profile.hpp"
+#include "pocketxp/net/release_updater.hpp"
 #include "pocketxp/ruby/engine.hpp"
 #include "pocketxp/vfs/save_backup_manager.hpp"
 #include "sprite2d_embedded.h"
@@ -50,6 +51,7 @@ constexpr const char* kLogPath = "sdmc:/pocketxp_3ds.log";
 constexpr const char* kAutorunPath = "sdmc:/pocketxp_3ds_autorun";
 constexpr const char* kDefaultScreenshotPath = "sdmc:/pocketxp_3ds_frame.png";
 constexpr const char* kBaseDir = "sdmc:/3ds/pocketxp";
+constexpr const char* kDefault3dsxPath = "sdmc:/3ds/pocketxp/pocketxp.3dsx";
 constexpr const char* kConfigIniPath = "sdmc:/3ds/pocketxp/config.ini";
 constexpr const char* kControlsIniPath = "sdmc:/3ds/pocketxp/controls.ini";
 constexpr const char* kBootPxpPath = "sdmc:/3ds/pocketxp/boot.pxp";
@@ -422,11 +424,126 @@ void run_save_backup_manager(const std::string& game_label, const std::string& s
     }
 }
 
+void run_update_checker(const std::string& target_3dsx_path, DeviceLogger& logger) {
+    using namespace pocketxp::net;
+    std::printf("\x1b[2J\x1b[H");
+    std::printf("==============================================\n");
+    std::printf("  POCKETXP WI-FI RELEASE UPDATER\n");
+    std::printf("==============================================\n\n");
+    std::printf("  Current version : v%s\n", pocketxp::kVersionString);
+    std::printf("  Target binary   : %s\n\n", target_3dsx_path.c_str());
+    std::printf("  Checking GitHub Releases...\n");
+    gfxFlushBuffers();
+    gfxSwapBuffers();
+    gspWaitForVBlank();
+
+    const HttpGetFn transport = make_default_http_get();
+    const UpdateCheckResult chk =
+        check_github_release_update(pocketxp::kVersionString, transport);
+
+    if (!chk.ok) {
+        logger.logf("[updater] check failed: %s", chk.error_message.c_str());
+        std::printf("\n  [!] Update check failed:\n      %s\n\n", chk.error_message.c_str());
+        std::printf("  Tip: You can also update over Wi-Fi via\n");
+        std::printf("  Universal-Updater (pocketxp.unistore).\n\n");
+        std::printf("  Press B to return.\n");
+        while (aptMainLoop()) {
+            hidScanInput();
+            if (hidKeysDown() & (KEY_B | KEY_START)) break;
+            gfxFlushBuffers();
+            gfxSwapBuffers();
+            gspWaitForVBlank();
+        }
+        return;
+    }
+
+    logger.logf("[updater] current=v%s latest=%s update_available=%d",
+                pocketxp::kVersionString,
+                chk.latest.tag_name.c_str(),
+                chk.update_available ? 1 : 0);
+
+    std::printf("  Latest release  : %s\n\n", chk.latest.tag_name.c_str());
+    if (!chk.update_available) {
+        std::printf("  PocketXP is already up to date!\n\n");
+        std::printf("  Press B to return.\n");
+        while (aptMainLoop()) {
+            hidScanInput();
+            if (hidKeysDown() & (KEY_B | KEY_START)) break;
+            gfxFlushBuffers();
+            gfxSwapBuffers();
+            gspWaitForVBlank();
+        }
+        return;
+    }
+
+    const ReleaseAsset* asset_3dsx = find_release_asset(chk.latest, "pocketxp.3dsx");
+    if (!asset_3dsx) asset_3dsx = find_release_asset(chk.latest, ".3dsx");
+    if (asset_3dsx) {
+        std::printf("  Asset           : %s (%.2f MiB)\n",
+                    asset_3dsx->name.c_str(),
+                    static_cast<double>(asset_3dsx->size_bytes) / (1024.0 * 1024.0));
+    }
+    std::printf("  Integrity check : SHA256SUMS.txt + atomic swap\n\n");
+    std::printf("  [A] Download & Install Update\n");
+    std::printf("  [B] Cancel\n");
+
+    while (aptMainLoop()) {
+        hidScanInput();
+        const u32 kd = hidKeysDown();
+        if (kd & (KEY_B | KEY_START)) {
+            return;
+        }
+        if (kd & KEY_A) {
+            break;
+        }
+        gfxFlushBuffers();
+        gfxSwapBuffers();
+        gspWaitForVBlank();
+    }
+
+    std::printf("\n");
+    const UpdateInstallResult inst = download_and_install_3dsx_update(
+        chk.latest,
+        target_3dsx_path,
+        transport,
+        true,
+        [](std::string_view stage) {
+            std::printf("  > %.*s\n", static_cast<int>(stage.size()), stage.data());
+            gfxFlushBuffers();
+            gfxSwapBuffers();
+            gspWaitForVBlank();
+        });
+
+    if (inst.ok) {
+        logger.logf("[updater] installed tag=%s sha256=%s target=%s",
+                    inst.installed_tag.c_str(),
+                    inst.actual_sha256.c_str(),
+                    target_3dsx_path.c_str());
+        std::printf("\n  [OK] Updated to %s!\n", inst.installed_tag.c_str());
+        std::printf("  SHA-256 verified (%s...)\n", inst.actual_sha256.substr(0, 16).c_str());
+        std::printf("  Restart PocketXP to run the new version.\n");
+    } else {
+        logger.logf("[updater] install failed: %s", inst.error_message.c_str());
+        std::printf("\n  [!] Update failed:\n      %s\n", inst.error_message.c_str());
+        std::printf("  Existing binary was left untouched.\n");
+    }
+    std::printf("\n  Press B to return.\n");
+    while (aptMainLoop()) {
+        hidScanInput();
+        if (hidKeysDown() & (KEY_B | KEY_START)) break;
+        gfxFlushBuffers();
+        gfxSwapBuffers();
+        gspWaitForVBlank();
+    }
+}
+
 std::string run_game_picker(const std::vector<GameEntry>& entries,
                             const char* model_name,
                             unsigned long long linear_free_bytes,
                             bool has_dspfirm,
-                            pocketxp::input::ControlProfile& global_controls) {
+                            pocketxp::input::ControlProfile& global_controls,
+                            const std::string& target_3dsx_path,
+                            DeviceLogger& logger) {
     consoleInit(GFX_TOP, nullptr);
     std::size_t selected = 0;
     bool dirty = true;
@@ -446,6 +563,10 @@ std::string run_game_picker(const std::vector<GameEntry>& entries,
             status_banner = std::string("Controls: ") +
                             pocketxp::input::control_preset_label(global_controls.preset) +
                             (ok ? " (saved)" : " (save failed)");
+            dirty = true;
+        }
+        if (k_down & KEY_Y) {
+            run_update_checker(target_3dsx_path, logger);
             dirty = true;
         }
         if (!entries.empty()) {
@@ -477,8 +598,8 @@ std::string run_game_picker(const std::vector<GameEntry>& entries,
                         pocketxp::kMilestone,
                         model_name,
                         linear_mib);
-            std::printf("  A: Launch   X: Backups   START: Exit\n");
-            std::printf("  L: Controls [%s]\n",
+            std::printf("  A: Launch   X: Backups   Y: Updates\n");
+            std::printf("  L: Controls [%s]   START: Exit\n",
                         pocketxp::input::control_preset_label(global_controls.preset));
             std::printf("==============================================\n");
             if (!has_dspfirm) {
@@ -1301,7 +1422,12 @@ int main(int argc, char* argv[]) {
         const auto games = scan_games_dir(kGamesDir);
         const bool has_dspfirm = file_exists(kDspFirmPath);
         logger.logf("dspfirm=%d path=%s", has_dspfirm ? 1 : 0, kDspFirmPath);
-        chosen_game = run_game_picker(games, model_name, boot_lin_free, has_dspfirm, global_controls);
+        std::string target_3dsx_path = kDefault3dsxPath;
+        if (argc > 0 && argv && argv[0] && lower_ext(argv[0]) == ".3dsx") {
+            target_3dsx_path = argv[0];
+        }
+        chosen_game = run_game_picker(games, model_name, boot_lin_free, has_dspfirm,
+                                      global_controls, target_3dsx_path, logger);
         if (chosen_game.empty()) {
             logger.logf("picker cancelled by user");
             gfxExit();

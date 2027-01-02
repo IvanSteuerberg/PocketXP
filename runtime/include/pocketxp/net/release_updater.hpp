@@ -93,10 +93,36 @@ bool stage_and_swap_3dsx(const std::string& target_3dsx_path,
                          std::string_view expected_sha256_hex = {},
                          std::string* out_error = nullptr);
 
+struct UpdateInstallResult {
+    bool ok = false;
+    bool verified_sha256 = false;
+    std::string installed_tag;
+    std::string asset_name;
+    std::string expected_sha256;
+    std::string actual_sha256;
+    std::string error_message;
+};
+
+using UpdateProgressFn = std::function<void(std::string_view stage)>;
+
 // Checks GitHub Releases via the provided HTTPS transport and reports whether a newer
 // stable release is available compared to `current_version`.
 UpdateCheckResult check_github_release_update(std::string_view current_version,
                                               const HttpGetFn& http_get,
                                               const std::string& api_url = kDefaultLatestReleaseApiUrl);
+
+// Downloads the release's `.3dsx` asset (and `SHA256SUMS.txt`), verifies SHA-256 integrity,
+// and atomically stages + swaps `<target_3dsx_path>.new` -> `<target_3dsx_path>`.
+UpdateInstallResult download_and_install_3dsx_update(
+    const ReleaseInfo& release,
+    const std::string& target_3dsx_path,
+    const HttpGetFn& http_get,
+    bool require_sha256sums = true,
+    const UpdateProgressFn& on_progress = nullptr);
+
+// Returns the platform default HTTPS GET transport:
+// - Nintendo 3DS: optional libcurl (POCKETXP_ENABLE_3DS_CURL) or built-in libctru httpc.
+// - Host: explicit offline stub (inject a mock HttpGetFn for deterministic host tests).
+HttpGetFn make_default_http_get();
 
 }  // namespace pocketxp::net
