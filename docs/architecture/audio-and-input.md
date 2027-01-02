@@ -4,7 +4,7 @@ title: Audio and Input Specification
 description: Core 2 ndsp DSP-ADPCM/Tremor audio streaming, unified SE LRU cache, archive audio temp-file safety, 3DS HID mapping, bottom HUD 2x turbo deck, touch-to-mouse, and swkbd integration.
 tags: [audio, ndsp, adpcm, input, touch, mouse, 3ds]
 status: active
-generated: { by: "antigravity/pocketxp-architect", at: "2027-01-02T12:05:00Z" }
+generated: { by: "antigravity/pocketxp-architect", at: "2027-01-02T12:35:00Z" }
 sources:
   - id: hardware-3ds
     resource: ./hardware-3ds.md
@@ -64,12 +64,15 @@ When archive-backed raw `.wav`/`.ogg` assets cannot be streamed by real path, `E
 * Maps 3DS physical controls (D-Pad, Circle Pad, A/B/X/Y, L/R, ZL/ZR, C-Stick, Start/Select) to RGSS1 logical buttons (`UP`/`DOWN`/`LEFT`/`RIGHT`, `A`/`B`/`C`, `X`/`Y`/`Z`, `L`/`R`, `F5`–`F9`) via user-editable profiles.
 * Implements extended `mkxp-z` checks (`Input.pressex?`, `triggerex?`, `repeatex?`, `release?`, `releaseex?`, `time?`, `timeex?`) mapping both SDL scancode symbols and Windows Virtual-Key codes. See [RGSS1 and Compatibility Contract](../specs/rgss1-compatibility.md).
 
-## Bottom Touchscreen (`320×240`) as Virtual Mouse
-The bottom screen acts as a unified pointer device feeding **both** modern `mkxp-z` (`Input.mouse_x`, `Input.mouse_y`, `pressex?(0x01)`) and legacy `Win32API` shims (`GetCursorPos`, `ScreenToClient`, `GetAsyncKeyState(0x01)`):
+## Bottom Touchscreen (`320×240`), Companion / Watch HUD & Persistent Preferences
+The bottom screen acts as a unified pointer device feeding **both** modern `mkxp-z` (`Input.mouse_x`, `Input.mouse_y`, `pressex?(0x01)`) and legacy `Win32API` shims (`GetCursorPos`, `ScreenToClient`, `GetAsyncKeyState(0x01)`), while also powering PocketXP's built-in system HUD and optional custom `PocketXP::BottomScreen` canvases:
 
 * **Absolute mode:** Maps touch coordinates `(tx, ty)` in `320×240` directly to virtual game coordinates `(0..game_w, 0..game_h)` (e.g., `512×384` or `640×480`).
 * **Relative touchpad mode:** Dragging moves a software cursor overlay; tapping triggers left-click, with optional hardware button bindings for right-click (`0x02`).
-* **Bottom HUD 6-Button Control Deck:** The expanded bottom-screen deck provides six touch buttons: scaling (`FIT/FULL`), filtering (`SMOOTH/SHARP`), 2x turbo frame-skip (`1X/2X`, amber highlight when active), touch mode (`T:ABS/T:REL`), HUD collapse (`HIDE`), and clean exit (`EXIT`). Hardware hotkeys mirror them: `SELECT` toggles HUD expansion, `L+R+SELECT` toggles scaling, `L+R+Y` toggles 2x turbo, and `L+R+START` requests clean exit. The autorun config file also accepts `turbo=1` to start in 2x mode. `Input3dsBackend::set_touch_blocked_rect` masks HUD touches so button taps do not leak into the game's virtual pointer.
+* **System HUD Tab (`[SYS]`) & 6-Button Control Deck:** Displays live EMA-smoothed FPS/ms, FCRAM/linear/VRAM memory, texture LRU, `ndsp` audio/`dspfirm.cdc` status, brief `AUTOSAVED` emerald badges, and six bottom buttons (`FIT/FULL`, `SMOOTH/SHARP`, `1X/2X` turbo frame-skip, `T:ABS/T:REL`, `HIDE`/`APP`, `EXIT`). Hardware hotkeys mirror them: `L+R+SELECT` toggles scaling, `L+R+Y` toggles 2x turbo, and `L+R+START` requests clean exit.
+* **Companion / Watch HUD Tab (`[WATCH]`):** Accessible via the header tab toggle (`[SYS]` / `[WATCH]`), rendering a live 3DS system clock (`HH:MM:SS` + `YYYY-MM-DD`), session timer (`HH:MM:SS`), real 3DS battery level and charging state via `PTMU` (`ptmuInit` / `PTMU_GetBatteryLevel` / `PTMU_GetBatteryChargeState`, gracefully falling back to `BAT N/A` if unavailable), an `AUTO` interval selector cycling `OFF` / `5M` / `10M` / `15M`, a `SAVE NOW` trigger, and quick touch shortcut buttons (`MENU (X)` and `QUICK F5` via one-frame `IInputBackend::inject_button_pulse`, plus `FULL`/`FIT`, `2X`/`1X`, `SMOOTH`/`SHARP`, `SYS`, `HIDE`/`APP`, `EXIT`).
+* **`SELECT` Override & Touch Masking:** `Input3ds::set_touch_blocked_rect` masks active HUD regions (and the full `320×240` surface on `[WATCH]` or while a custom `PocketXP::BottomScreen` owns the screen) so bottom-screen UI taps do not leak into the game's virtual mouse pointer. When a game or drop-in plugin attaches a custom `PocketXP::BottomScreen` canvas, pressing `SELECT` ALWAYS toggles between that custom canvas and PocketXP's built-in system HUD (suppressing `BottomScreen` touch delivery while the system HUD is visible).
+* **Persistent Preferences (`sdmc:/3ds/pocketxp/config.ini`):** Runtime HUD toggles (`stretch`, `smooth`, `turbo`, `touch_mode`, `hud_expanded`, `autosave_minutes`, and opt-in `plugins_enabled`) are persisted atomically via `.tmp` staging to `sdmc:/3ds/pocketxp/config.ini` and restored on boot; explicit keys in `sdmc:/pocketxp_3ds_autorun` continue to override `config.ini` for automated QA runs.
 
 ## Deterministic Host Testing CLI
 The desktop host runner (`pocketxp`) supports scriptable headless QA without a windowing server:
