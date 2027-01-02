@@ -202,6 +202,28 @@ public:
     void set_wave_speed(float v) noexcept { wave_speed_ = v; }
     void set_wave_phase(float v) noexcept { wave_phase_ = v; }
 
+    Bitmap* pattern() const noexcept { return pattern_; }
+    void set_pattern(Bitmap* bmp) noexcept { pattern_ = bmp; }
+
+    std::uint8_t pattern_opacity() const noexcept { return pattern_opacity_; }
+    void set_pattern_opacity(std::int32_t o) noexcept;
+
+    pal::BlendType pattern_blend_type() const noexcept { return pattern_blend_type_; }
+    void set_pattern_blend_type(pal::BlendType b) noexcept { pattern_blend_type_ = b; }
+
+    std::int32_t pattern_scroll_x() const noexcept { return pattern_scroll_x_; }
+    std::int32_t pattern_scroll_y() const noexcept { return pattern_scroll_y_; }
+    void set_pattern_scroll_x(std::int32_t v) noexcept { pattern_scroll_x_ = v; }
+    void set_pattern_scroll_y(std::int32_t v) noexcept { pattern_scroll_y_ = v; }
+
+    float pattern_zoom_x() const noexcept { return pattern_zoom_x_; }
+    float pattern_zoom_y() const noexcept { return pattern_zoom_y_; }
+    void set_pattern_zoom_x(float v) noexcept { pattern_zoom_x_ = v; }
+    void set_pattern_zoom_y(float v) noexcept { pattern_zoom_y_ = v; }
+
+    bool pattern_tile() const noexcept { return pattern_tile_; }
+    void set_pattern_tile(bool v) noexcept { pattern_tile_ = v; }
+
     void flash(const Color* c, std::int32_t duration) noexcept { flash_.trigger(c, duration); }
     void flash(const Color& c, std::int32_t duration) noexcept { flash_.trigger(&c, duration); }
     void update() override;
@@ -237,6 +259,14 @@ private:
     float wave_length_ = 180.0f;
     float wave_speed_ = 360.0f;
     float wave_phase_ = 0.0f;
+    Bitmap* pattern_ = nullptr;
+    std::uint8_t pattern_opacity_ = 255;
+    pal::BlendType pattern_blend_type_ = pal::BlendType::Normal;
+    std::int32_t pattern_scroll_x_ = 0;
+    std::int32_t pattern_scroll_y_ = 0;
+    float pattern_zoom_x_ = 1.0f;
+    float pattern_zoom_y_ = 1.0f;
+    bool pattern_tile_ = true;
 };
 
 class Plane : public Drawable {
@@ -304,6 +334,9 @@ public:
     Table* priorities() const noexcept { return priorities_; }
     void set_priorities(Table* t) noexcept { priorities_ = t; }
 
+    Table* flash_data() const noexcept { return flash_data_; }
+    void set_flash_data(Table* t) noexcept { flash_data_ = t; }
+
     Bitmap* tileset() const noexcept { return tileset_; }
     void set_tileset(Bitmap* bmp) noexcept { tileset_ = bmp; }
 
@@ -320,6 +353,7 @@ public:
     void set_oy(std::int32_t v) noexcept { oy_ = v; }
 
     std::uint32_t autotile_frame() const noexcept { return autotile_frame_; }
+    std::uint32_t flash_frame() const noexcept { return flash_frame_; }
 
     void update() override;
 
@@ -335,12 +369,14 @@ public:
 private:
     Table* map_data_ = nullptr;
     Table* priorities_ = nullptr;
+    Table* flash_data_ = nullptr;
     Bitmap* tileset_ = nullptr;
     std::array<Bitmap*, kAutotileCount> autotiles_{};
     std::int32_t ox_ = 0;
     std::int32_t oy_ = 0;
     std::uint32_t anim_ticks_ = 0;
     std::uint32_t autotile_frame_ = 0;
+    std::uint32_t flash_frame_ = 0;
 };
 
 class Window : public Drawable {
@@ -467,6 +503,9 @@ public:
     void unregister_drawable(Drawable* d) noexcept;
     void register_viewport(Viewport* vp);
     void unregister_viewport(Viewport* vp) noexcept;
+
+    // Lazily creates and returns a reusable 8x8 opaque white texture for solid overlays.
+    pal::TextureHandle solid_white_texture();
 
 private:
     pal::IGraphicsBackend& backend_;
