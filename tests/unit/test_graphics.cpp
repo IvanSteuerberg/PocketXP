@@ -1335,6 +1335,73 @@ void test_tilemap_flash_and_sprite_pattern() {
     sp.dispose();
 }
 
+void test_turbo_mode_frame_skip() {
+    platform::host::GraphicsHeadlessBackend backend;
+    CHECK(backend.init(64, 64));
+    backend.set_clear_color(0, 0, 0, 255);
+    GraphicsContext gfx(backend, 64, 64);
+
+    // Baseline: turbo disabled renders every frame.
+    CHECK(!gfx.turbo_mode());
+    for (int i = 0; i < 6; ++i) {
+        gfx.update();
+    }
+    CHECK(gfx.frame_count() == 6);
+    CHECK(gfx.rendered_frame_count() == 6);
+
+    // Arm Sprite#flash and a Tilemap before enabling turbo mode.
+    Bitmap red_bmp(16, 16, &backend);
+    red_bmp.fill_rect(0, 0, 16, 16, Color(255, 0, 0, 255));
+    Sprite sp(&gfx);
+    sp.set_bitmap(&red_bmp);
+    sp.set_x(0);
+    sp.set_y(0);
+    sp.flash(Color(255, 255, 255, 255), 6);
+
+    Tilemap tm(&gfx);
+    CHECK(tm.flash_frame() == 0);
+
+    // Turbo enabled: 6 updates advance game logic 6 ticks but skip odd frames.
+    gfx.set_turbo_mode(true);
+    CHECK(gfx.turbo_mode());
+    for (int i = 0; i < 6; ++i) {
+        gfx.update();
+    }
+    CHECK(gfx.frame_count() == 12);
+    CHECK(gfx.rendered_frame_count() == 9);
+    CHECK(tm.flash_frame() == 6);
+
+    // Sprite flash must have stepped through all 6 ticks too (expired -> pure red).
+    backend.begin_frame();
+    gfx.render_scene();
+    backend.end_frame();
+    auto flash_done = gfx.snap_to_bitmap();
+    CHECK(flash_done != nullptr);
+    if (flash_done) {
+        CHECK(near_color(flash_done->get_pixel(8, 8), 255, 0, 0, 255, 2));
+    }
+
+    // Frozen display and transitions never skip frames under turbo mode.
+    gfx.freeze();
+    const std::uint64_t rendered_after_freeze = gfx.rendered_frame_count();
+    gfx.update();  // frame_count 12 -> 13 (odd), but frozen must still render/present
+    CHECK(gfx.frame_count() == 13);
+    CHECK(gfx.is_frozen());
+    CHECK(gfx.rendered_frame_count() == rendered_after_freeze + 1);
+
+    gfx.transition(4, nullptr, 30);
+    for (int i = 0; i < 4; ++i) {
+        gfx.update();
+    }
+    CHECK(!gfx.is_frozen());
+    CHECK(!gfx.is_transitioning());
+    CHECK(gfx.frame_count() == 17);
+    CHECK(gfx.rendered_frame_count() == rendered_after_freeze + 5);
+
+    sp.dispose();
+    tm.dispose();
+}
+
 }  // namespace
 
 int main() {
@@ -1348,6 +1415,7 @@ int main() {
     test_tex_pica_release_and_eviction_reload();
     test_rgss1_graphics_audit();
     test_tilemap_flash_and_sprite_pattern();
+    test_turbo_mode_frame_skip();
 
     if (g_failures > 0) {
         std::cerr << "GRAPHICS TESTS FAILED: " << g_failures << " assertion(s) failed\n";

@@ -208,6 +208,7 @@ struct AutorunConfig {
     bool hud_expanded = true;
     bool stretch_top_screen = false;
     bool smooth_scaling = true;
+    bool turbo_mode = false;
 };
 
 AutorunConfig load_autorun_config() {
@@ -238,6 +239,8 @@ AutorunConfig load_autorun_config() {
             cfg.stretch_top_screen = (val == "1" || lower_ascii(val) == "true");
         } else if (key == "smooth" && !val.empty()) {
             cfg.smooth_scaling = (val != "0" && lower_ascii(val) != "false");
+        } else if (key == "turbo" && !val.empty()) {
+            cfg.turbo_mode = (val != "0" && lower_ascii(val) != "false");
         }
     }
     std::fclose(fp);
@@ -430,6 +433,7 @@ struct HudSnapshot {
     bool stream_playing = false;
     bool stretch_top = false;
     bool smooth_scaling = true;
+    bool turbo_mode = false;
     pocketxp::pal::TouchMouseMode touch_mode = pocketxp::pal::TouchMouseMode::Absolute;
     bool expanded = true;
 };
@@ -444,11 +448,13 @@ struct HudButtonRect {
     }
 };
 
-constexpr HudButtonRect kBtnScale{6, 194, 70, 40};
-constexpr HudButtonRect kBtnFilter{81, 194, 70, 40};
-constexpr HudButtonRect kBtnTouch{156, 194, 70, 40};
-constexpr HudButtonRect kBtnHide{231, 194, 40, 40};
-constexpr HudButtonRect kBtnExit{276, 194, 38, 40};
+// Six evenly spaced 48x40 buttons across the 320px bottom screen (6px margins, 4px gaps).
+constexpr HudButtonRect kBtnScale{6, 194, 48, 40};
+constexpr HudButtonRect kBtnFilter{58, 194, 48, 40};
+constexpr HudButtonRect kBtnTurbo{110, 194, 48, 40};
+constexpr HudButtonRect kBtnTouch{162, 194, 48, 40};
+constexpr HudButtonRect kBtnHide{214, 194, 48, 40};
+constexpr HudButtonRect kBtnExit{266, 194, 48, 40};
 constexpr int kHudDeckMinY = 192;
 
 class BottomHudRenderer {
@@ -488,8 +494,9 @@ public:
             fill_rect(0, 216, kW, 24, c_hdr);
             fill_rect(0, 216, kW, 2, c_cyan);
             char bar[64];
-            std::snprintf(bar, sizeof(bar), "FPS %.1f  LIN %.1fM  SEL:HUD",
-                          s.fps, static_cast<double>(s.linear_free) / (1024.0 * 1024.0));
+            std::snprintf(bar, sizeof(bar), "FPS %.1f  LIN %.1fM  %s",
+                          s.fps, static_cast<double>(s.linear_free) / (1024.0 * 1024.0),
+                          s.turbo_mode ? "2X  SEL:HUD" : "SEL:HUD");
             draw_text(10, 224, bar, 1, c_white);
             return;
         }
@@ -562,21 +569,26 @@ public:
         // Card 4: Mode & shortcuts.
         draw_box(6, 142, 308, 44, c_card, c_border);
         char mode_line[64];
-        std::snprintf(mode_line, sizeof(mode_line), "%s | %s | %s | %ux%u",
+        std::snprintf(mode_line, sizeof(mode_line), "%s | %s | %s | %s | %ux%u",
                       s.stretch_top ? "FULL" : "FIT",
                       s.smooth_scaling ? "SMOOTH" : "SHARP",
                       s.touch_mode == pocketxp::pal::TouchMouseMode::Absolute ? "ABS" : "REL",
+                      s.turbo_mode ? "2X" : "1X",
                       static_cast<unsigned int>(s.virtual_w),
                       static_cast<unsigned int>(s.virtual_h));
-        draw_text(12, 150, mode_line, 1, c_cyan);
+        draw_text(12, 150, mode_line, 1, s.turbo_mode ? c_amber : c_cyan);
         char frm_line[64];
-        std::snprintf(frm_line, sizeof(frm_line), "F:%llu  L+R+SEL:SCALE  L+R+STA:EXIT",
+        std::snprintf(frm_line, sizeof(frm_line), "F:%llu L+R+SEL:SCL L+R+Y:2X L+R+STA:X",
                       static_cast<unsigned long long>(s.frame_index));
         draw_text(12, 168, frm_line, 1, c_dim);
 
         // Bottom control deck buttons.
         draw_button(kBtnScale, s.stretch_top ? "FULL" : "FIT", c_btn_bg, c_btn_border, c_white);
         draw_button(kBtnFilter, s.smooth_scaling ? "SMOOTH" : "SHARP", c_btn_bg, c_btn_border, c_white);
+        draw_button(kBtnTurbo, s.turbo_mode ? "2X" : "1X",
+                    s.turbo_mode ? c_amber : c_btn_bg,
+                    s.turbo_mode ? c_cyan : c_btn_border,
+                    s.turbo_mode ? c_bg : c_white);
         draw_button(kBtnTouch,
                     s.touch_mode == pocketxp::pal::TouchMouseMode::Absolute ? "T:ABS" : "T:REL",
                     c_btn_bg, c_btn_border, c_white);
@@ -760,13 +772,14 @@ int main(int argc, char* argv[]) {
     const AutorunConfig autorun = load_autorun_config();
     std::string chosen_game;
     if (autorun.enabled) {
-        logger.logf("autorun=1 max_frames=%llu game=%s screenshot=%s hud=%d stretch=%d smooth=%d",
+        logger.logf("autorun=1 max_frames=%llu game=%s screenshot=%s hud=%d stretch=%d smooth=%d turbo=%d",
                     static_cast<unsigned long long>(autorun.max_frames),
                     autorun.game_path.c_str(),
                     autorun.screenshot_path.c_str(),
                     autorun.hud_expanded ? 1 : 0,
                     autorun.stretch_top_screen ? 1 : 0,
-                    autorun.smooth_scaling ? 1 : 0);
+                    autorun.smooth_scaling ? 1 : 0,
+                    autorun.turbo_mode ? 1 : 0);
         if (file_exists(autorun.game_path.c_str())) {
             chosen_game = autorun.game_path;
         } else if (file_exists(kBootPxpPath)) {
@@ -825,6 +838,15 @@ int main(int argc, char* argv[]) {
     gfx.set_smooth_scaling(autorun.enabled ? autorun.smooth_scaling : true);
 
     pocketxp::ruby::EngineRuntime* engine_ptr = nullptr;
+    bool turbo_mode = autorun.enabled ? autorun.turbo_mode : false;
+    auto apply_turbo_mode = [&](bool enabled) {
+        turbo_mode = enabled;
+        if (engine_ptr && engine_ptr->is_initialized()) {
+            engine_ptr->graphics_context().set_turbo_mode(turbo_mode);
+        }
+        logger.logf("[hud] turbo=%d", turbo_mode ? 1 : 0);
+        hud_dirty = true;
+    };
     auto push_hud = [&](std::uint64_t frame_idx) {
         const auto m = gfx.metrics();
         HudSnapshot snap;
@@ -853,6 +875,7 @@ int main(int argc, char* argv[]) {
         snap.stream_playing = audio.any_stream_playing();
         snap.stretch_top = gfx.stretch_top_screen();
         snap.smooth_scaling = gfx.smooth_scaling();
+        snap.turbo_mode = turbo_mode;
         snap.touch_mode = input.touch_mouse_mode();
         snap.expanded = hud_expanded;
         hud_renderer.render(snap);
@@ -953,6 +976,9 @@ int main(int argc, char* argv[]) {
             logger.logf("hotkey SELECT -> hud=%s", hud_expanded ? "expanded" : "collapsed");
             hud_dirty = true;
         }
+        if ((held & KEY_L) && (held & KEY_R) && (down & KEY_Y)) {
+            apply_turbo_mode(!turbo_mode);
+        }
 
         // Bottom-screen control deck touch hit-testing.
         if (hud_expanded && (down & KEY_TOUCH)) {
@@ -968,6 +994,8 @@ int main(int argc, char* argv[]) {
                 gfx.set_smooth_scaling(!gfx.smooth_scaling());
                 logger.logf("hud_btn -> filter=%s", gfx.smooth_scaling() ? "Smooth" : "Sharp");
                 hud_dirty = true;
+            } else if (kBtnTurbo.contains(tx, ty)) {
+                apply_turbo_mode(!turbo_mode);
             } else if (kBtnTouch.contains(tx, ty)) {
                 const auto next_mode =
                     (input.touch_mouse_mode() == pocketxp::pal::TouchMouseMode::Absolute)
@@ -1035,6 +1063,10 @@ int main(int argc, char* argv[]) {
     }
 
     input.set_touch_blocked_rect(hud_expanded, 0, kHudDeckMinY, 320, 240 - kHudDeckMinY);
+    if (turbo_mode) {
+        engine.graphics_context().set_turbo_mode(true);
+        logger.logf("[hud] turbo=1");
+    }
     logger.logf("init_ok title='%s' vres=%ux%u tex_budget=%.2fM audio_hw=%d audio_core=%d se_budget=%.2fM",
                 engine.window_title().c_str(),
                 static_cast<unsigned int>(engine.graphics_context().width()),

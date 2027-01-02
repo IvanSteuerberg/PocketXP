@@ -477,6 +477,14 @@ public:
     std::uint64_t frame_count() const noexcept { return frame_count_; }
     void set_frame_count(std::uint64_t fc) noexcept { frame_count_ = fc; }
 
+    // Counts frames that actually ran begin_frame/render/end_frame/present in update().
+    std::uint64_t rendered_frame_count() const noexcept { return rendered_frame_count_; }
+
+    // 2x turbo mode: advances game logic/timers every VSync while skipping PICA200
+    // rendering on odd frames (except while frozen or mid-transition).
+    void set_turbo_mode(bool enabled) noexcept { turbo_mode_ = enabled; }
+    bool turbo_mode() const noexcept { return turbo_mode_; }
+
     double delta() const noexcept { return delta_; }
     double average_frame_rate() const noexcept { return average_frame_rate_; }
     void frame_reset() noexcept;
@@ -524,6 +532,8 @@ private:
     std::uint32_t height_ = 480;
     std::uint32_t frame_rate_ = 60;
     std::uint64_t frame_count_ = 0;
+    std::uint64_t rendered_frame_count_ = 0;
+    bool turbo_mode_ = false;
     double delta_ = 0.0;
     double average_frame_rate_ = 0.0;
     std::uint64_t last_tick_ns_ = 0;
