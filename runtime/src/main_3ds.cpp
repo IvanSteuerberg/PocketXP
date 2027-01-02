@@ -23,6 +23,7 @@
 #include "3ds/audio_ndsp.hpp"
 #include "3ds/graphics_citro3d.hpp"
 #include "3ds/input_3ds.hpp"
+#include "pocketxp/core/frame_timing.hpp"
 #include "pocketxp/ruby/engine.hpp"
 #include "sprite2d_embedded.h"
 
@@ -46,6 +47,7 @@ constexpr const char* kBaseDir = "sdmc:/3ds/pocketxp";
 constexpr const char* kBootPxpPath = "sdmc:/3ds/pocketxp/boot.pxp";
 constexpr const char* kGamesDir = "sdmc:/3ds/pocketxp/games";
 constexpr const char* kSavesDir = "sdmc:/3ds/pocketxp/saves";
+constexpr const char* kDspFirmPath = "sdmc:/3ds/dspfirm.cdc";
 
 class DeviceLogger {
 public:
@@ -280,7 +282,8 @@ std::vector<GameEntry> scan_games_dir(const char* dir_path) {
 
 std::string run_game_picker(const std::vector<GameEntry>& entries,
                             const char* model_name,
-                            unsigned long long linear_free_bytes) {
+                            unsigned long long linear_free_bytes,
+                            bool has_dspfirm) {
     consoleInit(GFX_TOP, nullptr);
     std::size_t selected = 0;
     bool dirty = true;
@@ -316,13 +319,18 @@ std::string run_game_picker(const std::vector<GameEntry>& entries,
                         model_name,
                         linear_mib);
             std::printf("  D-Pad: Select   A: Launch   START: Exit\n");
-            std::printf("==============================================\n\n");
+            std::printf("==============================================\n");
+            if (!has_dspfirm) {
+                std::printf("  [!] Audio OFF: missing %s\n", kDspFirmPath);
+                std::printf("      Dump DSP firmware to enable 3DS sound.\n");
+            }
+            std::printf("\n");
             if (entries.empty()) {
                 std::printf("No games found in:\n  %s\n\n", kGamesDir);
                 std::printf("Copy a .pxp archive or game folder there,\n");
                 std::printf("or place a default archive at:\n  %s\n", kBootPxpPath);
             } else {
-                const std::size_t max_rows = 16;
+                const std::size_t max_rows = has_dspfirm ? 16 : 14;
                 const std::size_t start = (selected >= max_rows) ? (selected - max_rows + 1) : 0;
                 const std::size_t end = std::min(entries.size(), start + max_rows);
                 for (std::size_t i = start; i < end; ++i) {
@@ -494,9 +502,10 @@ public:
             fill_rect(0, 216, kW, 24, c_hdr);
             fill_rect(0, 216, kW, 2, c_cyan);
             char bar[64];
-            std::snprintf(bar, sizeof(bar), "FPS %.1f  LIN %.1fM  %s",
+            std::snprintf(bar, sizeof(bar), "FPS %.1f  LIN %.1fM  %s%s",
                           s.fps, static_cast<double>(s.linear_free) / (1024.0 * 1024.0),
-                          s.turbo_mode ? "2X  SEL:HUD" : "SEL:HUD");
+                          s.audio_ready ? "" : "NO DSP  ",
+                          s.turbo_mode ? "2X SEL:HUD" : "SEL:HUD");
             draw_text(10, 224, bar, 1, c_white);
             return;
         }
@@ -558,12 +567,15 @@ public:
         draw_text(12, 100, tex_line, 1, c_white);
 
         char aud_line[64];
-        std::snprintf(aud_line, sizeof(aud_line), "AUD %s C%d  SE:%uK(%u)  STR:%s",
-                      s.audio_ready ? "OK" : "OFF",
-                      s.audio_core,
-                      static_cast<unsigned int>(s.se_cache_used / 1024U),
-                      static_cast<unsigned int>(s.se_active),
-                      s.stream_playing ? "ON" : "-");
+        if (s.audio_ready) {
+            std::snprintf(aud_line, sizeof(aud_line), "AUD OK C%d  SE:%uK(%u)  STR:%s",
+                          s.audio_core,
+                          static_cast<unsigned int>(s.se_cache_used / 1024U),
+                          static_cast<unsigned int>(s.se_active),
+                          s.stream_playing ? "ON" : "-");
+        } else {
+            std::snprintf(aud_line, sizeof(aud_line), "AUD OFF (NO DSPFIRM) /3DS/DSPFIRM.CDC");
+        }
         draw_text(12, 118, aud_line, 1, s.audio_ready ? c_green : c_amber);
 
         // Card 4: Mode & shortcuts.
@@ -657,6 +669,74 @@ private:
     }
 
     std::vector<std::uint8_t> pixels_;
+};
+
+struct AptLifecycleContext {
+    pocketxp::platform3ds::AudioNdsp* audio = nullptr;
+    pocketxp::ruby::EngineRuntime** engine_ptr = nullptr;
+    pocketxp::core::FrameTimingSmoother* frame_smoother = nullptr;
+    DeviceLogger* logger = nullptr;
+    bool* hud_dirty = nullptr;
+};
+
+void on_apt_hook(APT_HookType hook, void* param) {
+    auto* ctx = static_cast<AptLifecycleContext*>(param);
+    if (!ctx) return;
+    switch (hook) {
+        case APTHOOK_ONSUSPEND:
+        case APTHOOK_ONSLEEP:
+            if (ctx->logger) {
+                ctx->logger->logf("[apt] %s -> pausing audio",
+                                  hook == APTHOOK_ONSLEEP ? "ONSLEEP" : "ONSUSPEND");
+            }
+            if (ctx->audio) {
+                ctx->audio->pause_all();
+            }
+            break;
+        case APTHOOK_ONRESTORE:
+        case APTHOOK_ONWAKEUP:
+            if (ctx->logger) {
+                ctx->logger->logf("[apt] %s -> resuming audio & resetting frame clock",
+                                  hook == APTHOOK_ONWAKEUP ? "ONWAKEUP" : "ONRESTORE");
+            }
+            if (ctx->audio) {
+                ctx->audio->resume_all();
+            }
+            if (ctx->engine_ptr && *ctx->engine_ptr && (*ctx->engine_ptr)->is_initialized()) {
+                (*ctx->engine_ptr)->graphics_context().frame_reset();
+            }
+            if (ctx->frame_smoother) {
+                ctx->frame_smoother->reset_clock(osGetTime());
+            }
+            if (ctx->hud_dirty) {
+                *ctx->hud_dirty = true;
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+class AptHookGuard {
+public:
+    explicit AptHookGuard(AptLifecycleContext& ctx) : active_(true) {
+        aptHook(&cookie_, &on_apt_hook, &ctx);
+    }
+    ~AptHookGuard() { unhook(); }
+
+    AptHookGuard(const AptHookGuard&) = delete;
+    AptHookGuard& operator=(const AptHookGuard&) = delete;
+
+    void unhook() noexcept {
+        if (active_) {
+            aptUnhook(&cookie_);
+            active_ = false;
+        }
+    }
+
+private:
+    aptHookCookie cookie_{};
+    bool active_ = false;
 };
 
 #endif  // POCKETXP_HAS_RUBY
@@ -803,7 +883,9 @@ int main(int argc, char* argv[]) {
         chosen_game = kBootPxpPath;
     } else {
         const auto games = scan_games_dir(kGamesDir);
-        chosen_game = run_game_picker(games, model_name, boot_lin_free);
+        const bool has_dspfirm = file_exists(kDspFirmPath);
+        logger.logf("dspfirm=%d path=%s", has_dspfirm ? 1 : 0, kDspFirmPath);
+        chosen_game = run_game_picker(games, model_name, boot_lin_free, has_dspfirm);
         if (chosen_game.empty()) {
             logger.logf("picker cancelled by user");
             gfxExit();
@@ -829,15 +911,22 @@ int main(int argc, char* argv[]) {
     bool hud_dirty = true;
     bool user_exit_requested = false;
     u32 prev_held = 0;
-    u64 last_frame_tick_ms = osGetTime();
-    double smoothed_fps = 0.0;
-    double last_frame_ms = 0.0;
+    pocketxp::core::FrameTimingSmoother frame_smoother;
+    frame_smoother.reset_clock(osGetTime());
     BottomHudRenderer hud_renderer;
 
     gfx.set_stretch_top_screen(autorun.enabled ? autorun.stretch_top_screen : false);
     gfx.set_smooth_scaling(autorun.enabled ? autorun.smooth_scaling : true);
 
     pocketxp::ruby::EngineRuntime* engine_ptr = nullptr;
+    AptLifecycleContext apt_ctx{};
+    apt_ctx.audio = &audio;
+    apt_ctx.engine_ptr = &engine_ptr;
+    apt_ctx.frame_smoother = &frame_smoother;
+    apt_ctx.logger = &logger;
+    apt_ctx.hud_dirty = &hud_dirty;
+    AptHookGuard apt_guard(apt_ctx);
+
     bool turbo_mode = autorun.enabled ? autorun.turbo_mode : false;
     auto apply_turbo_mode = [&](bool enabled) {
         turbo_mode = enabled;
@@ -853,8 +942,8 @@ int main(int argc, char* argv[]) {
         snap.model_short = model_short;
         snap.game_slug = game_slug;
         snap.frame_index = frame_idx;
-        snap.fps = smoothed_fps;
-        snap.frame_ms = last_frame_ms;
+        snap.fps = frame_smoother.fps();
+        snap.frame_ms = frame_smoother.smoothed_frame_ms();
         snap.draw_calls = m.draw_calls;
         if (engine_ptr && engine_ptr->is_initialized()) {
             snap.virtual_w = engine_ptr->graphics_context().width();
@@ -899,8 +988,8 @@ int main(int argc, char* argv[]) {
                     "aud=%d c=%d se=%luK(%u) str=%d",
                     tag,
                     static_cast<unsigned long long>(frame_idx),
-                    smoothed_fps,
-                    last_frame_ms,
+                    frame_smoother.fps(),
+                    frame_smoother.smoothed_frame_ms(),
                     static_cast<unsigned int>(m.draw_calls),
                     lin_free,
                     static_cast<double>(lin_free) / (1024.0 * 1024.0),
@@ -935,12 +1024,11 @@ int main(int argc, char* argv[]) {
     };
     opts.on_frame = [&](std::uint64_t frame_idx) {
         const u64 now_ms = osGetTime();
-        if (frame_idx > 0 && now_ms > last_frame_tick_ms) {
-            last_frame_ms = static_cast<double>(now_ms - last_frame_tick_ms);
-            const double inst_fps = 1000.0 / last_frame_ms;
-            smoothed_fps = (smoothed_fps <= 0.0) ? inst_fps : (smoothed_fps * 0.85 + inst_fps * 0.15);
+        if (frame_idx > 0) {
+            frame_smoother.record_tick_ms(now_ms);
+        } else {
+            frame_smoother.reset_clock(now_ms);
         }
-        last_frame_tick_ms = now_ms;
 
         if (!aptMainLoop()) {
             user_exit_requested = true;
@@ -1124,6 +1212,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    apt_guard.unhook();
     engine.shutdown();
     engine_ptr = nullptr;
 
@@ -1131,7 +1220,7 @@ int main(int argc, char* argv[]) {
         logger.logf("=== POCKETXP_3DS_LIVE_DONE ok=%d frames=%llu fps=%.2f linear_free=%llu heap_used=%lu vram_free=%llu tex_count=%u tex_used=%lu ===",
                     run.ok ? 1 : 0,
                     static_cast<unsigned long long>(final_frames),
-                    smoothed_fps,
+                    frame_smoother.fps(),
                     final_lin,
                     static_cast<unsigned long>(final_heap),
                     final_vram,
