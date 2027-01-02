@@ -959,10 +959,8 @@ VALUE streaming_load_data(VALUE, VALUE path) {
 
 constexpr std::size_t kStreamTextureBytes = 256u * 1024u;
 
-// The returned buffer owns the entire PXP block, including its descriptors.
-// Aliasing shared_ptrs can expose any single page without copying its texels.
-std::shared_ptr<std::uint8_t> read_texture_block(const vfs::PxpArchiveVfs& pxp,
-                                                 const std::string& path, std::size_t size) {
+// Single pages can be read directly into linear RAM on the 3DS.
+std::shared_ptr<std::uint8_t> allocate_texture_scratch(std::size_t size) {
     std::shared_ptr<std::uint8_t> bytes;
 #ifdef __3DS__
     if (size >= kStreamTextureBytes &&
@@ -976,10 +974,6 @@ std::shared_ptr<std::uint8_t> read_texture_block(const vfs::PxpArchiveVfs& pxp,
         auto* ptr = static_cast<std::uint8_t*>(std::malloc(size));
         if (!ptr) return {};
         bytes.reset(ptr, std::free);
-    }
-    std::size_t actual = 0;
-    if (pxp.read_file_into(path, bytes.get(), size, actual) != vfs::VfsError::Ok || actual != size) {
-        return {};
     }
     return bytes;
 }
@@ -1995,10 +1989,24 @@ bool EngineRuntime::load_tex_pica_bitmap(const std::string& resolved_path,
     if (!pxp || st.asset_type != vfs::VfsAssetType::TexPica || st.size < 16) return false;
 
     const auto size = static_cast<std::size_t>(st.size);
-    auto block = read_texture_block(*pxp, resolved_path, size);
+    // Every single-page PICA texture occupies 16 + 12 bytes of metadata
+    // followed by a power-of-two payload of at most 4 MiB. Keep the one-read
+    // upload path for that case, and avoid inflating entire large grids.
+    constexpr std::size_t kSingleHeader = 16 + 12;
+    const auto texels = size > kSingleHeader ? size - kSingleHeader : 0;
+    const bool single_candidate = texels && texels <= 4u * 1024u * 1024u &&
+                                  (texels & (texels - 1)) == 0;
+    std::shared_ptr<std::uint8_t> block;
     vfs::TexPicaMeta meta;
-    if (!block || vfs::PxpArchiveVfs::parse_tex_pica_meta(block.get(), size, meta) !=
-                      vfs::VfsError::Ok) {
+    if (size < kStreamTextureBytes || single_candidate) {
+        block = allocate_texture_scratch(size);
+        std::size_t actual = 0;
+        if (!block || pxp->read_file_into(resolved_path, block.get(), size, actual) !=
+                          vfs::VfsError::Ok || actual != size ||
+            vfs::PxpArchiveVfs::parse_tex_pica_meta(block.get(), size, meta) != vfs::VfsError::Ok) {
+            return false;
+        }
+    } else if (pxp->read_tex_pica_meta(resolved_path, meta) != vfs::VfsError::Ok) {
         return false;
     }
     const pal::TexPicaHeader hdr{meta.orig_width, meta.orig_height, meta.page_count,
@@ -2029,16 +2037,21 @@ bool EngineRuntime::load_tex_pica_bitmap(const std::string& resolved_path,
     // a large persistent copy on the Ruby heap. Reload on CPU access/eviction.
     using PageData = rgss::Bitmap::PackedPageData;
     std::weak_ptr<const vfs::PxpArchiveVfs> archive = pxp;
-    auto loader = [archive, resolved_path, size, pages = std::move(meta.pages),
+    auto loader = [archive, resolved_path, pages = std::move(meta.pages),
                    initial = std::weak_ptr<std::uint8_t>(block)](std::size_t index) -> PageData {
         auto source = archive.lock();
         if (!source || index >= pages.size()) return {};
-        auto bytes = initial.lock();
-        if (!bytes) bytes = read_texture_block(*source, resolved_path, size);
-        if (!bytes) return {};
         const auto& page = pages[index];
-        return {std::shared_ptr<const std::uint8_t>(bytes, bytes.get() + page.payload_offset),
-                page.byte_size};
+        if (auto bytes = initial.lock()) {
+            return {std::shared_ptr<const std::uint8_t>(bytes, bytes.get() + page.payload_offset),
+                    page.byte_size};
+        }
+        auto bytes = allocate_texture_scratch(page.byte_size);
+        if (!bytes || source->read_tex_pica_page(resolved_path, page, bytes.get(), page.byte_size) !=
+                          vfs::VfsError::Ok) {
+            return {};
+        }
+        return {std::move(bytes), page.byte_size};
     };
     out_bmp = rgss::Bitmap::from_tex_pica(hdr, descs, {}, &graphics_, std::move(loader));
     // Upload a single page from the still-live scratch block. Multi-page

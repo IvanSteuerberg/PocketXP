@@ -79,9 +79,7 @@ void write_synthetic_wav(const fs::path& path, std::uint32_t sample_rate = 22050
     ofs.write(reinterpret_cast<const char*>(wav.data()), static_cast<std::streamsize>(wav.size()));
 }
 
-void write_synthetic_tileset(const fs::path& path) {
-    const std::uint32_t w = 256;
-    const std::uint32_t h = 1024;  // 1 MiB RGBA8 exercises streamed TEX_PICA.
+void write_synthetic_tileset(const fs::path& path, std::uint32_t w, std::uint32_t h) {
     std::vector<std::uint8_t> rgba(w * h * 4, 255);
     for (std::uint32_t y = 0; y < h; ++y) {
         for (std::uint32_t x = 0; x < w; ++x) {
@@ -701,6 +699,22 @@ void run_game_e2e(pocketxp::ruby::CRubyVm& vm,
             CHECK(!tiles->is_static_packed() && tiles->get_pixel(255, 1023).red() == 88,
                   "copy-on-write preserves final tile");
         }
+        auto strip = engine.resolve_bitmap("Graphics/Tilesets/strip", &bmp_err);
+        CHECK(strip && strip->pages().size() == 2, "packed multi-page texture");
+        if (strip && strip->pages().size() == 2) {
+            CHECK(strip->resident_packed_bytes() == 0, "lazy multi-page storage");
+            const pocketxp::rgss::Rect right(1024, 0, 76, 128);
+            strip->sync_to_backend(gfx, &right);
+            CHECK(!strip->pages()[0].handle && gfx.texture_alive(strip->pages()[1].handle),
+                  "only the visible right page is uploaded");
+            const auto pixels = strip->raw_data();
+            CHECK(pixels.size() == 1100u * 128u * 4u, "multi-page decode dimensions");
+            if (pixels.size() == 1100u * 128u * 4u) {
+                CHECK(pixels[(1100 + 1023) * 4] == 48 && pixels[(1100 + 1024) * 4] == 88,
+                      "horizontal page seam and full image stride");
+                CHECK(pixels[pixels.size() - 4] == 48, "padded last page clipped to logical width");
+            }
+        }
         auto tex_bmp = engine.resolve_bitmap("Graphics/Characters/hero", &bmp_err);
         CHECK(tex_bmp != nullptr, "pxp TEX_PICA hero bitmap resolved");
         if (tex_bmp) {
@@ -806,7 +820,9 @@ int main(int argc, char* argv[]) {
                     "  \"customKey\": \"pxp-e2e\"\n"
                     "}\n");
 
-    write_synthetic_tileset(game_dir / "Graphics" / "Tilesets" / "test_tiles.png");
+    // A single 1 MiB page and a wide strip with a partial last page.
+    write_synthetic_tileset(game_dir / "Graphics" / "Tilesets" / "test_tiles.png", 256, 1024);
+    write_synthetic_tileset(game_dir / "Graphics" / "Tilesets" / "strip.png", 1100, 128);
     write_synthetic_sprite(game_dir / "Graphics" / "Characters" / "hero.png");
     write_synthetic_windowskin(game_dir / "Graphics" / "Windowskins" / "skin.png");
     write_synthetic_wav(game_dir / "Audio" / "BGM" / "theme.wav");
