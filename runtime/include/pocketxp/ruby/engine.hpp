@@ -35,6 +35,10 @@ struct EngineOptions {
     bool enable_vfs_ruby_shim = true;
     bool auto_load_fonts = true;
     bool auto_rewrite_ruby18 = true;
+    std::uint32_t autosave_interval_minutes = 0;  // 0 = disabled
+    bool enable_plugins = false;                  // opt-in drop-in Ruby plugins
+    std::string plugins_dir;                      // optional override; defaults to <save_root>/../plugins
+    std::string game_slug;                        // optional slug for per-game plugins/<slug>/*.rb
     std::function<void(std::uint64_t frame_index)> on_frame;
     std::function<void(const std::string& message)> on_log;
 };
@@ -213,11 +217,32 @@ public:
     // Exposes active loose dir roots so Win32API/Audio can map directly when present.
     std::string resolve_loose_real_path(const std::string& logical_path) const;
 
+    // Periodic autosave (PocketXP::Autosave) state & HUD badge telemetry.
+    std::uint32_t autosave_interval_minutes() const noexcept { return autosave_interval_minutes_; }
+    void set_autosave_interval_minutes(std::uint32_t minutes) noexcept {
+        autosave_interval_minutes_ = minutes;
+        autosave_interval_ms_ = static_cast<std::uint64_t>(minutes) * 60000ULL;
+    }
+    std::uint64_t autosave_interval_ms() const noexcept { return autosave_interval_ms_; }
+    void set_autosave_interval_ms(std::uint64_t ms) noexcept {
+        autosave_interval_ms_ = ms;
+        autosave_interval_minutes_ = static_cast<std::uint32_t>(ms / 60000ULL);
+    }
+    std::int64_t last_autosave_epoch_s() const noexcept { return last_autosave_epoch_s_; }
+    bool autosave_badge_active() const noexcept;
+    void notify_autosave_completed() noexcept;
+
+    // Opt-in drop-in Ruby plugin loader (<plugins_dir>/*.rb and <plugins_dir>/<slug>/*.rb).
+    void load_dropin_plugins();
+    const std::vector<std::string>& loaded_plugins() const noexcept { return loaded_plugins_; }
+    const std::vector<std::string>& plugin_errors() const noexcept { return plugin_errors_; }
+
 private:
     bool mount_game_path(const std::string& path, std::string* out_error);
     void load_project_configs();
     void register_fonts_from_vfs();
     bool install_vfs_ruby_shim();
+    void poll_periodic_autosave();
     bool run_single_script(const std::string& name,
                            const std::string& source,
                            ScriptRunResult& result);
@@ -260,6 +285,16 @@ private:
     bool audio_inited_ = false;
     bool input_inited_ = false;
     bool graphics_inited_ = false;
+
+    std::uint32_t autosave_interval_minutes_ = 0;
+    std::uint64_t autosave_interval_ms_ = 0;
+    std::uint64_t last_autosave_uptime_ms_ = 0;
+    std::int64_t last_autosave_epoch_s_ = 0;
+    std::uint64_t autosave_badge_until_ms_ = 0;
+    bool autosave_in_progress_ = false;
+    bool plugins_loaded_ = false;
+    std::vector<std::string> loaded_plugins_;
+    std::vector<std::string> plugin_errors_;
 
     std::uint32_t track_sample_rates_[4] = {44100, 44100, 44100, 44100};
     // Double-buffered archive temp files for BGM/BGS/ME to reduce the

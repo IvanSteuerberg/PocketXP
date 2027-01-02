@@ -1564,6 +1564,276 @@ int main(int argc, char* argv[]) {
         engine.shutdown();
     }
 
+    // 2k. Verify PocketXP::Autosave (RGSS1 overworld-idle guard, default atomic Autosave.rxdata,
+    //     custom callback + error rescue, HUD badge telemetry, and periodic advance_frame() trigger).
+    {
+        const fs::path auto_save_dir = temp_root / "autosave_e2e";
+        fs::remove_all(auto_save_dir, ec);
+        fs::create_directories(auto_save_dir, ec);
+
+        pocketxp::platform::host::GraphicsHeadlessBackend gfx;
+        pocketxp::host::AudioHeadless audio;
+        pocketxp::host::InputHeadless input;
+        pocketxp::ruby::EngineOptions opts;
+        opts.game_path = pxp_path.string();
+        opts.save_dir = auto_save_dir.string();
+        opts.autosave_interval_minutes = 5;
+        opts.max_frames = 30;
+        pocketxp::ruby::EngineRuntime engine(gfx, audio, input, std::move(opts));
+        std::string init_err;
+        CHECK(engine.init(vm, &init_err), "autosave-e2e: engine.init");
+        CHECK(engine.autosave_interval_minutes() == 5, "autosave-e2e: initial interval_minutes");
+        CHECK(!engine.autosave_badge_active(), "autosave-e2e: badge initially inactive");
+
+        const auto ev = engine.eval(R"RUBY(
+          raise 'interval mismatch' unless PocketXP::Autosave.interval_minutes == 5
+          raise 'initial last_saved_at not nil' unless PocketXP::Autosave.last_saved_at.nil?
+          raise 'initial badge active' if PocketXP::Autosave.badge_active?
+
+          # Minimal generic RGSS1 scene/global stubs
+          class Scene_Map; end unless defined?(Scene_Map)
+          class Scene_Menu; end unless defined?(Scene_Menu)
+          FakeInterp = Struct.new(:is_running) { def running?; is_running; end }
+          FakePlayer = Struct.new(:is_moving) { def moving?; is_moving; end }
+          FakeSystem = Struct.new(:save_disabled, :map_interpreter)
+          FakeMap    = Struct.new(:interpreter)
+          FakeTemp   = Struct.new(:message_window_showing, :in_battle, :battle_calling,
+                                  :menu_calling, :save_calling, :shop_calling,
+                                  :name_calling, :to_title, :gameover, :player_transferring)
+
+          $scene = nil
+          raise 'nil scene unsafe' if PocketXP::Autosave.safe_to_save?
+
+          $scene = Scene_Menu.new
+          raise 'Scene_Menu unsafe' if PocketXP::Autosave.safe_to_save?
+
+          $scene = Scene_Map.new
+          $game_player = FakePlayer.new(false)
+          $game_system = FakeSystem.new(false, FakeInterp.new(false))
+          $game_map    = FakeMap.new(FakeInterp.new(false))
+          $game_temp   = FakeTemp.new(false, false, false, false, false, false, false, false, false, false)
+          $game_switches = { 1 => true }
+          $game_variables = { 1 => 42 }
+          $game_self_switches = {}
+          $game_screen = nil
+          $game_actors = []
+          $game_party = nil
+          $game_troop = nil
+
+          raise 'idle Scene_Map should be safe' unless PocketXP::Autosave.safe_to_save?
+
+          # Verify every busy condition blocks safe_to_save?
+          $game_player.is_moving = true
+          raise 'moving player unsafe' if PocketXP::Autosave.safe_to_save?
+          $game_player.is_moving = false
+
+          $game_system.save_disabled = true
+          raise 'save_disabled unsafe' if PocketXP::Autosave.safe_to_save?
+          $game_system.save_disabled = false
+
+          $game_system.map_interpreter.is_running = true
+          raise 'map_interpreter running unsafe' if PocketXP::Autosave.safe_to_save?
+          $game_system.map_interpreter.is_running = false
+
+          $game_map.interpreter.is_running = true
+          raise 'game_map interpreter unsafe' if PocketXP::Autosave.safe_to_save?
+          $game_map.interpreter.is_running = false
+
+          $game_temp.message_window_showing = true
+          raise 'message_window_showing unsafe' if PocketXP::Autosave.safe_to_save?
+          $game_temp.message_window_showing = false
+
+          $game_temp.in_battle = true
+          raise 'in_battle unsafe' if PocketXP::Autosave.safe_to_save?
+          $game_temp.in_battle = false
+
+          $game_temp.menu_calling = true
+          raise 'menu_calling unsafe' if PocketXP::Autosave.safe_to_save?
+          $game_temp.menu_calling = false
+
+          $game_temp.player_transferring = true
+          raise 'player_transferring unsafe' if PocketXP::Autosave.safe_to_save?
+          $game_temp.player_transferring = false
+
+          Graphics.freeze
+          raise 'Graphics.freeze unsafe' if PocketXP::Autosave.safe_to_save?
+          Graphics.transition(0)
+          raise 'post-transition should be safe' unless PocketXP::Autosave.safe_to_save?
+
+          # Default RGSS1 atomic Autosave.rxdata + .bak1..3 rolling backups
+          save_dir = System.data_directory
+          auto_path = File.join(save_dir, 'Autosave.rxdata')
+          4.times do |i|
+            $game_variables[1] = 100 + i
+            raise "default trigger #{i} failed" unless PocketXP::Autosave.trigger_now
+          end
+          raise 'Autosave.rxdata missing' unless File.exist?(auto_path)
+          raise 'Autosave bak1 missing' unless File.exist?("#{auto_path}.bak1")
+          raise 'Autosave bak2 missing' unless File.exist?("#{auto_path}.bak2")
+          raise 'Autosave bak3 missing' unless File.exist?("#{auto_path}.bak3")
+          raise 'Autosave tmp leftover' if File.exist?("#{auto_path}.tmp")
+          raise 'last_saved_at missing' unless PocketXP::Autosave.last_saved_at.is_a?(Time)
+          raise 'badge should be active' unless PocketXP::Autosave.badge_active?
+
+          # Custom callback + exception rescue
+          PocketXP::Autosave.register { raise 'callback failure' }
+          raise 'failing callback should return false' if PocketXP::Autosave.trigger_now(true)
+
+          $pxp_auto_cb_count = 0
+          PocketXP::Autosave.register do
+            $pxp_auto_cb_count += 1
+            true
+          end
+
+          # Periodic advance_frame() polling: defers while busy, fires once idle
+          PocketXP::Autosave.interval_seconds = 0.005
+          $game_temp.message_window_showing = true
+          sleep(0.015)
+          Graphics.update
+          Graphics.update
+          raise 'autosave fired while message showing' unless $pxp_auto_cb_count == 0
+
+          $game_temp.message_window_showing = false
+          sleep(0.015)
+          Graphics.update
+          raise "periodic autosave did not fire (#{$pxp_auto_cb_count})" unless $pxp_auto_cb_count >= 1
+
+          PocketXP::Autosave.clear_callback
+          $scene = nil
+          $game_player = nil
+          $game_system = nil
+          $game_map = nil
+          $game_temp = nil
+          true
+        )RUBY", "(autosave_e2e)", 1);
+        if (!ev.ok) {
+            std::fprintf(stderr, "FAIL (autosave-e2e): %s: %s\n",
+                         ev.error_class.c_str(), ev.error_message.c_str());
+        }
+        CHECK(ev.ok, "autosave-e2e: safe_to_save?, atomic Autosave.rxdata, callback & periodic polling passed");
+        CHECK(engine.autosave_badge_active(), "autosave-e2e: C++ autosave_badge_active() is true");
+        CHECK(engine.last_autosave_epoch_s() > 0, "autosave-e2e: C++ last_autosave_epoch_s() updated");
+        engine.shutdown();
+    }
+
+    // 2l. Verify opt-in drop-in SD Ruby plugins (<save_root>/../plugins/*.rb and plugins/<slug>/*.rb),
+    //     sorted load order before Main, and safe error rescue for bad plugins.
+    {
+        const fs::path plug_root = temp_root / "plugin_e2e";
+        const fs::path plug_game_dir = plug_root / "game";
+        const fs::path plug_save_dir = plug_root / "sd" / "saves" / "demo_slug";
+        const fs::path plug_global_dir = plug_root / "sd" / "plugins";
+        const fs::path plug_slug_dir = plug_global_dir / "demo_slug";
+        fs::remove_all(plug_root, ec);
+        fs::create_directories(plug_game_dir / "Data", ec);
+        fs::create_directories(plug_save_dir, ec);
+        fs::create_directories(plug_slug_dir, ec);
+
+        // Minimal Game.ini + Scripts.rxdata ([GameClasses, Main]).
+        {
+            std::ofstream ini(plug_game_dir / "Game.ini", std::ios::binary);
+            ini << "[Game]\nTitle=PluginTest\nScripts=Data\\Scripts.rxdata\n";
+        }
+        const std::string scripts_out = (plug_game_dir / "Data" / "Scripts.rxdata").string();
+        {
+            const std::string build_rb =
+                "require 'zlib'\n"
+                "s1 = \"class DemoPluginHostClass; def self.tag; :ready; end; end\\n$pxp_plug_log = [:classes]\\n\"\n"
+                "s2 = \"$pxp_plug_log << :main\\n2.times { Graphics.update }\\n\"\n"
+                "arr = [[1, 'GameClasses', Zlib::Deflate.deflate(s1)], [2, 'Main', Zlib::Deflate.deflate(s2)]]\n"
+                "blob = Marshal.dump(arr)\n"
+                "out_path = '" + scripts_out + "'\n"
+                "if File.respond_to?(:__pxp_orig_open)\n"
+                "  File.__pxp_orig_open(out_path, 'wb') { |f| f.write(blob) }\n"
+                "else\n"
+                "  File.binwrite(out_path, blob)\n"
+                "end\n";
+            const auto bres = vm.eval(build_rb, "(build_plug_scripts)", 1);
+            if (!bres.ok) {
+                std::fprintf(stderr, "FAIL (build_plug_scripts): %s: %s\n",
+                             bres.error_class.c_str(), bres.error_message.c_str());
+            }
+            CHECK(bres.ok, "plugins-e2e: built synthetic Scripts.rxdata");
+        }
+
+        // Drop-in plugins: 1 good global, 1 syntax error, 1 runtime error, 1 good per-game.
+        {
+            std::ofstream f(plug_global_dir / "01_global_ok.rb", std::ios::binary);
+            f << "$pxp_plug_log << [:global, DemoPluginHostClass.tag]\n";
+        }
+        {
+            std::ofstream f(plug_global_dir / "02_bad_syntax.rb", std::ios::binary);
+            f << "def broken_plugin(\n";
+        }
+        {
+            std::ofstream f(plug_global_dir / "03_bad_runtime.rb", std::ios::binary);
+            f << "raise 'deliberate plugin failure'\n";
+        }
+        {
+            std::ofstream f(plug_slug_dir / "01_game_ok.rb", std::ios::binary);
+            f << "$pxp_plug_log << :per_game\n";
+        }
+
+        // Case A: enable_plugins = false -> plugins MUST NOT load.
+        {
+            pocketxp::platform::host::GraphicsHeadlessBackend gfx;
+            pocketxp::host::AudioHeadless audio;
+            pocketxp::host::InputHeadless input;
+            pocketxp::ruby::EngineOptions opts;
+            opts.game_path = plug_game_dir.string();
+            opts.save_dir = plug_save_dir.string();
+            opts.enable_plugins = false;
+            opts.max_frames = 10;
+            pocketxp::ruby::EngineRuntime engine(gfx, audio, input, std::move(opts));
+            std::string init_err;
+            CHECK(engine.init(vm, &init_err), "plugins-e2e(off): engine.init");
+            const auto run = engine.boot_and_run_scripts();
+            CHECK(run.ok, "plugins-e2e(off): boot_and_run_scripts ok");
+            CHECK(engine.loaded_plugins().empty(), "plugins-e2e(off): no plugins loaded");
+            CHECK(engine.plugin_errors().empty(), "plugins-e2e(off): no plugin errors");
+            const auto ev = engine.eval("$pxp_plug_log == [:classes, :main] || raise($pxp_plug_log.inspect)",
+                                        "(check_off)", 1);
+            CHECK(ev.ok, "plugins-e2e(off): only Scripts.rxdata ran");
+            engine.shutdown();
+        }
+
+        // Case B: enable_plugins = true (using default <save_root>/../plugins resolution).
+        {
+            pocketxp::platform::host::GraphicsHeadlessBackend gfx;
+            pocketxp::host::AudioHeadless audio;
+            pocketxp::host::InputHeadless input;
+            pocketxp::ruby::EngineOptions opts;
+            opts.game_path = plug_game_dir.string();
+            opts.save_dir = plug_save_dir.string();
+            opts.enable_plugins = true;
+            opts.max_frames = 10;
+            pocketxp::ruby::EngineRuntime engine(gfx, audio, input, std::move(opts));
+            std::string init_err;
+            CHECK(engine.init(vm, &init_err), "plugins-e2e(on): engine.init");
+            const auto run = engine.boot_and_run_scripts();
+            if (!run.ok) {
+                std::fprintf(stderr, "FAIL (plugins-e2e on): %s: %s\n",
+                             run.error_class.c_str(), run.error_message.c_str());
+            }
+            CHECK(run.ok, "plugins-e2e(on): game booted cleanly despite bad plugins");
+            CHECK(engine.loaded_plugins().size() == 2, "plugins-e2e(on): 2 valid plugins loaded");
+            CHECK(engine.plugin_errors().size() == 2, "plugins-e2e(on): 2 bad plugins rescued");
+            const auto ev = engine.eval(R"RUBY(
+              expected = [:classes, [:global, :ready], :per_game, :main]
+              raise "order mismatch: #{$pxp_plug_log.inspect}" unless $pxp_plug_log == expected
+              raise 'Ruby loaded_plugins mismatch' unless PocketXP.loaded_plugins.size == 2
+              raise 'Ruby plugin_errors mismatch' unless PocketXP.plugin_errors.size == 2
+              true
+            )RUBY", "(check_on)", 1);
+            if (!ev.ok) {
+                std::fprintf(stderr, "FAIL (plugins-e2e check): %s: %s\n",
+                             ev.error_class.c_str(), ev.error_message.c_str());
+            }
+            CHECK(ev.ok, "plugins-e2e(on): plugins ran in order before Main & errors exposed to Ruby");
+            engine.shutdown();
+        }
+    }
+
     vm.shutdown();
     fs::remove_all(temp_root, ec);
 

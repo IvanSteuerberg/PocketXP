@@ -471,6 +471,8 @@ struct HudSnapshot {
     bool turbo_mode = false;
     pocketxp::pal::TouchMouseMode touch_mode = pocketxp::pal::TouchMouseMode::Absolute;
     bool expanded = true;
+    bool autosave_badge = false;
+    std::uint32_t autosave_minutes = 0;
 };
 
 struct HudButtonRect {
@@ -509,6 +511,7 @@ public:
         const std::uint32_t c_border = 0x2A3D66FFU;
         const std::uint32_t c_cyan = 0x38BDF8FFU;
         const std::uint32_t c_green = 0x34D399FFU;
+        const std::uint32_t c_green_bg = 0x114232FFU;
         const std::uint32_t c_amber = 0xFBBF24FFU;
         const std::uint32_t c_red = 0xEF4444FFU;
         const std::uint32_t c_red_bg = 0x5C1A24FFU;
@@ -526,6 +529,10 @@ public:
                                    ? "MODE: ABSOLUTE POINTER"
                                    : "MODE: RELATIVE POINTER",
                       1, c_cyan);
+            if (s.autosave_badge) {
+                draw_box(236, 12, 72, 16, c_green_bg, c_green);
+                draw_text(245, 16, "AUTOSAVED", 1, c_green);
+            }
             fill_rect(0, 216, kW, 24, c_hdr);
             fill_rect(0, 216, kW, 2, c_cyan);
             char bar[64];
@@ -543,6 +550,10 @@ public:
         char title[48];
         std::snprintf(title, sizeof(title), "POCKETXP %s", pocketxp::kVersionString);
         draw_text(8, 8, title, 1, c_white);
+        if (s.autosave_badge) {
+            draw_box(196, 3, 72, 16, c_green_bg, c_green);
+            draw_text(205, 7, "AUTOSAVED", 1, c_green);
+        }
         draw_text(276, 8, s.model_short, 1, c_green);
 
         char slug_line[56];
@@ -875,6 +886,7 @@ int main(int argc, char* argv[]) {
     ensure_dir(kBaseDir);
     ensure_dir(kGamesDir);
     ensure_dir(kSavesDir);
+    ensure_dir(kPluginsDir);
 
     const AutorunConfig autorun = load_autorun_config();
     std::string chosen_game;
@@ -981,7 +993,7 @@ int main(int argc, char* argv[]) {
     std::uint32_t autosave_minutes = (autorun.enabled && autorun.has_autosave_minutes)
                                          ? autorun.autosave_minutes
                                          : user_cfg.autosave_minutes;
-    (void)autosave_minutes;
+    bool prev_autosave_badge = false;
 
     auto persist_user_config = [&]() {
         if (autorun.enabled) {
@@ -1020,6 +1032,10 @@ int main(int argc, char* argv[]) {
         if (engine_ptr && engine_ptr->is_initialized()) {
             snap.virtual_w = engine_ptr->graphics_context().width();
             snap.virtual_h = engine_ptr->graphics_context().height();
+            snap.autosave_badge = engine_ptr->autosave_badge_active();
+            snap.autosave_minutes = engine_ptr->autosave_interval_minutes();
+        } else {
+            snap.autosave_minutes = autosave_minutes;
         }
         snap.linear_free = static_cast<std::size_t>(linearSpaceFree());
         snap.heap_used = query_heap_used_bytes();
@@ -1088,6 +1104,10 @@ int main(int argc, char* argv[]) {
     opts.game_path = chosen_game;
     opts.save_dir = game_save_dir;
     opts.argv0 = "pocketxp";
+    opts.autosave_interval_minutes = autosave_minutes;
+    opts.enable_plugins = user_cfg.plugins_enabled;
+    opts.plugins_dir = kPluginsDir;
+    opts.game_slug = game_slug;
     if (autorun.enabled) {
         opts.max_frames = autorun.max_frames;
     }
@@ -1185,6 +1205,13 @@ int main(int argc, char* argv[]) {
                 }
                 return;
             }
+        }
+
+        const bool cur_autosave_badge =
+            (engine_ptr && engine_ptr->is_initialized() && engine_ptr->autosave_badge_active());
+        if (cur_autosave_badge != prev_autosave_badge) {
+            prev_autosave_badge = cur_autosave_badge;
+            hud_dirty = true;
         }
 
         if (hud_dirty || frame_idx == 0 || (frame_idx % 15ULL) == 0ULL) {

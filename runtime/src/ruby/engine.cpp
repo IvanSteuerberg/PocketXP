@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <limits>
 #include <vector>
@@ -1280,6 +1281,223 @@ VALUE pxp_vfs_restore_latest_backup(VALUE, VALUE target_path) {
                : Qfalse;
 }
 
+VALUE pxp_autosave_interval_minutes(VALUE) {
+    return UINT2NUM(detail::require_engine()->autosave_interval_minutes());
+}
+
+VALUE pxp_autosave_set_interval_minutes(VALUE, VALUE val) {
+    const std::int32_t m = std::max<std::int32_t>(0, detail::rb_to_i32(val));
+    detail::require_engine()->set_autosave_interval_minutes(static_cast<std::uint32_t>(m));
+    return UINT2NUM(static_cast<std::uint32_t>(m));
+}
+
+VALUE pxp_autosave_interval_ms(VALUE) {
+    return ULL2NUM(detail::require_engine()->autosave_interval_ms());
+}
+
+VALUE pxp_autosave_set_interval_ms(VALUE, VALUE val) {
+    const double ms = std::max(0.0, detail::rb_to_double(val));
+    detail::require_engine()->set_autosave_interval_ms(static_cast<std::uint64_t>(ms));
+    return ULL2NUM(static_cast<std::uint64_t>(ms));
+}
+
+VALUE pxp_autosave_last_saved_epoch(VALUE) {
+    const std::int64_t ts = detail::require_engine()->last_autosave_epoch_s();
+    return (ts > 0) ? LL2NUM(ts) : Qnil;
+}
+
+VALUE pxp_autosave_notify_saved(VALUE) {
+    detail::require_engine()->notify_autosave_completed();
+    return Qtrue;
+}
+
+VALUE pxp_autosave_badge_active_p(VALUE) {
+    return detail::require_engine()->autosave_badge_active() ? Qtrue : Qfalse;
+}
+
+VALUE pxp_autosave_graphics_busy_p(VALUE) {
+    const auto& gc = detail::require_engine()->graphics_context();
+    return (gc.is_frozen() || gc.is_transitioning()) ? Qtrue : Qfalse;
+}
+
+VALUE pxp_loaded_plugins_rb(VALUE) {
+    const auto& list = detail::require_engine()->loaded_plugins();
+    VALUE arr = rb_ary_new_capa(static_cast<long>(list.size()));
+    for (const auto& p : list) {
+        VALUE s = rb_str_new(p.data(), static_cast<long>(p.size()));
+        rb_enc_associate(s, rb_utf8_encoding());
+        rb_ary_push(arr, s);
+    }
+    return arr;
+}
+
+VALUE pxp_plugin_errors_rb(VALUE) {
+    const auto& list = detail::require_engine()->plugin_errors();
+    VALUE arr = rb_ary_new_capa(static_cast<long>(list.size()));
+    for (const auto& e : list) {
+        VALUE s = rb_str_new(e.data(), static_cast<long>(e.size()));
+        rb_enc_associate(s, rb_utf8_encoding());
+        rb_ary_push(arr, s);
+    }
+    return arr;
+}
+
+const char* kAutosaveRubyModule = R"PXP_AUTOSAVE(
+module PocketXP
+  module Autosave
+    @callback = nil
+
+    def self.register(cb = nil, &block)
+      @callback = block || cb
+      !@callback.nil?
+    end
+
+    def self.clear_callback
+      @callback = nil
+      true
+    end
+
+    def self.interval_minutes
+      __pxp_interval_minutes
+    end
+
+    def self.interval_minutes=(mins)
+      __pxp_set_interval_minutes(mins.to_i)
+    end
+
+    def self.interval_seconds
+      __pxp_interval_ms / 1000.0
+    end
+
+    def self.interval_seconds=(secs)
+      __pxp_set_interval_ms((secs.to_f * 1000.0).round)
+    end
+
+    def self.last_saved_at
+      ts = __pxp_last_saved_epoch
+      ts ? Time.at(ts) : nil
+    end
+
+    def self.badge_active?
+      __pxp_badge_active?
+    end
+
+    # Generic RGSS1 overworld-idle guard: returns true only on an idle map scene
+    # when the player is stationary and no event interpreter, message, battle,
+    # menu, transfer, or screen transition is active.
+    def self.safe_to_save?
+      return false if __pxp_graphics_busy?
+      scene = $scene
+      return false if scene.nil?
+      scene_name = scene.class.name.to_s
+      is_map_scene = (scene_name == 'Scene_Map') ||
+                     (defined?(::Scene_Map) && scene.is_a?(::Scene_Map))
+      return false unless is_map_scene
+
+      if $game_player && $game_player.respond_to?(:moving?) && $game_player.moving?
+        return false
+      end
+      if $game_system
+        if $game_system.respond_to?(:save_disabled) && $game_system.save_disabled
+          return false
+        end
+        if $game_system.respond_to?(:map_interpreter)
+          interp = $game_system.map_interpreter
+          return false if interp && interp.respond_to?(:running?) && interp.running?
+        end
+      end
+      if $game_map && $game_map.respond_to?(:interpreter)
+        minterp = $game_map.interpreter
+        return false if minterp && minterp.respond_to?(:running?) && minterp.running?
+      end
+      if $game_temp
+        %i[
+          message_window_showing in_battle battle_calling menu_calling
+          save_calling shop_calling name_calling to_title gameover
+          player_transferring
+        ].each do |flag|
+          return false if $game_temp.respond_to?(flag) && $game_temp.public_send(flag)
+        end
+      end
+      true
+    rescue StandardError
+      false
+    end
+
+    def self.__pxp_default_rgss1_save
+      save_dir = (defined?(System) && System.respond_to?(:data_directory)) ? System.data_directory.to_s : ''
+      return false if save_dir.empty?
+      target = File.join(save_dir, 'Autosave.rxdata')
+      if defined?(::Scene_Save)
+        begin
+          saver = ::Scene_Save.allocate
+          if saver.respond_to?(:write_save_data)
+            File.open(target, 'wb') { |f| saver.write_save_data(f) }
+            return true
+          end
+        rescue StandardError
+        end
+      end
+      # Fallback generic RGSS1 Marshal snapshot of standard game globals.
+      return false if $game_system.nil? && $game_map.nil? && $game_player.nil?
+      characters = []
+      if $game_party && $game_party.respond_to?(:actors) && $game_party.actors.is_a?(Array)
+        $game_party.actors.each do |actor|
+          if actor.respond_to?(:character_name) && actor.respond_to?(:character_hue)
+            characters << [actor.character_name, actor.character_hue]
+          end
+        end
+      end
+      frame_count = (defined?(Graphics) && Graphics.respond_to?(:frame_count)) ? Graphics.frame_count : 0
+      File.open(target, 'wb') do |f|
+        Marshal.dump(characters, f)
+        Marshal.dump(frame_count, f)
+        Marshal.dump($game_system, f)
+        Marshal.dump($game_switches, f)
+        Marshal.dump($game_variables, f)
+        Marshal.dump($game_self_switches, f)
+        Marshal.dump($game_screen, f)
+        Marshal.dump($game_actors, f)
+        Marshal.dump($game_party, f)
+        Marshal.dump($game_troop, f)
+        Marshal.dump($game_map, f)
+        Marshal.dump($game_player, f)
+      end
+      true
+    end
+
+    def self.trigger_now(force = false)
+      return false unless force || safe_to_save?
+      ok = false
+      begin
+        if @callback
+          res = @callback.call
+          ok = (res != false)
+        else
+          ok = __pxp_default_rgss1_save
+        end
+      rescue Exception => e
+        raise if e.is_a?(SystemExit) || e.class.name == 'PocketXP::MaxFramesReached'
+        if defined?(PocketXP) && PocketXP.respond_to?(:log)
+          PocketXP.log("[autosave] callback error: #{e.class}: #{e.message}")
+        end
+        return false
+      end
+      if ok
+        __pxp_notify_saved
+        true
+      else
+        false
+      end
+    end
+
+    def self.__pxp_poll_due
+      trigger_now(false)
+    end
+  end
+end
+)PXP_AUTOSAVE";
+
 const char* kVfsRubyShim = R"PXP_SHIM(
 unless defined?(PocketXP::VfsShimInstalled)
   PocketXP::VfsShimInstalled = true
@@ -1802,6 +2020,40 @@ bool EngineRuntime::init(CRubyVm& vm, std::string* out_error) {
         if (out_error) *out_error = "Failed to bind RGSS1 Ruby API";
         return false;
     }
+
+    // Bind PocketXP::Autosave and drop-in plugin diagnostics so they are
+    // available immediately after init() (both for boot_and_run_scripts and eval).
+    autosave_interval_minutes_ = options_.autosave_interval_minutes;
+    autosave_interval_ms_ = static_cast<std::uint64_t>(options_.autosave_interval_minutes) * 60000ULL;
+    last_autosave_uptime_ms_ = uptime_ms();
+    last_autosave_epoch_s_ = 0;
+    autosave_badge_until_ms_ = 0;
+    autosave_in_progress_ = false;
+    plugins_loaded_ = false;
+    loaded_plugins_.clear();
+    plugin_errors_.clear();
+
+    {
+        VALUE mPxp = detail::classes().mPocketXP;
+        if (!NIL_P(mPxp)) {
+            pxp_define_module_function(mPxp, "loaded_plugins", pxp_loaded_plugins_rb, 0);
+            pxp_define_module_function(mPxp, "plugin_errors", pxp_plugin_errors_rb, 0);
+            VALUE mAuto = rb_define_module_under(mPxp, "Autosave");
+            pxp_define_module_function(mAuto, "__pxp_interval_minutes", pxp_autosave_interval_minutes, 0);
+            pxp_define_module_function(mAuto, "__pxp_set_interval_minutes", pxp_autosave_set_interval_minutes, 1);
+            pxp_define_module_function(mAuto, "__pxp_interval_ms", pxp_autosave_interval_ms, 0);
+            pxp_define_module_function(mAuto, "__pxp_set_interval_ms", pxp_autosave_set_interval_ms, 1);
+            pxp_define_module_function(mAuto, "__pxp_last_saved_epoch", pxp_autosave_last_saved_epoch, 0);
+            pxp_define_module_function(mAuto, "__pxp_notify_saved", pxp_autosave_notify_saved, 0);
+            pxp_define_module_function(mAuto, "__pxp_badge_active?", pxp_autosave_badge_active_p, 0);
+            pxp_define_module_function(mAuto, "__pxp_graphics_busy?", pxp_autosave_graphics_busy_p, 0);
+        }
+        const auto ares = vm_->eval(kAutosaveRubyModule, "(pocketxp_autosave)", 1);
+        if (!ares.ok) {
+            log_message("[autosave] init warning: " + ares.error_class + ": " + ares.error_message);
+        }
+    }
+
     {
         char buf[160];
         std::snprintf(buf, sizeof(buf), "[prof] ruby_vm_init_bind=%llums %s",
@@ -1841,6 +2093,8 @@ void EngineRuntime::shutdown() {
     loose_mounts_.clear();
     pxp_mounts_.clear();
     rgssad_mounts_.clear();
+    autosave_in_progress_ = false;
+    plugins_loaded_ = false;
     initialized_ = false;
 }
 
@@ -2376,6 +2630,9 @@ bool EngineRuntime::run_scripts_rxdata(const std::string& scripts_path, ScriptRu
             script_blob.release();
         }
         if (is_last || s.name == "Main") {
+            if (options_.enable_plugins && !plugins_loaded_) {
+                load_dropin_plugins();
+            }
             // Reclaim AST/parser intermediates and compact Ruby heap before entering Main.
             rb_gc_start();
 #ifdef __3DS__
@@ -2528,6 +2785,126 @@ pal::RubyEvalResult EngineRuntime::eval(const std::string& source,
     return vm_->eval(source, filename, line);
 }
 
+bool EngineRuntime::autosave_badge_active() const noexcept {
+    return autosave_badge_until_ms_ > 0 && uptime_ms() < autosave_badge_until_ms_;
+}
+
+void EngineRuntime::notify_autosave_completed() noexcept {
+    const std::uint64_t now_ms = uptime_ms();
+    last_autosave_uptime_ms_ = now_ms;
+    last_autosave_epoch_s_ = static_cast<std::int64_t>(std::time(nullptr));
+    autosave_badge_until_ms_ = now_ms + 3000ULL;
+}
+
+void EngineRuntime::poll_periodic_autosave() {
+    if (!vm_ || autosave_interval_ms_ == 0 || autosave_in_progress_) {
+        return;
+    }
+    // Check on a lightweight cadence (every frame when interval < 1s for fast tests,
+    // otherwise every 30 frames to keep per-frame overhead negligible).
+    const std::uint64_t stride = (autosave_interval_ms_ < 1000ULL) ? 1ULL : 30ULL;
+    if ((frame_index_ % stride) != 0ULL) {
+        return;
+    }
+    const std::uint64_t now_ms = uptime_ms();
+    if (now_ms < last_autosave_uptime_ms_ ||
+        (now_ms - last_autosave_uptime_ms_) < autosave_interval_ms_) {
+        return;
+    }
+    autosave_in_progress_ = true;
+    int state = 0;
+    rb_protect(
+        [](VALUE) -> VALUE {
+            VALUE mPxp = detail::classes().mPocketXP;
+            if (!NIL_P(mPxp) && rb_const_defined(mPxp, rb_intern("Autosave"))) {
+                VALUE mAuto = rb_const_get(mPxp, rb_intern("Autosave"));
+                return rb_funcall(mAuto, rb_intern("__pxp_poll_due"), 0);
+            }
+            return Qfalse;
+        },
+        Qnil, &state);
+    if (state != 0) {
+        rb_set_errinfo(Qnil);
+    }
+    autosave_in_progress_ = false;
+}
+
+void EngineRuntime::load_dropin_plugins() {
+    if (!vm_ || plugins_loaded_) {
+        return;
+    }
+    plugins_loaded_ = true;
+
+    std::string base_plugins_dir = options_.plugins_dir;
+    std::string slug = options_.game_slug;
+    if (base_plugins_dir.empty() && !save_directory_.empty() && save_directory_ != ".") {
+        // Derive <save_root>/../plugins from <save_root>/<slug>.
+        const std::string saves_root = parent_dir(save_directory_);
+        const std::string pocketxp_root = parent_dir(saves_root);
+        if (!pocketxp_root.empty()) {
+            base_plugins_dir = join_path(pocketxp_root, "plugins");
+        }
+    }
+    if (slug.empty() && !save_directory_.empty()) {
+        const std::size_t sep = save_directory_.find_last_of("/\\");
+        slug = (sep == std::string::npos) ? save_directory_ : save_directory_.substr(sep + 1);
+    }
+    if (base_plugins_dir.empty()) {
+        return;
+    }
+
+    std::vector<std::string> dirs_to_scan;
+    dirs_to_scan.push_back(base_plugins_dir);
+    if (!slug.empty() && slug != "." && slug != "..") {
+        dirs_to_scan.push_back(join_path(base_plugins_dir, slug));
+    }
+
+    for (const std::string& dir_path : dirs_to_scan) {
+        DIR* dir = ::opendir(dir_path.c_str());
+        if (!dir) {
+            continue;
+        }
+        std::vector<std::string> files;
+        while (const dirent* ent = ::readdir(dir)) {
+            const std::string name = ent->d_name;
+            if (name.empty() || name[0] == '.') {
+                continue;
+            }
+            if (file_ext_lower(name) != ".rb") {
+                continue;
+            }
+            const std::string full = join_path(dir_path, name);
+            if (is_regular_file(full)) {
+                files.push_back(full);
+            }
+        }
+        ::closedir(dir);
+        std::sort(files.begin(), files.end());
+
+        for (const std::string& plugin_path : files) {
+            std::ifstream ifs(plugin_path, std::ios::binary);
+            if (!ifs) {
+                const std::string msg = plugin_path + ": unable to read file";
+                plugin_errors_.push_back(msg);
+                log_message("[plugin] " + msg);
+                continue;
+            }
+            std::string src{std::istreambuf_iterator<char>(ifs),
+                            std::istreambuf_iterator<char>{}};
+            bool hit_max = false;
+            const auto ev = vm_->eval_protected(normalize_script_source(src), plugin_path, 1, &hit_max);
+            if (!ev.ok) {
+                const std::string msg = plugin_path + ": " + ev.error_class + ": " + ev.error_message;
+                plugin_errors_.push_back(msg);
+                log_message("[plugin] rescued error in " + msg);
+            } else {
+                loaded_plugins_.push_back(plugin_path);
+                log_message("[plugin] loaded " + plugin_path);
+            }
+        }
+    }
+}
+
 bool EngineRuntime::advance_frame() {
     if (options_.max_frames > 0 && frame_index_ >= options_.max_frames) {
         max_frames_reached_ = true;
@@ -2542,6 +2919,7 @@ bool EngineRuntime::advance_frame() {
     const double dt = gfx_ctx_->delta();
     audio_.update(dt > 0.0 ? dt : (1.0 / static_cast<double>(std::max<std::uint32_t>(1, gfx_ctx_->frame_rate()))));
     ++frame_index_;
+    poll_periodic_autosave();
     return true;
 }
 
