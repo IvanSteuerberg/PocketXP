@@ -1309,6 +1309,10 @@ int main(int argc, char* argv[]) {
         CHECK(engine.init(vm, &init_err), "archive-overlay: engine.init");
         const auto ev = engine.eval(R"RUBY(
           raise 'expected archive_mode?' unless PocketXP::Vfs.archive_mode?
+          raise 'Dir.exist? VFS Data false' unless Dir.exist?('Data')
+          raise 'Dir.exist? missing VFS dir true' if Dir.exist?('NoSuchVirtualDir')
+          raise 'overlay accepted NUL' unless PocketXP::Vfs.save_overlay_path("a\0b").nil?
+          raise 'overlay accepted traversal' unless PocketXP::Vfs.save_overlay_path('../escape.txt').nil?
           Dir.mkdir('Data/Savestates')
           raise 'Dir.exist? overlay false' unless Dir.exist?('Data/Savestates')
           raise 'FileTest.exist? overlay false' unless FileTest.exist?('Data/Savestates')
@@ -1321,6 +1325,9 @@ int main(int argc, char* argv[]) {
           raise 'old file still exists' if File.exist?('Data/Savestates/s1.rxdata')
           File.delete('Data/Savestates/s2.rxdata')
           raise 'deleted file still exists' if File.exist?('Data/Savestates/s2.rxdata')
+          File.open('Data/Savestates/s3.rxdata', 'wb') { |f| f.write('ok') }
+          File.unlink('Data/Savestates/s3.rxdata')
+          raise 'unlinked file still exists' if File.exist?('Data/Savestates/s3.rxdata')
 
           # VfsReadStream enumeration & line helpers
           PocketXP::VfsReadStream.open('Data/gets_test.txt', 'rb') do |io|

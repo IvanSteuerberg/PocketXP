@@ -1048,8 +1048,61 @@ RewriteResult Ruby18Rewriter::rewrite(std::string_view source) const {
 
         std::vector<EndKind> end_stack;
         int def_depth = 0;
+        bool in_loop_header = false;
+        int loop_header_depth = 0;
+        auto advance_loop_header = [&](int idx, bool& header_flag, int& header_depth) -> bool {
+            const Token& t = tokens[static_cast<std::size_t>(idx)];
+            if (!header_flag) return false;
+            if (t.kind == TokKind::Space || t.kind == TokKind::Comment) return false;
+            if (t.kind == TokKind::Punct) {
+                if (t.text == "(" || t.text == "[" || t.text == "{") {
+                    ++header_depth;
+                    return false;
+                }
+                if (t.text == ")" || t.text == "]" || t.text == "}") {
+                    if (header_depth > 0) --header_depth;
+                    return false;
+                }
+                if (header_depth == 0 && t.text == ";") {
+                    header_flag = false;
+                    return false;
+                }
+                return false;
+            }
+            if (t.kind == TokKind::Newline) {
+                if (header_depth == 0) {
+                    const int p = prev_sig[static_cast<std::size_t>(idx)];
+                    bool cont = false;
+                    if (p >= 0) {
+                        const Token& pt = tokens[static_cast<std::size_t>(p)];
+                        if (pt.kind == TokKind::Punct &&
+                            (pt.text == "," || pt.text == "&&" ||
+                             pt.text == "||" || pt.text == "\\")) {
+                            cont = true;
+                        }
+                        if (pt.kind == TokKind::Ident &&
+                            (pt.text == "and" || pt.text == "or" || pt.text == "not")) {
+                            cont = true;
+                        }
+                    }
+                    if (!cont) header_flag = false;
+                }
+                return false;
+            }
+            if (header_depth == 0 && t.kind == TokKind::Ident && t.text == "do" &&
+                !is_member_or_sym_prev(idx) && !is_hash_label_next(idx)) {
+                // `while/until/for ... do` shares the single `end` opened by the loop keyword.
+                header_flag = false;
+                return true;
+            }
+            return false;
+        };
+
         for (int i = 0; i < count; ++i) {
             const Token& tok = tokens[static_cast<std::size_t>(i)];
+            if (advance_loop_header(i, in_loop_header, loop_header_depth)) {
+                continue;
+            }
             if (tok.kind == TokKind::Ident && tok.text == "end" &&
                 !is_member_or_sym_prev(i) && !is_hash_label_next(i)) {
                 if (!end_stack.empty()) {
@@ -1065,6 +1118,10 @@ RewriteResult Ruby18Rewriter::rewrite(std::string_view source) const {
                 end_stack.push_back(opened);
                 if (opened == EndKind::Def) {
                     ++def_depth;
+                }
+                if (tok.text == "while" || tok.text == "until" || tok.text == "for") {
+                    in_loop_header = true;
+                    loop_header_depth = 0;
                 }
                 continue;
             }
@@ -1083,11 +1140,16 @@ RewriteResult Ruby18Rewriter::rewrite(std::string_view source) const {
             std::vector<EndKind> inner_stack;
             int inner_def_depth = 0;
             int brace_depth = is_brace ? 1 : 0;
+            bool inner_loop_header = false;
+            int inner_loop_depth = 0;
             if (is_do) inner_stack.push_back(EndKind::Other);
             bool has_local_return = false;
 
             for (int j = n + 1; j < count; ++j) {
                 const Token& cur = tokens[static_cast<std::size_t>(j)];
+                if (advance_loop_header(j, inner_loop_header, inner_loop_depth)) {
+                    continue;
+                }
                 if (is_brace) {
                     if (cur.kind == TokKind::Punct && cur.text == "{") {
                         ++brace_depth;
@@ -1115,6 +1177,10 @@ RewriteResult Ruby18Rewriter::rewrite(std::string_view source) const {
                     inner_stack.push_back(inner_open);
                     if (inner_open == EndKind::Def) {
                         ++inner_def_depth;
+                    }
+                    if (cur.text == "while" || cur.text == "until" || cur.text == "for") {
+                        inner_loop_header = true;
+                        inner_loop_depth = 0;
                     }
                     continue;
                 }

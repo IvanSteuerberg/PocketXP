@@ -1341,14 +1341,19 @@ bool parse_tex_pica_buffer(const std::uint8_t* data,
 }
 
 bool is_safe_relative_overlay_path(const std::string& raw, const std::string& save_dir, std::string& normalized_out) {
-    if (raw.empty() || save_dir.empty()) {
+    if (raw.empty() || save_dir.empty() || raw.find('\0') != std::string::npos) {
         return false;
     }
-    std::string p = raw;
-    for (char& ch : p) {
-        if (ch == '\\') ch = '/';
+    std::string p;
+    p.reserve(raw.size());
+    for (char ch : raw) {
+        const char c = (ch == '\\') ? '/' : ch;
+        if (c == '/' && !p.empty() && p.back() == '/') {
+            continue;
+        }
+        p.push_back(c);
     }
-    if (p[0] == '/') {
+    if (p.empty() || p[0] == '/') {
         return false;
     }
     if (p.size() >= 2 && std::isalpha(static_cast<unsigned char>(p[0])) && p[1] == ':') {
@@ -1374,6 +1379,9 @@ bool is_safe_relative_overlay_path(const std::string& raw, const std::string& sa
     for (char& ch : sd) {
         if (ch == '\\') ch = '/';
     }
+    while (sd.size() >= 2 && sd[0] == '.' && sd[1] == '/') {
+        sd.erase(0, 2);
+    }
     while (sd.size() > 1 && sd.back() == '/') {
         sd.pop_back();
     }
@@ -1389,6 +1397,23 @@ bool is_safe_relative_overlay_path(const std::string& raw, const std::string& sa
 VALUE pxp_vfs_archive_mode_p(VALUE) {
     EngineRuntime* eng = detail::require_engine();
     return eng->is_archive_mode() ? Qtrue : Qfalse;
+}
+
+VALUE pxp_vfs_dir_exist_p(VALUE, VALUE path) {
+    EngineRuntime* eng = detail::require_engine();
+    std::string norm;
+    if (!vfs::normalize_vfs_path(detail::rb_value_to_utf8_string(path), norm) || norm.empty()) {
+        return Qfalse;
+    }
+    while (!norm.empty() && norm.back() == '/') {
+        norm.pop_back();
+    }
+    if (norm.empty()) {
+        return Qfalse;
+    }
+    const std::string prefix = norm + "/";
+    const auto entries = eng->vfs_list(prefix);
+    return entries.empty() ? Qfalse : Qtrue;
 }
 
 VALUE pxp_vfs_save_overlay_path(VALUE, VALUE path) {
@@ -1459,7 +1484,7 @@ unless defined?(PocketXP::VfsShimInstalled)
         return true if __pxp_orig_exist?(path)
         ov = PocketXP::Vfs.__pxp_overlay(path)
         return true if ov && __pxp_orig_exist?(ov)
-        false
+        PocketXP::Vfs.dir_exist?(path.to_s)
       end
 
       def mkdir(path, *args)
@@ -1583,6 +1608,7 @@ unless defined?(PocketXP::VfsShimInstalled)
         end
         __pxp_orig_delete(*mapped)
       end
+      alias_method :unlink, :delete
 
       def rename(old_path, new_path)
         ov_old = PocketXP::Vfs.__pxp_overlay(old_path)
@@ -2085,6 +2111,7 @@ bool EngineRuntime::install_vfs_ruby_shim() {
         VALUE mVfs = detail::classes().mPxpVfs;
         if (!NIL_P(mVfs)) {
             pxp_define_module_function(mVfs, "archive_mode?", pxp_vfs_archive_mode_p, 0);
+            pxp_define_module_function(mVfs, "dir_exist?", pxp_vfs_dir_exist_p, 1);
             pxp_define_module_function(mVfs, "save_overlay_path", pxp_vfs_save_overlay_path, 1);
             pxp_define_module_function(mVfs, "ensure_parent_dirs", pxp_vfs_ensure_parent_dirs, 1);
         }

@@ -778,17 +778,24 @@ void test_rewriter() {
                "def helper\n  p = proc { return 42 }\n  p.call\nend\n"
                "after = lambda { return 7 }\n",
                "proc inside def preserved while proc after def rewritten");
+    rewrite_eq("def loop_fn(n)\n  while n > 0 do\n    n -= 1\n  end\n  return n\nend\n"
+               "after = proc { return 9 }\n",
+               "def loop_fn(n)\n  while n > 0 do\n    n -= 1\n  end\n  return n\nend\n"
+               "after = lambda { return 9 }\n",
+               "while...do inside def keeps stack balanced for later top-level proc");
     {
         const std::string keep_proc =
             "a = proc { |x| next x }\n"
             "b = obj.proc { return 1 }\n"
             "c = proc { def inner; return 1; end; 2 }\n"
-            "d = proc { { return: 1 } }\n";
+            "d = proc { { return: 1 } }\n"
+            "e = proc do\n  for x in [1, 2] do\n    x\n  end\nend\n"
+            "def f; return 1; end\n";
         Ruby18Rewriter rewriter;
         const auto res = rewriter.rewrite(keep_proc);
         check(res.code == keep_proc && !res.modified,
               "non-local-jump procs untouched",
-              "Leaves next, receiver.proc, nested def, and hash label procs intact");
+              "Leaves next, receiver.proc, nested def, hash label, and for...do procs intact");
     }
 
     {
