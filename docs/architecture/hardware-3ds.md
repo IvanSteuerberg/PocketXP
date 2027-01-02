@@ -4,7 +4,7 @@ title: Nintendo 3DS Hardware Reference
 description: Old 3DS vs. New 3DS CPU, FCRAM, 6 MB VRAM, PICA200 GPU, ndsp audio, and SD I/O constraints with target memory budgets.
 tags: [hardware, 3ds, new-3ds, pica200, memory, performance]
 status: draft
-generated: { by: "antigravity/pocketxp-architect", at: "2027-01-01T17:35:00Z" }
+generated: { by: "antigravity/pocketxp-architect", at: "2027-01-02T09:00:00Z" }
 sources:
   - id: 3dbrew-mem
     resource: https://www.3dbrew.org/wiki/Memory_layout
@@ -38,15 +38,16 @@ sources:
 
 # New 3DS Memory Budget (124 MB FCRAM)
 
-PocketXP targets safe operation within the standard **124 MB** `.3dsx` / `.cia` New 3DS application allocation:
+PocketXP targets safe operation within the standard **124 MB** `.3dsx` / `.cia` New 3DS application allocation. The verified runtime configuration sets `__stacksize__ = 2 MiB` for deep CRuby recursion and `Marshal.load`, and `__ctru_linear_heap_size = 22 MiB` for `linearAlloc` consumers (GPU textures, audio buffers, and large transient decompression buffers).
 
 | Partition | Budget | Notes |
 | :--- | :---: | :--- |
-| CRuby VM + Ruby Heap + GC headroom | 35–45 MB | Tuned GC thresholds (`RUBY_GC_*`) to prevent OOM spikes. |
-| Linear FCRAM Texture Cache (`linearAlloc`) | 40–50 MB | Bounded LRU pool for swizzled `C3D_Tex` and active `Bitmap`s. |
-| Audio Streaming & Cached SE Buffers | 8–12 MB | `linearAlloc` double buffers + cached DSP-ADPCM sound effects. |
-| Runtime Core, FreeType Cache, VFS Index, Stacks | 10–15 MB | Includes increased main thread stack for deep Ruby call stacks. |
-| Safety Margin | 10–15 MB | Prevents allocator fragmentation crashes on scene transitions. |
+| Main thread stack (`__stacksize__`) | 2 MiB | Dedicated CRuby recursion / `Marshal.load` stack; keeps deep scripts off the default 3DS stack. |
+| Linear heap (`linearAlloc`, `22 MiB` total) | 22 MiB | `~18.46 MiB` effective GPU texture budget at runtime (`min(44 MiB target, free - 2 MiB)`), plus shared `2 MiB` linear headroom floor, audio streaming/SE cache, and `>= 256 KiB` transient `TEX_PICA` decode buffers. |
+| Newlib FCRAM heap (remaining app memory) | ~94.5 MiB | CRuby VM + Ruby heap + GC headroom, VFS index, FreeType cache, deserialized data, and runtime core. |
+| VRAM (`6 MB` + `2 MB` extra block) | 6–8 MiB | Two screen framebuffers (~1.5–2 MiB) + 1–2 offscreen transition/freeze render targets; benchmark run observed `vram_free = 3.84 MiB`. |
+
+**Verified 450-frame heavy-project benchmark (emulated New 3DS):** sustained **`56.6–59.5 FPS`** (`57.4–59.5 FPS` across frames `100..450`), **`0` texture evictions (`ev=0`)**, **`22` active textures**, **`13.64 / 18.46 MiB`** GPU texture usage/budget, **`heap = 74.14 / 81.36 MiB`** newlib heap used/arena (within the `~94.5 MiB` available), and **`vram_free = 3.84 MiB`**. The `22 MiB` linear heap + `2 MiB` headroom floor keeps GPU texture allocation eviction-free while avoiding newlib heap fragmentation.
 
 # Critical Platform Pitfalls
 

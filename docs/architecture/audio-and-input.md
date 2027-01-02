@@ -1,7 +1,7 @@
 ---
 type: Specification
 title: Audio and Input Specification
-description: Core 2 ndsp DSP-ADPCM/Tremor audio streaming, 3DS HID mapping, bottom-screen touch-to-mouse, and swkbd integration.
+description: Core 2 ndsp DSP-ADPCM/Tremor audio streaming, unified SE LRU cache, archive audio temp-file safety, 3DS HID mapping, bottom HUD 2x turbo deck, touch-to-mouse, and swkbd integration.
 tags: [audio, ndsp, adpcm, input, touch, mouse, 3ds]
 status: active
 generated: { by: "antigravity/pocketxp-architect", at: "2027-01-02T04:30:00Z" }
@@ -26,7 +26,7 @@ To avoid stealing ARM11 cycles from the CRuby VM on Core 0, PocketXP runs audio 
 | **BGM** | 2 (L/R stereo) | Double-buffered `ndspWaveBuf` streaming in `linearAlloc`. Supports `fade`, `volume`, `pitch` (`ndspChnSetRate`), and `LOOPSTART`/`LOOPLENGTH`. |
 | **BGS** | 2 (L/R stereo) | Independent ambient loop stream with identical loop/fade controls. |
 | **ME** | 2 (L/R stereo) | One-shot fanfare; temporarily pauses/ducks BGM and resumes cleanly on completion. |
-| **SE** | 16–18 | Short clips cached in `linearAlloc` (LRU pool) for zero-latency polyphonic playback. |
+| **SE** | 18 (ch `6..23`) | Short clips cached in a unified `linearAlloc` LRU pool (PCM16 or mono DSP-ADPCM) for zero-latency polyphonic playback; LRU voice steal when all 18 are busy. |
 
 ## Supported Formats
 
@@ -36,6 +36,22 @@ To avoid stealing ARM11 cycles from the CRuby VM on Core 0, PocketXP runs audio 
 4. **MIDI:** Not synthesized in real time on 3DS (SoundFont RAM/CPU cost is prohibitive); offline pre-rendering prior to `.pxp` packing is recommended.
 
 All `ndspWaveBuf` payloads MUST be allocated via `linearAlloc` and flushed with `DSP_FlushDataCache` (rounded to full frame/cache bounds for ADPCM streams) prior to `ndspChnWaveBufAdd`.[^libctru-ndsp] Both cached SE buffers (`borrowed_linear_buf`) and per-voice ADPCM SE buffers (`owned_linear_buf`) defer `linearFree` by 15 ms after `ndspChnWaveBufClear` whenever a DSP voice may still be performing DMA, eliminating DSP DMA use-after-free races; `AUD_ADPCM` streams honor `start_pos_samples` via frame-aligned `AdpcmBlockStreamer::seek_sample`, and live audio metrics are exposed via atomic telemetry getters.
+
+## Unified `AUD_ADPCM` SE LRU Cache
+
+`IAudioBackend::play_cached_se` plus `AudioPlayParams::cache_key` add a keyed fast path for one-shot SE playback:
+
+* **Unified LRU Pool:** `AudioNdsp` caches PCM16 (WAV/OGG) and mono DSP-ADPCM sound effects in a single LRU list (`se_lru`) sharing one `linearAlloc` SE cache budget (`4 MiB` on New 3DS, `2 MiB` on Old 3DS; max `1 MiB` per single SE entry), while always preserving a `2 MiB` linear audio headroom floor (`kLinearAudioFloorBytes`) before admitting a new entry. Keyed `AUD_ADPCM` SE payloads are encoded into a linear buffer, placed in the shared LRU under their resolved VFS path, and replayed with zero VFS reads and zero per-shot allocations on subsequent plays.
+* **Core 0 Key Mirror:** The Core 2 worker owns `se_lru`/`se_map`; a `LightLock`-guarded `cached_se_keys` mirror lets Core 0 check cache residency inside `play_cached_se` without enqueueing work on a miss. A hit enqueues `PlayCachedSe`, and if the entry was evicted between the Core 0 check and worker dequeue, the worker attempts reload and increments `cached_se_miss_count()` only if reload fails, providing miss telemetry alongside `se_cache_bytes_used()` and `se_cache_budget_bytes()`.
+* **Deferred DMA Safety:** Evicting or clearing a cached buffer stops any borrowing DSP voice and defers `linearFree` by 15 ms whenever a voice was actively reading it; the same deferred-free queue drains during cache updates and forced shutdown.
+
+## Archive Audio Temp-File Safety
+
+When archive-backed raw `.wav`/`.ogg` assets cannot be streamed by real path, `EngineRuntime` materializes them into the per-game save directory:
+
+* **SE `(path, size)` FNV-1a Temp-File LRU:** Archive SE temp files use a deterministic `.pxp_se_<fnv1a64(normalized_path + "#" + size)><ext>` name, preventing cache collisions between distinct archive assets or stale rebuilt archives of the same path. Existing temp files matching the expected size are reused. The set is bounded by a count + byte LRU (`24` files / `8 MiB`), with evicted paths deferred by one cycle (`se_temp_deferred_unlinks_`) so a queued Core 2 open can finish before the unlink.
+* **BGM/BGS/ME Double-Buffered Temp Files:** Streaming tracks alternate between two temp slots per track (`.pxp_audio_tmp_<track>_<slot><ext>`) to shrink the truncation window while Core 2 opens the replacement stream.
+* **Audio-First Shutdown Ordering:** `EngineRuntime::shutdown()` stops the audio backend before clearing temp audio files, guaranteeing the Core 2 worker never reads an unlinked file or races with cleanup.
 
 # Input, Touch-to-Mouse, and Soft Keyboard
 
@@ -48,7 +64,7 @@ The bottom screen acts as a unified pointer device feeding **both** modern `mkxp
 
 * **Absolute mode:** Maps touch coordinates `(tx, ty)` in `320×240` directly to virtual game coordinates `(0..game_w, 0..game_h)` (e.g., `512×384` or `640×480`).
 * **Relative touchpad mode:** Dragging moves a software cursor overlay; tapping triggers left-click, with optional hardware button bindings for right-click (`0x02`).
-* **Utility bar / Bottom HUD deck:** Interactive bottom-screen control deck provides toggles for scaling (`FIT/FULL`), filtering (`SMOOTH/SHARP`), touch mode (`T:ABS/T:REL`), HUD visibility (`HIDE`), and clean exit (`EXIT`), plus hardware hotkeys (`SELECT`, `L+R+SELECT`, `L+R+START`). `Input3dsBackend::set_touch_blocked_rect` masks HUD touches so button taps do not leak into the game's virtual pointer.
+* **Bottom HUD 6-Button Control Deck:** The expanded bottom-screen deck provides six touch buttons: scaling (`FIT/FULL`), filtering (`SMOOTH/SHARP`), 2x turbo frame-skip (`1X/2X`, amber highlight when active), touch mode (`T:ABS/T:REL`), HUD collapse (`HIDE`), and clean exit (`EXIT`). Hardware hotkeys mirror them: `SELECT` toggles HUD expansion, `L+R+SELECT` toggles scaling, `L+R+Y` toggles 2x turbo, and `L+R+START` requests clean exit. The autorun config file also accepts `turbo=1` to start in 2x mode. `Input3dsBackend::set_touch_blocked_rect` masks HUD touches so button taps do not leak into the game's virtual pointer.
 
 ## Deterministic Host Testing CLI
 The desktop host runner (`pocketxp`) supports scriptable headless QA without a windowing server:
