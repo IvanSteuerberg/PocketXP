@@ -656,20 +656,20 @@ void Window::collect_draw_commands(GraphicsContext& ctx,
                          opacity_, z_, 1, creation_order_, clip_rect, use_scissor, vp_color,
                          vp_tone, ctx.backend(), out);
         if (mw > 0.0f) {
-            push_bitmap_quad(windowskin_, Rect(144, 0, 32, 16), wx + cw, wy, mw, ch, opacity_, z_,
-                             1, creation_order_, clip_rect, use_scissor, vp_color, vp_tone,
-                             ctx.backend(), out);
-            push_bitmap_quad(windowskin_, Rect(144, 48, 32, 16), wx + cw, wy + wh - ch, mw, ch,
-                             opacity_, z_, 1, creation_order_, clip_rect, use_scissor, vp_color,
-                             vp_tone, ctx.backend(), out);
+            emit_tiled_or_stretched(windowskin_, Rect(144, 0, 32, 16), wx + cw, wy, mw, ch,
+                                    stretch_, opacity_, z_, creation_order_, clip_rect, use_scissor,
+                                    vp_color, vp_tone, ctx.backend(), out);
+            emit_tiled_or_stretched(windowskin_, Rect(144, 48, 32, 16), wx + cw, wy + wh - ch, mw,
+                                    ch, stretch_, opacity_, z_, creation_order_, clip_rect,
+                                    use_scissor, vp_color, vp_tone, ctx.backend(), out);
         }
         if (mh > 0.0f) {
-            push_bitmap_quad(windowskin_, Rect(128, 16, 16, 32), wx, wy + ch, cw, mh, opacity_, z_,
-                             1, creation_order_, clip_rect, use_scissor, vp_color, vp_tone,
-                             ctx.backend(), out);
-            push_bitmap_quad(windowskin_, Rect(176, 16, 16, 32), wx + ww - cw, wy + ch, cw, mh,
-                             opacity_, z_, 1, creation_order_, clip_rect, use_scissor, vp_color,
-                             vp_tone, ctx.backend(), out);
+            emit_tiled_or_stretched(windowskin_, Rect(128, 16, 16, 32), wx, wy + ch, cw, mh,
+                                    stretch_, opacity_, z_, creation_order_, clip_rect, use_scissor,
+                                    vp_color, vp_tone, ctx.backend(), out);
+            emit_tiled_or_stretched(windowskin_, Rect(176, 16, 16, 32), wx + ww - cw, wy + ch, cw,
+                                    mh, stretch_, opacity_, z_, creation_order_, clip_rect,
+                                    use_scissor, vp_color, vp_tone, ctx.backend(), out);
         }
     }
 
@@ -737,10 +737,29 @@ void Window::collect_draw_commands(GraphicsContext& ctx,
             const float cw_tot = static_cast<float>(cursor_rect_.width);
             const float ch_tot = static_cast<float>(cursor_rect_.height);
             const float edge = std::min({8.0f, cw_tot * 0.5f, ch_tot * 0.5f});
-            push_bitmap_quad(windowskin_, Rect(136, 72, 16, 16), cx + edge, cy + edge,
-                             std::max(0.0f, cw_tot - edge * 2.0f),
-                             std::max(0.0f, ch_tot - edge * 2.0f), cur_op, z_, 1, creation_order_,
-                             clip_rect, use_scissor, vp_color, vp_tone, ctx.backend(), out);
+            const float cur_mw = cw_tot - edge * 2.0f;
+            const float cur_mh = ch_tot - edge * 2.0f;
+            if (cur_mw > 0.0f && cur_mh > 0.0f) {
+                push_bitmap_quad(windowskin_, Rect(136, 72, 16, 16), cx + edge, cy + edge, cur_mw,
+                                 cur_mh, cur_op, z_, 1, creation_order_, clip_rect, use_scissor,
+                                 vp_color, vp_tone, ctx.backend(), out);
+            }
+            if (cur_mw > 0.0f) {
+                push_bitmap_quad(windowskin_, Rect(136, 64, 16, 8), cx + edge, cy, cur_mw, edge,
+                                 cur_op, z_, 1, creation_order_, clip_rect, use_scissor, vp_color,
+                                 vp_tone, ctx.backend(), out);
+                push_bitmap_quad(windowskin_, Rect(136, 88, 16, 8), cx + edge, cy + ch_tot - edge,
+                                 cur_mw, edge, cur_op, z_, 1, creation_order_, clip_rect,
+                                 use_scissor, vp_color, vp_tone, ctx.backend(), out);
+            }
+            if (cur_mh > 0.0f) {
+                push_bitmap_quad(windowskin_, Rect(128, 72, 8, 16), cx, cy + edge, edge, cur_mh,
+                                 cur_op, z_, 1, creation_order_, clip_rect, use_scissor, vp_color,
+                                 vp_tone, ctx.backend(), out);
+                push_bitmap_quad(windowskin_, Rect(152, 72, 8, 16), cx + cw_tot - edge, cy + edge,
+                                 edge, cur_mh, cur_op, z_, 1, creation_order_, clip_rect,
+                                 use_scissor, vp_color, vp_tone, ctx.backend(), out);
+            }
             push_bitmap_quad(windowskin_, Rect(128, 64, 8, 8), cx, cy, edge, edge, cur_op, z_, 1,
                              creation_order_, clip_rect, use_scissor, vp_color, vp_tone,
                              ctx.backend(), out);

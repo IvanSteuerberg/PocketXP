@@ -490,7 +490,7 @@ VALUE sprite_set_wave_speed(VALUE self, VALUE v) { check_sprite(self)->set_wave_
 VALUE sprite_wave_phase(VALUE self) { return DBL2NUM(check_sprite(self)->wave_phase()); }
 VALUE sprite_set_wave_phase(VALUE self, VALUE v) { check_sprite(self)->set_wave_phase(static_cast<float>(rb_to_double(v))); return v; }
 
-// mkxp-z Sprite pattern extension accessors (stored & GC-marked cleanly).
+// Extended RGSS1 runtime API Sprite pattern extension accessors (stored & GC-marked cleanly).
 VALUE sprite_pattern(VALUE self) { SpriteWrap* w = nullptr; check_sprite(self, &w); return w->pattern_val; }
 VALUE sprite_set_pattern(VALUE self, VALUE v) {
     SpriteWrap* w = nullptr;

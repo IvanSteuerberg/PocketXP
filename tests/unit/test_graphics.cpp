@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -779,6 +780,174 @@ void test_tex_pica_release_and_eviction_reload() {
     packed->dispose();
 }
 
+void test_rgss1_graphics_audit() {
+    platform::host::GraphicsHeadlessBackend backend;
+    CHECK(backend.init(256, 160));
+    backend.set_clear_color(0, 0, 0, 255);
+    GraphicsContext gfx(backend, 256, 160);
+
+    // 1. Tilemap 48-pattern autotile quarter-tile verification.
+    // Paint each 16x16 sub-tile (sx in [0..5], sy in [0..7]) with a unique RGB tag.
+    Bitmap at(96, 128, &backend);
+    auto sub_color = [](int sx, int sy) {
+        return Color((sx + 1) * 37, (sy + 1) * 29, (sx * 6 + sy) * 5, 255);
+    };
+    for (int sy = 0; sy < 8; ++sy) {
+        for (int sx = 0; sx < 6; ++sx) {
+            at.fill_rect(sx * 16, sy * 16, 16, 16, sub_color(sx, sy));
+        }
+    }
+
+    Table map_data(8, 4, 1);
+    // Row 0: interior(0), inner TL(1), inner TR(2), inner BR(4), inner BL(8), all inner(15), L(16), T(20)
+    const int pats[] = {0, 1, 2, 4, 8, 15, 16, 20,
+                        24, 28, 32, 33, 34, 36, 38, 40,
+                        42, 43, 44, 45, 46, 47};
+    for (int i = 0; i < 22; ++i) {
+        map_data.set(i % 8, i / 8, 0, static_cast<std::int16_t>(48 + pats[i]));
+    }
+    Tilemap tm(&gfx);
+    tm.set_autotile(0, &at);
+    tm.set_map_data(&map_data);
+    gfx.update();
+    auto sat = gfx.snap_to_bitmap();
+    auto expect_quad = [&](int col, int row, int q, int sx, int sy) {
+        const int px = col * 32 + ((q & 1) ? 24 : 8);
+        const int py = row * 32 + ((q & 2) ? 24 : 8);
+        const Color c = sub_color(sx, sy);
+        CHECK(near_color(sat->get_pixel(px, py), static_cast<int>(c.red()),
+                         static_cast<int>(c.green()), static_cast<int>(c.blue()), 255, 0));
+    };
+    // Pattern 0 (col 0, row 0): full interior
+    expect_quad(0, 0, 0, 2, 4); expect_quad(0, 0, 1, 3, 4);
+    expect_quad(0, 0, 2, 2, 5); expect_quad(0, 0, 3, 3, 5);
+    // Pattern 1 (col 1, row 0): inner TL corner
+    expect_quad(1, 0, 0, 4, 0); expect_quad(1, 0, 3, 3, 5);
+    // Pattern 15 (col 5, row 0): all four inner corners
+    expect_quad(5, 0, 0, 4, 0); expect_quad(5, 0, 1, 5, 0);
+    expect_quad(5, 0, 2, 4, 1); expect_quad(5, 0, 3, 5, 1);
+    // Pattern 32 (col 2, row 1): vertical corridor (L+R)
+    expect_quad(2, 1, 0, 0, 4); expect_quad(2, 1, 1, 5, 4);
+    // Pattern 33 (col 3, row 1): horizontal corridor (T+B)
+    expect_quad(3, 1, 0, 2, 2); expect_quad(3, 1, 2, 2, 7);
+    // Pattern 34 (col 4, row 1): top-left outer corner
+    expect_quad(4, 1, 0, 0, 2); expect_quad(4, 1, 1, 1, 2);
+    expect_quad(4, 1, 2, 0, 3); expect_quad(4, 1, 3, 3, 5);
+    // Pattern 46 (col 4, row 2): isolated 1x1 tile
+    expect_quad(4, 2, 0, 0, 2); expect_quad(4, 2, 1, 5, 2);
+    expect_quad(4, 2, 2, 0, 7); expect_quad(4, 2, 3, 5, 7);
+    // Pattern 47 (col 5, row 2): preview tile
+    expect_quad(5, 2, 0, 0, 0); expect_quad(5, 2, 3, 1, 1);
+    tm.dispose();
+
+    // 2. Window 9-slice border & background stretch vs tile + cursor 4 edges + pause cycle.
+    Bitmap skin(192, 128, &backend);
+    // Background: left 64px green, right 64px blue
+    skin.fill_rect(0, 0, 64, 128, Color(0, 200, 0, 255));
+    skin.fill_rect(64, 0, 64, 128, Color(0, 0, 200, 255));
+    // Frame corners white, top/bottom edges split red (left 16px) / yellow (right 16px)
+    skin.fill_rect(128, 0, 64, 64, Color(240, 240, 240, 255));
+    skin.fill_rect(144, 0, 16, 16, Color(220, 0, 0, 255));
+    skin.fill_rect(160, 0, 16, 16, Color(220, 220, 0, 255));
+    // Cursor: corners cyan, center dark gray, top edge magenta, bottom edge orange,
+    // left edge lime, right edge purple.
+    skin.fill_rect(128, 64, 32, 32, Color(0, 255, 255, 255));
+    skin.fill_rect(136, 72, 16, 16, Color(50, 50, 50, 255));
+    skin.fill_rect(136, 64, 16, 8, Color(255, 0, 255, 255));
+    skin.fill_rect(136, 88, 16, 8, Color(255, 128, 0, 255));
+    skin.fill_rect(128, 72, 8, 16, Color(0, 255, 0, 255));
+    skin.fill_rect(152, 72, 8, 16, Color(128, 0, 255, 255));
+    // Pause frames: distinct RGB colors per 16x16 quadrant in (160, 64, 32, 32)
+    skin.fill_rect(160, 64, 16, 16, Color(10, 20, 30, 255));
+    skin.fill_rect(176, 64, 16, 16, Color(40, 50, 60, 255));
+    skin.fill_rect(160, 80, 16, 16, Color(70, 80, 90, 255));
+    skin.fill_rect(176, 80, 16, 16, Color(100, 110, 120, 255));
+
+    Window win(&gfx);
+    win.set_windowskin(&skin);
+    win.set_back_opacity(255);
+    win.set_stretch(true);
+    win.set_x(0);
+    win.set_y(0);
+    win.set_width(112);  // mw = 80 (> 2 * 32)
+    win.set_height(80);
+    win.set_active(false);  // deterministic 128 cursor opacity
+    win.set_cursor_rect(Rect(4, 4, 40, 32));
+    win.set_pause(true);
+    gfx.update();
+    auto sw_stretch = gfx.snap_to_bitmap();
+    // Stretched bg: right side (x=90, y=40) is blue half
+    CHECK(sw_stretch->get_pixel(90, 40).blue() > 180);
+    // Stretched top border: x=16..55 is red, x=56..95 is yellow
+    CHECK(near_color(sw_stretch->get_pixel(30, 4), 220, 0, 0, 255, 2));
+    CHECK(near_color(sw_stretch->get_pixel(70, 4), 220, 220, 0, 255, 2));
+    // Cursor edges must render (not blank bg)! inner=(16,16), cursor=(20,20,40,32)
+    // Active=false => cur_op=128 blended over green bg (0,200,0).
+    // Top edge at (40,22): magenta(255,0,255) over green(0,200,0) => r>100, b>100
+    const Color cur_top = sw_stretch->get_pixel(40, 22);
+    CHECK(cur_top.red() > 100 && cur_top.blue() > 100);
+    // Bottom edge at (40,48): orange(255,128,0) over green(0,200,0) => r>100, b<10
+    const Color cur_bot = sw_stretch->get_pixel(40, 48);
+    CHECK(cur_bot.red() > 100 && cur_bot.blue() < 10);
+    // Left edge at (22,36): lime(0,255,0) over green(0,200,0) => g>220, r<10
+    const Color cur_left = sw_stretch->get_pixel(22, 36);
+    CHECK(cur_left.green() > 220 && cur_left.red() < 10);
+    // Right edge at (58,36): purple(128,0,255) over green(0,200,0) => b>100, r>50
+    const Color cur_right = sw_stretch->get_pixel(58, 36);
+    CHECK(cur_right.blue() > 100 && cur_right.red() > 50);
+    // Pause frame 0 (tick incremented once by gfx.update() -> tick=1 -> pf=0)
+    CHECK(near_color(sw_stretch->get_pixel(56, 72), 10, 20, 30, 255, 2));
+
+    // Advance 8 ticks -> pause frame 1; switch to tiled mode (stretch=false).
+    win.set_stretch(false);
+    win.set_cursor_rect(Rect(0, 0, 0, 0));
+    for (int i = 0; i < 8; ++i) gfx.update();
+    auto sw_tile = gfx.snap_to_bitmap();
+    // Tiled top border repeats at +32px: x=16+32=48..63 is red again (vs stretched yellow)!
+    CHECK(near_color(sw_tile->get_pixel(52, 4), 220, 0, 0, 255, 2));
+    // Tiled bg (x=90 < 128) stays in left 64px green region? x=90 is in [64..127] => blue!
+    // Check x=60 (tiled green) vs x=70 (tiled blue).
+    CHECK(sw_tile->get_pixel(60, 40).green() > 180);
+    CHECK(sw_tile->get_pixel(70, 40).blue() > 180);
+    // Pause frame 1 at tick=9 -> (9/8)&3 == 1
+    CHECK(near_color(sw_tile->get_pixel(56, 72), 40, 50, 60, 255, 2));
+    win.dispose();
+
+    // 3. Bitmap edge cases: negative src_rect blt shift, opacity blend, stretch_blt,
+    // hue_change (-120/360/NaN), and clipped gradient_fill_rect (H & V).
+    Bitmap src(10, 10);
+    src.fill_rect(0, 0, 10, 10, Color(200, 0, 0, 255));
+    Bitmap dst(20, 20);
+    dst.fill_rect(0, 0, 20, 20, Color(0, 0, 100, 255));
+    // src_rect starts at x=-3 (3px outside left edge) -> dst starts writing at x=5+3=8
+    CHECK(dst.blt(5, 2, src, Rect(-3, 0, 10, 10), 128));
+    CHECK(near_color(dst.get_pixel(6, 5), 0, 0, 100, 255, 0));    // untouched
+    CHECK(dst.get_pixel(9, 5).red() > 90 && dst.get_pixel(9, 5).blue() > 40);  // blended
+    // Negative-dimension src_rect or dest_rect returns false safely
+    CHECK(!dst.blt(0, 0, src, Rect(0, 0, -4, 4), 255));
+    CHECK(!dst.stretch_blt(Rect(0, 0, -4, 4), src, src.rect(), 255));
+
+    // hue_change negative / 360 / NaN
+    Bitmap hue_bmp(4, 4);
+    hue_bmp.fill_rect(0, 0, 4, 4, Color(0, 255, 0, 255));
+    hue_bmp.hue_change(360.0);
+    CHECK(near_color(hue_bmp.get_pixel(1, 1), 0, 255, 0, 255, 0));
+    hue_bmp.hue_change(std::numeric_limits<double>::quiet_NaN());
+    CHECK(near_color(hue_bmp.get_pixel(1, 1), 0, 255, 0, 255, 0));
+    hue_bmp.hue_change(-120.0);  // Green -> Red
+    CHECK(near_color(hue_bmp.get_pixel(1, 1), 255, 0, 0, 255, 2));
+
+    // Clipped horizontal & vertical gradient_fill_rect
+    Bitmap grad(10, 10);
+    grad.gradient_fill_rect(-4, 0, 9, 2, Color(0, 0, 0, 255), Color(255, 0, 0, 255), false);
+    // col 0 corresponds to t = (0 - (-4)) / (9 - 1) = 4/8 = 0.5 -> ~128
+    CHECK(near_color(grad.get_pixel(0, 0), 128, 0, 0, 255, 2));
+    CHECK(near_color(grad.get_pixel(4, 0), 255, 0, 0, 255, 0));
+    grad.gradient_fill_rect(0, 0, 2, 11, Color(0, 0, 0, 255), Color(0, 200, 0, 255), true);
+    CHECK(near_color(grad.get_pixel(0, 0), 0, 0, 0, 255, 0));
+    CHECK(near_color(grad.get_pixel(0, 5), 0, 100, 0, 255, 2));
+}
+
 }  // namespace
 
 int main() {
@@ -789,6 +958,7 @@ int main() {
     test_scene_graph_pixels();
     test_lru_eviction();
     test_tex_pica_release_and_eviction_reload();
+    test_rgss1_graphics_audit();
 
     if (g_failures > 0) {
         std::cerr << "GRAPHICS TESTS FAILED: " << g_failures << " assertion(s) failed\n";

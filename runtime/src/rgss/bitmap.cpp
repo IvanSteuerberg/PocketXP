@@ -1235,7 +1235,7 @@ void Bitmap::set_pixel(std::int32_t x, std::int32_t y, const Color& color) {
 }
 
 void Bitmap::hue_change(double degrees) {
-    if (disposed_ || std::fmod(std::fabs(degrees), 360.0) == 0.0) return;
+    if (disposed_ || !std::isfinite(degrees) || std::fmod(std::fabs(degrees), 360.0) == 0.0) return;
     if (!ensure_mutable()) return;
     const std::size_t count = static_cast<std::size_t>(width_) * height_;
     for (std::size_t i = 0; i < count; ++i) {
