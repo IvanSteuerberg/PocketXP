@@ -102,6 +102,9 @@ public:
 
     void set_loop_points(std::uint32_t loop_start, std::uint32_t loop_length);
     void reset();
+    // Seeks to `target_sample` (clamped to `total_samples`). When `align_to_frame`
+    // is true, aligns down to a 14-sample DSP-ADPCM frame boundary for hardware chunks.
+    bool seek_sample(std::uint32_t target_sample, bool align_to_frame = false);
 
     std::uint32_t tell_sample() const noexcept { return current_sample_; }
     bool has_loop() const noexcept { return loop_length_ > 0; }

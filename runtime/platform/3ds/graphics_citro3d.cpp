@@ -266,6 +266,9 @@ void GraphicsCitro3DBackend::shutdown() {
         C3D_Fini();
         initialized_ = false;
     }
+    batch_active_ = false;
+    batch_vertex_count_ = 0;
+    invalidate_gpu_state();
     in_frame_ = false;
 }
 
@@ -322,6 +325,12 @@ void GraphicsCitro3DBackend::evict_for_bytes(std::size_t incoming_bytes, bool fo
         lru_.erase(victim_lru);
         auto it = textures_.find(victim_id);
         if (it != textures_.end()) {
+            if (in_frame_ && batch_active_ && batch_state_.texture_id == victim_id) {
+                flush_quad_batch();
+            }
+            if (gpu_state_valid_ && gpu_state_.texture_id == victim_id) {
+                gpu_state_valid_ = false;
+            }
             metrics_.texture_bytes_used = (it->second.byte_size <= metrics_.texture_bytes_used)
                                               ? (metrics_.texture_bytes_used - it->second.byte_size)
                                               : 0;
@@ -427,6 +436,9 @@ bool GraphicsCitro3DBackend::update_texture_region(pal::TextureHandle handle,
         return false;
     }
     TextureEntry& entry = it->second;
+    if (in_frame_ && batch_active_ && batch_state_.texture_id == handle.id) {
+        flush_quad_batch();
+    }
     touch_lru(handle.id, entry);
     if (!entry.tex.data || entry.format == pal::PixelFormat::ETC1 ||
         entry.format == pal::PixelFormat::ETC1A4) {
@@ -465,6 +477,12 @@ void GraphicsCitro3DBackend::destroy_texture(pal::TextureHandle handle) {
     if (!handle.valid()) return;
     auto it = textures_.find(handle.id);
     if (it != textures_.end()) {
+        if (in_frame_ && batch_active_ && batch_state_.texture_id == handle.id) {
+            flush_quad_batch();
+        }
+        if (gpu_state_valid_ && gpu_state_.texture_id == handle.id) {
+            gpu_state_valid_ = false;
+        }
         lru_.erase(it->second.lru_it);
         metrics_.texture_bytes_used = (it->second.byte_size <= metrics_.texture_bytes_used)
                                           ? (metrics_.texture_bytes_used - it->second.byte_size)
@@ -491,6 +509,10 @@ void GraphicsCitro3DBackend::begin_frame() {
     if (!initialized_) return;
     vbo_cursor_ = 0;
     vbo_flush_cursor_ = 0;
+    batch_active_ = false;
+    batch_start_ = 0;
+    batch_vertex_count_ = 0;
+    invalidate_gpu_state();
     metrics_.draw_calls = 0;
     in_frame_ = C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
     if (!in_frame_) return;
@@ -501,6 +523,8 @@ void GraphicsCitro3DBackend::begin_frame() {
     C3D_FrameDrawOn(scene_target_);
     C3D_SetViewport(0, 0, scene_pot_w_, scene_pot_h_);
     C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+    scissor_enabled_ = false;
+    scissor_state_valid_ = true;
     if (dvlb_) {
         C3D_BindProgram(&program_);
     }
@@ -509,6 +533,11 @@ void GraphicsCitro3DBackend::begin_frame() {
     }
     C3D_SetAttrInfo(&attr_info_);
     C3D_SetBufInfo(&buf_info_);
+}
+
+void GraphicsCitro3DBackend::invalidate_gpu_state() noexcept {
+    gpu_state_valid_ = false;
+    scissor_state_valid_ = false;
 }
 
 void GraphicsCitro3DBackend::reset_tev_passthrough() {
@@ -612,28 +641,18 @@ void GraphicsCitro3DBackend::configure_tev_for_cmd(const pal::SpriteDrawCmd& cmd
     const bool has_pos = (pos_r > 0.001f || pos_g > 0.001f || pos_b > 0.001f);
     const bool has_neg = (neg_r > 0.001f || neg_g > 0.001f || neg_b > 0.001f);
 
-    if (has_pos && has_neg && !has_color && next_stage <= 4) {
+    // Reserve one TEV stage for RGSS1 Color/flash when active so positive/negative
+    // Tone offsets and Color tint all fit cleanly (e.g. sunset Tone(60,-20,-40,0) + Color).
+    const int tone_stage_limit = has_color ? 4 : 5;
+    if (has_pos && next_stage <= tone_stage_limit) {
         C3D_TexEnv* sp = C3D_GetTexEnv(next_stage++);
         C3D_TexEnvSrc(sp, C3D_RGB, GPU_PREVIOUS, GPU_CONSTANT);
         C3D_TexEnvFunc(sp, C3D_RGB, GPU_ADD);
         C3D_TexEnvSrc(sp, C3D_Alpha, GPU_PREVIOUS);
         C3D_TexEnvFunc(sp, C3D_Alpha, GPU_REPLACE);
         C3D_TexEnvColor(sp, pack_tev_color(pos_r, pos_g, pos_b, 0.0f));
-
-        C3D_TexEnv* sn = C3D_GetTexEnv(next_stage++);
-        C3D_TexEnvSrc(sn, C3D_RGB, GPU_PREVIOUS, GPU_CONSTANT);
-        C3D_TexEnvFunc(sn, C3D_RGB, GPU_SUBTRACT);
-        C3D_TexEnvSrc(sn, C3D_Alpha, GPU_PREVIOUS);
-        C3D_TexEnvFunc(sn, C3D_Alpha, GPU_REPLACE);
-        C3D_TexEnvColor(sn, pack_tev_color(neg_r, neg_g, neg_b, 0.0f));
-    } else if (has_pos && next_stage <= 5) {
-        C3D_TexEnv* sp = C3D_GetTexEnv(next_stage++);
-        C3D_TexEnvSrc(sp, C3D_RGB, GPU_PREVIOUS, GPU_CONSTANT);
-        C3D_TexEnvFunc(sp, C3D_RGB, GPU_ADD);
-        C3D_TexEnvSrc(sp, C3D_Alpha, GPU_PREVIOUS);
-        C3D_TexEnvFunc(sp, C3D_Alpha, GPU_REPLACE);
-        C3D_TexEnvColor(sp, pack_tev_color(pos_r, pos_g, pos_b, 0.0f));
-    } else if (has_neg && next_stage <= 5) {
+    }
+    if (has_neg && next_stage <= tone_stage_limit) {
         C3D_TexEnv* sn = C3D_GetTexEnv(next_stage++);
         C3D_TexEnvSrc(sn, C3D_RGB, GPU_PREVIOUS, GPU_CONSTANT);
         C3D_TexEnvFunc(sn, C3D_RGB, GPU_SUBTRACT);
@@ -681,7 +700,24 @@ void GraphicsCitro3DBackend::emit_quad_vertices(const Vertex2D verts[6]) {
     const std::size_t base = vbo_cursor_;
     std::memcpy(vbo_ + base, verts, 6 * sizeof(Vertex2D));
     vbo_cursor_ += 6;
+    flush_vbo();
     C3D_DrawArrays(GPU_TRIANGLES, static_cast<int>(base), 6);
+}
+
+void GraphicsCitro3DBackend::flush_quad_batch() {
+    if (!batch_active_ || batch_vertex_count_ == 0) {
+        batch_active_ = false;
+        batch_vertex_count_ = 0;
+        return;
+    }
+    if (dvlb_ && vbo_) {
+        flush_vbo();
+        C3D_DrawArrays(GPU_TRIANGLES, static_cast<int>(batch_start_),
+                       static_cast<int>(batch_vertex_count_));
+        ++metrics_.draw_calls;
+    }
+    batch_active_ = false;
+    batch_vertex_count_ = 0;
 }
 
 void GraphicsCitro3DBackend::set_viewport(const pal::ViewportRect& viewport) {
@@ -689,9 +725,18 @@ void GraphicsCitro3DBackend::set_viewport(const pal::ViewportRect& viewport) {
 }
 
 void GraphicsCitro3DBackend::set_scissor(bool enabled, const pal::ViewportRect& rect) {
+    if (in_frame_ && scissor_state_valid_ && enabled == scissor_enabled_ &&
+        (!enabled || (rect.x == scissor_rect_.x && rect.y == scissor_rect_.y &&
+                      rect.width == scissor_rect_.width && rect.height == scissor_rect_.height))) {
+        return;
+    }
+    if (in_frame_) {
+        flush_quad_batch();
+    }
     scissor_enabled_ = enabled;
     scissor_rect_ = rect;
     if (!in_frame_) return;
+    scissor_state_valid_ = true;
     if (enabled) {
         const std::int32_t x0 = std::clamp<std::int32_t>(rect.x, 0, scene_pot_w_);
         const std::int32_t x1 = std::clamp<std::int32_t>(rect.x + rect.width, 0, scene_pot_w_);
@@ -723,10 +768,6 @@ void GraphicsCitro3DBackend::draw_quad(const pal::SpriteDrawCmd& cmd) {
     }
     TextureEntry& entry = it->second;
     touch_lru(cmd.texture.id, entry);
-
-    C3D_TexBind(0, &entry.tex);
-    configure_tev_for_cmd(cmd);
-    configure_blend(cmd.blend_type);
 
     float u0 = cmd.src_x / static_cast<float>(entry.pot_w);
     float u1 = (cmd.src_x + cmd.src_w) / static_cast<float>(entry.pot_w);
@@ -766,8 +807,40 @@ void GraphicsCitro3DBackend::draw_quad(const pal::SpriteDrawCmd& cmd) {
     const Vertex2D bl = xf(lx0, ly1, u0, v1);
     const Vertex2D br = xf(lx1, ly1, u1, v1);
     const Vertex2D quad[6] = {tl, tr, br, tl, br, bl};
-    emit_quad_vertices(quad);
-    ++metrics_.draw_calls;
+
+    const bool can_append_batch = batch_active_ && batch_state_.matches(cmd.texture.id, cmd) &&
+                                  vbo_ != nullptr && (vbo_cursor_ + 6 <= vbo_capacity_);
+    if (!can_append_batch) {
+        flush_quad_batch();
+        if (!gpu_state_valid_ || gpu_state_.texture_id != cmd.texture.id) {
+            C3D_TexBind(0, &entry.tex);
+        }
+        if (!gpu_state_valid_ || gpu_state_.color != cmd.color || gpu_state_.tone != cmd.tone) {
+            configure_tev_for_cmd(cmd);
+        }
+        if (!gpu_state_valid_ || gpu_state_.blend_type != cmd.blend_type) {
+            configure_blend(cmd.blend_type);
+        }
+        gpu_state_.texture_id = cmd.texture.id;
+        gpu_state_.blend_type = cmd.blend_type;
+        gpu_state_.color = cmd.color;
+        gpu_state_.tone = cmd.tone;
+        gpu_state_valid_ = true;
+
+        if (!vbo_ || vbo_cursor_ + 6 > vbo_capacity_) {
+            emit_quad_vertices(quad);
+            ++metrics_.draw_calls;
+            return;
+        }
+        batch_state_ = gpu_state_;
+        batch_start_ = vbo_cursor_;
+        batch_vertex_count_ = 0;
+        batch_active_ = true;
+    }
+
+    std::memcpy(vbo_ + vbo_cursor_, quad, 6 * sizeof(Vertex2D));
+    vbo_cursor_ += 6;
+    batch_vertex_count_ += 6;
 }
 
 void GraphicsCitro3DBackend::freeze_screen() {
@@ -819,6 +892,8 @@ void GraphicsCitro3DBackend::draw_transition(pal::TextureHandle mask_texture,
                                              float progress,
                                              std::uint32_t vague) {
     if (!in_frame_ || !has_freeze_) return;
+    flush_quad_batch();
+    invalidate_gpu_state();
     const float p = std::clamp(progress, 0.0f, 1.0f);
     const float v = std::max(static_cast<float>(vague) / 255.0f, 1.0f / 255.0f);
 
@@ -984,6 +1059,8 @@ void GraphicsCitro3DBackend::blit_bottom_hud() {
 
 void GraphicsCitro3DBackend::end_frame() {
     if (!in_frame_) return;
+    flush_quad_batch();
+    invalidate_gpu_state();
     blit_scene_to_top_screen();
     blit_bottom_hud();
     flush_vbo();

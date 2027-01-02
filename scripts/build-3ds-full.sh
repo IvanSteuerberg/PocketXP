@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # Builds PocketXP Nintendo 3DS (.3dsx) inside pocketxp-dev:latest.
 # Usage:
-#   scripts/build-3ds-full.sh [--ruby-dir /path/to/install-3ds/ruby] [--build-dir /tmp/build-3ds-full] [--out /path/to/pocketxp_full_3ds.3dsx] [--check-ci]
+#   scripts/build-3ds-full.sh [--ruby-dir /path/to/install-3ds/ruby] [--build-dir /tmp/build-3ds-full] [--out /path/to/pocketxp_full_3ds.3dsx] [--jobs N] [--check-ci]
 
 set -euo pipefail
 
@@ -11,6 +11,7 @@ RUBY_DIR="${REPO_ROOT}/third_party/install-3ds/ruby"
 BUILD_DIR="${REPO_ROOT}/build-3ds-full"
 CI_BUILD_DIR="${REPO_ROOT}/build-3ds-ci"
 OUT_3DSX=""
+JOBS="$(nproc)"
 CHECK_CI=0
 
 while [[ $# -gt 0 ]]; do
@@ -29,6 +30,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --out)
             OUT_3DSX="$2"
+            shift 2
+            ;;
+        --jobs|-j)
+            JOBS="$2"
             shift 2
             ;;
         --check-ci)
@@ -55,8 +60,8 @@ cmake -S "${REPO_ROOT}" -B "${BUILD_DIR}" -G Ninja \
     -DPOCKETXP_3DS_RUBY_DIR="${RUBY_DIR}" \
     -DCMAKE_BUILD_TYPE=Release
 
-echo "==> Building full 3DS target"
-cmake --build "${BUILD_DIR}" -j"$(nproc)"
+echo "==> Building full 3DS target (-j${JOBS})"
+cmake --build "${BUILD_DIR}" -j"${JOBS}"
 
 ls -lh "${BUILD_DIR}/pocketxp.elf" "${BUILD_DIR}/pocketxp.3dsx" "${BUILD_DIR}/pocketxp.smdh"
 
@@ -74,7 +79,7 @@ if [[ "${CHECK_CI}" -eq 1 ]]; then
         -DPOCKETXP_ENABLE_3DS_RUBY=OFF \
         -DCMAKE_BUILD_TYPE=Release
 
-    echo "==> Building CI-mode 3DS target"
-    cmake --build "${CI_BUILD_DIR}" -j"$(nproc)"
+    echo "==> Building CI-mode 3DS target (-j${JOBS})"
+    cmake --build "${CI_BUILD_DIR}" -j"${JOBS}"
     ls -lh "${CI_BUILD_DIR}/pocketxp.elf" "${CI_BUILD_DIR}/pocketxp.3dsx"
 fi

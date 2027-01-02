@@ -317,6 +317,17 @@ void AdpcmBlockStreamer::reset() {
     }
 }
 
+bool AdpcmBlockStreamer::seek_sample(std::uint32_t target_sample, bool align_to_frame) {
+    if (!open_) {
+        return false;
+    }
+    std::uint32_t clamped = std::min(target_sample, header_.total_samples);
+    if (align_to_frame && clamped < header_.total_samples) {
+        clamped -= static_cast<std::uint32_t>(clamped % kAdpcmSamplesPerFrame);
+    }
+    return seek_decode_state(clamped);
+}
+
 std::size_t AdpcmBlockStreamer::channel_byte_offset(std::uint32_t block_index,
                                                     std::uint8_t channel,
                                                     std::size_t offset_in_block) const noexcept {
