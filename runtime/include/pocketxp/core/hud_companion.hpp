@@ -11,6 +11,7 @@ namespace pocketxp::core {
 enum class HudTab : std::uint8_t {
     System = 0,
     Watch = 1,
+    Controls = 2,
 };
 
 struct HudRect {
@@ -102,9 +103,10 @@ namespace hud_layout {
 constexpr int kScreenW = 320;
 constexpr int kScreenH = 240;
 
-// Top header tab buttons (visible on both System and Watch tabs).
-constexpr HudRect kTabSys{154, 3, 44, 17};
-constexpr HudRect kTabWatch{202, 3, 56, 17};
+// Top header tab buttons (visible on System, Watch, and Controls tabs).
+constexpr HudRect kTabSys{116, 3, 40, 17};
+constexpr HudRect kTabWatch{160, 3, 52, 17};
+constexpr HudRect kTabCtrl{216, 3, 48, 17};
 constexpr int kHeaderMaxY = 24;
 
 // System tab bottom 6-button deck (6px margins, 4px gaps, 48x40 each).
@@ -116,7 +118,7 @@ constexpr HudRect kSysBtnHide{214, 194, 48, 40};
 constexpr HudRect kSysBtnExit{266, 194, 48, 40};
 constexpr int kSysDeckMinY = 192;
 
-// Watch tab Row 1 quick actions (four 74x34 buttons, 6px margins, 4px gaps).
+// Watch tab Row 1 quick actions (four 74x36 buttons, 6px margins, 4px gaps).
 constexpr HudRect kWatchBtnAutosave{6, 150, 74, 36};
 constexpr HudRect kWatchBtnSaveNow{84, 150, 74, 36};
 constexpr HudRect kWatchBtnMenuX{162, 150, 74, 36};
@@ -129,6 +131,22 @@ constexpr HudRect kWatchBtnFilter{110, 194, 48, 40};
 constexpr HudRect kWatchBtnSys{162, 194, 48, 40};
 constexpr HudRect kWatchBtnHide{214, 194, 48, 40};
 constexpr HudRect kWatchBtnExit{266, 194, 48, 40};
+
+// Controls quick-remapper tab layout.
+constexpr HudRect kCtrlBtnPreset{6, 28, 198, 28};
+constexpr HudRect kCtrlBtnReset{208, 28, 106, 28};
+constexpr HudRect kCtrlBtnMapA{6, 62, 74, 52};
+constexpr HudRect kCtrlBtnMapB{84, 62, 74, 52};
+constexpr HudRect kCtrlBtnMapX{162, 62, 74, 52};
+constexpr HudRect kCtrlBtnMapY{240, 62, 74, 52};
+constexpr HudRect kCtrlBtnMapL{6, 120, 74, 52};
+constexpr HudRect kCtrlBtnMapR{84, 120, 74, 52};
+constexpr HudRect kCtrlBtnMapZL{162, 120, 74, 52};
+constexpr HudRect kCtrlBtnMapZR{240, 120, 74, 52};
+constexpr HudRect kCtrlBtnSaveGame{6, 194, 100, 40};
+constexpr HudRect kCtrlBtnSaveGlobal{110, 194, 100, 40};
+constexpr HudRect kCtrlBtnSys{214, 194, 48, 40};
+constexpr HudRect kCtrlBtnExit{266, 194, 48, 40};
 
 }  // namespace hud_layout
 

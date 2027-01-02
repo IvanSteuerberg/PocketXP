@@ -11,36 +11,67 @@
 
 namespace pocketxp::platform3ds {
 
-Input3dsProfile Input3dsProfile::default_profile() {
-    Input3dsProfile p{};
-    p.up = KEY_DUP;
-    p.down = KEY_DDOWN;
-    p.left = KEY_DLEFT;
-    p.right = KEY_DRIGHT;
-    p.btn_a = KEY_X;
-    p.btn_b = KEY_B;
-    p.btn_c = KEY_A;
-    p.btn_x = KEY_Y;
-    p.btn_y = KEY_ZL;
-    p.btn_z = KEY_ZR;
-    p.btn_l = KEY_L;
-    p.btn_r = KEY_R;
-    p.btn_f5 = KEY_SELECT;
-    p.btn_f8 = KEY_START;
-    p.right_click_mask = KEY_ZL;
-    p.circle_pad_deadzone = 40;
-    p.cstick_deadzone = 32;
-    p.cstick_scroll_enabled = true;
-    return p;
+namespace {
+
+constexpr std::array<pal::Button, 17> kAllRgssButtons = {{
+    pal::Button::Up,
+    pal::Button::Down,
+    pal::Button::Left,
+    pal::Button::Right,
+    pal::Button::A,
+    pal::Button::B,
+    pal::Button::C,
+    pal::Button::X,
+    pal::Button::Y,
+    pal::Button::Z,
+    pal::Button::L,
+    pal::Button::R,
+    pal::Button::F5,
+    pal::Button::F6,
+    pal::Button::F7,
+    pal::Button::F8,
+    pal::Button::F9,
+}};
+
+std::uint32_t build_physical_mask(u32 held,
+                                  const circlePosition& cpad,
+                                  const circlePosition& cstick,
+                                  std::int16_t cpad_dz,
+                                  std::int16_t cstick_dz) noexcept {
+    using input::PhysicalInput;
+    using input::physical_bit;
+    std::uint32_t mask = 0;
+    if (held & KEY_A) mask |= physical_bit(PhysicalInput::A);
+    if (held & KEY_B) mask |= physical_bit(PhysicalInput::B);
+    if (held & KEY_X) mask |= physical_bit(PhysicalInput::X);
+    if (held & KEY_Y) mask |= physical_bit(PhysicalInput::Y);
+    if (held & KEY_L) mask |= physical_bit(PhysicalInput::L);
+    if (held & KEY_R) mask |= physical_bit(PhysicalInput::R);
+    if (held & KEY_ZL) mask |= physical_bit(PhysicalInput::ZL);
+    if (held & KEY_ZR) mask |= physical_bit(PhysicalInput::ZR);
+    if (held & KEY_DUP) mask |= physical_bit(PhysicalInput::DUp);
+    if (held & KEY_DDOWN) mask |= physical_bit(PhysicalInput::DDown);
+    if (held & KEY_DLEFT) mask |= physical_bit(PhysicalInput::DLeft);
+    if (held & KEY_DRIGHT) mask |= physical_bit(PhysicalInput::DRight);
+    if (held & KEY_START) mask |= physical_bit(PhysicalInput::Start);
+    if (held & KEY_SELECT) mask |= physical_bit(PhysicalInput::Select);
+
+    if (cpad.dy > cpad_dz) mask |= physical_bit(PhysicalInput::CPadUp);
+    if (cpad.dy < -cpad_dz) mask |= physical_bit(PhysicalInput::CPadDown);
+    if (cpad.dx < -cpad_dz) mask |= physical_bit(PhysicalInput::CPadLeft);
+    if (cpad.dx > cpad_dz) mask |= physical_bit(PhysicalInput::CPadRight);
+
+    if (cstick.dy > cstick_dz) mask |= physical_bit(PhysicalInput::CStickUp);
+    if (cstick.dy < -cstick_dz) mask |= physical_bit(PhysicalInput::CStickDown);
+    if (cstick.dx < -cstick_dz) mask |= physical_bit(PhysicalInput::CStickLeft);
+    if (cstick.dx > cstick_dz) mask |= physical_bit(PhysicalInput::CStickRight);
+    return mask;
 }
 
-Input3dsProfile Input3dsProfile::left_shoulder_right_click_profile() {
-    Input3dsProfile p = default_profile();
-    p.right_click_mask = KEY_L | KEY_ZL;
-    return p;
-}
+}  // namespace
 
-Input3ds::Input3ds() : profile_(Input3dsProfile::default_profile()) {}
+Input3ds::Input3ds()
+    : control_profile_(input::ControlProfile::from_preset(input::ControlPreset::Standard)) {}
 
 Input3ds::~Input3ds() {
     shutdown();
@@ -52,6 +83,8 @@ bool Input3ds::init() {
     }
     core_.reset();
     raw_touch_ = {};
+    pending_sys_actions_ = {};
+    prev_phys_held_mask_ = 0;
     pulsed_buttons_mask_ = 0;
     cstick_scroll_accum_ = 0;
     initialized_ = true;
@@ -61,6 +94,8 @@ bool Input3ds::init() {
 void Input3ds::shutdown() {
     initialized_ = false;
     raw_touch_ = {};
+    pending_sys_actions_ = {};
+    prev_phys_held_mask_ = 0;
     pulsed_buttons_mask_ = 0;
     core_.reset();
 }
@@ -92,66 +127,43 @@ void Input3ds::update() {
     const std::uint64_t now_us = static_cast<std::uint64_t>(osGetTime()) * 1000ULL;
     core_.begin_frame(now_us);
 
-    const bool dir_up = ((held & profile_.up) != 0) || (cpad.dy > profile_.circle_pad_deadzone);
-    const bool dir_down =
-        ((held & profile_.down) != 0) || (cpad.dy < -profile_.circle_pad_deadzone);
-    const bool dir_left =
-        ((held & profile_.left) != 0) || (cpad.dx < -profile_.circle_pad_deadzone);
-    const bool dir_right =
-        ((held & profile_.right) != 0) || (cpad.dx > profile_.circle_pad_deadzone);
+    const std::uint32_t phys_held = build_physical_mask(
+        held, cpad, cstick, control_profile_.circle_pad_deadzone, control_profile_.cstick_deadzone);
+    const std::uint32_t phys_down = phys_held & ~prev_phys_held_mask_;
+    prev_phys_held_mask_ = phys_held;
 
-    struct Mapping {
-        pal::Button button;
-        bool down;
-    };
-    const std::array<Mapping, 14> mappings = {{
-        {pal::Button::Up, dir_up},
-        {pal::Button::Down, dir_down},
-        {pal::Button::Left, dir_left},
-        {pal::Button::Right, dir_right},
-        {pal::Button::A, (held & profile_.btn_a) != 0},
-        {pal::Button::B, (held & profile_.btn_b) != 0},
-        {pal::Button::C, (held & profile_.btn_c) != 0},
-        {pal::Button::X, (held & profile_.btn_x) != 0},
-        {pal::Button::Y, (held & profile_.btn_y) != 0},
-        {pal::Button::Z, (held & profile_.btn_z) != 0},
-        {pal::Button::L, (held & profile_.btn_l) != 0},
-        {pal::Button::R, (held & profile_.btn_r) != 0},
-        {pal::Button::F5, (held & profile_.btn_f5) != 0},
-        {pal::Button::F8, (held & profile_.btn_f8) != 0},
-    }};
+    const input::EvaluatedControls eval =
+        input::evaluate_physical_controls(control_profile_, phys_held, phys_down);
+
+    if (eval.toggle_turbo_triggered) pending_sys_actions_.toggle_turbo = true;
+    if (eval.toggle_hud_triggered) pending_sys_actions_.toggle_hud = true;
+    if (eval.toggle_stretch_triggered) pending_sys_actions_.toggle_stretch = true;
+    if (eval.quick_save_triggered) pending_sys_actions_.quick_save = true;
 
     const std::uint32_t pulsed_mask = pulsed_buttons_mask_;
     pulsed_buttons_mask_ = 0;
 
-    for (const auto& m : mappings) {
-        const auto idx = static_cast<std::uint32_t>(m.button);
+    for (pal::Button btn : kAllRgssButtons) {
+        const auto idx = static_cast<std::uint32_t>(btn);
         const bool pulsed = (idx < input::InputCore::kMaxButtons) &&
                             ((pulsed_mask & (1u << idx)) != 0);
-        const bool effective_down = m.down || pulsed;
-        core_.set_button_state(m.button, effective_down);
-        const std::uint32_t mapped_vk = input::button_to_default_vk(m.button);
+        const bool effective_down = eval.button_down(btn) || pulsed;
+        core_.set_button_state(btn, effective_down);
+        const std::uint32_t mapped_vk = input::button_to_default_vk(btn);
         if (mapped_vk != 0 && effective_down) {
             core_.set_key_state(mapped_vk, true);
         }
     }
 
-    // Optional C-Stick vertical scroll (throttled cleanly to ~10 Hz steps).
+    // Optional C-Stick / action vertical scroll (throttled cleanly to ~10 Hz steps).
     std::int32_t scroll_v = 0;
-    if (profile_.cstick_scroll_enabled) {
-        if (cstick.dy > profile_.cstick_deadzone) {
-            ++cstick_scroll_accum_;
-            if (cstick_scroll_accum_ % 6 == 1) {
-                scroll_v = 1;
-            }
-        } else if (cstick.dy < -profile_.cstick_deadzone) {
-            ++cstick_scroll_accum_;
-            if (cstick_scroll_accum_ % 6 == 1) {
-                scroll_v = -1;
-            }
-        } else {
-            cstick_scroll_accum_ = 0;
+    if (eval.scroll_v_dir != 0) {
+        ++cstick_scroll_accum_;
+        if (cstick_scroll_accum_ % 6 == 1) {
+            scroll_v = eval.scroll_v_dir;
         }
+    } else {
+        cstick_scroll_accum_ = 0;
     }
 
     const bool raw_touching = (held & KEY_TOUCH) != 0;
@@ -171,11 +183,10 @@ void Input3ds::update() {
         static_cast<std::int32_t>(touch.py) >= touch_block_y_ &&
         static_cast<std::int32_t>(touch.py) < touch_block_y_ + touch_block_h_;
     const bool touching = raw_touching && !in_blocked_hud;
-    const bool right_mod = (held & profile_.right_click_mask) != 0;
     core_.touch_mouse().update(touching,
                                static_cast<std::int32_t>(touch.px),
                                static_cast<std::int32_t>(touch.py),
-                               right_mod,
+                               eval.right_click_held,
                                now_us,
                                scroll_v);
 

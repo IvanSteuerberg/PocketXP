@@ -9,6 +9,7 @@ set(_pxp_audio_input_sources
     "${_pxp_audio_input_root}/runtime/src/audio/ogg_decoder.cpp"
     "${_pxp_audio_input_root}/runtime/src/audio/adpcm_stream.cpp"
     "${_pxp_audio_input_root}/runtime/src/audio/audio_state.cpp"
+    "${_pxp_audio_input_root}/runtime/src/input/control_profile.cpp"
     "${_pxp_audio_input_root}/runtime/src/input/input_manager.cpp"
 )
 

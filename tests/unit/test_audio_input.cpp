@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -15,6 +16,7 @@
 #include "pocketxp/audio/audio_state.hpp"
 #include "pocketxp/audio/ogg_decoder.hpp"
 #include "pocketxp/audio/wav_decoder.hpp"
+#include "pocketxp/input/control_profile.hpp"
 #include "pocketxp/input/input_manager.hpp"
 
 namespace {
@@ -1098,6 +1100,116 @@ void test_audio_me_bgm_ducking_edge_cases() {
     audio.shutdown();
 }
 
+void test_control_profile_presets_overrides_and_new3ds_bindings() {
+    using namespace pocketxp::input;
+    namespace fs = std::filesystem;
+
+    // 1. Standard preset + New 3DS ZL / ZR / C-Stick defaults.
+    const ControlProfile std_prof = ControlProfile::from_preset(ControlPreset::Standard);
+    CHECK(std_prof.preset == ControlPreset::Standard);
+    CHECK(std_prof.binding(PhysicalInput::A) == ControlAction::RgssC);
+    CHECK(std_prof.binding(PhysicalInput::B) == ControlAction::RgssB);
+    CHECK(std_prof.binding(PhysicalInput::X) == ControlAction::RgssA);
+    CHECK(std_prof.binding(PhysicalInput::ZL) == ControlAction::SysToggleTurbo);
+    CHECK(std_prof.binding(PhysicalInput::ZR) == ControlAction::RgssF5);
+    CHECK(std_prof.binding(PhysicalInput::CStickUp) == ControlAction::RgssF6);
+    CHECK(std_prof.binding(PhysicalInput::CStickDown) == ControlAction::RgssF7);
+    CHECK(std_prof.binding(PhysicalInput::CStickLeft) == ControlAction::RgssY);
+    CHECK(std_prof.binding(PhysicalInput::CStickRight) == ControlAction::RgssZ);
+
+    // Evaluate New 3DS ZL (edge turbo toggle) + ZR (F5) + C-Stick Up (F6) + L (RMB mod).
+    const std::uint32_t held_mask =
+        physical_bit(PhysicalInput::ZL) | physical_bit(PhysicalInput::ZR) |
+        physical_bit(PhysicalInput::CStickUp) | physical_bit(PhysicalInput::L);
+    const std::uint32_t down_mask = physical_bit(PhysicalInput::ZL);
+    const EvaluatedControls eval = evaluate_physical_controls(std_prof, held_mask, down_mask);
+    CHECK(eval.toggle_turbo_triggered);
+    CHECK(eval.button_down(pocketxp::pal::Button::F5));
+    CHECK(eval.button_down(pocketxp::pal::Button::F6));
+    CHECK(eval.button_down(pocketxp::pal::Button::L));
+    CHECK(eval.right_click_held);
+
+    // Holding ZL on subsequent frame does NOT re-trigger turbo toggle.
+    const EvaluatedControls eval2 = evaluate_physical_controls(std_prof, held_mask, 0U);
+    CHECK(!eval2.toggle_turbo_triggered);
+
+    // 2. Built-in presets cycle & distinct bindings.
+    CHECK(next_control_preset(ControlPreset::Standard) == ControlPreset::ActionRunOnB);
+    CHECK(next_control_preset(ControlPreset::ActionRunOnB) == ControlPreset::LeftHanded);
+    CHECK(next_control_preset(ControlPreset::LeftHanded) == ControlPreset::Standard);
+
+    const ControlProfile run_b = ControlProfile::from_preset(ControlPreset::ActionRunOnB);
+    CHECK(run_b.binding(PhysicalInput::B) == ControlAction::RgssA);  // Run/Shift
+    CHECK(run_b.binding(PhysicalInput::Y) == ControlAction::RgssB);  // Cancel
+
+    const ControlProfile lefty = ControlProfile::from_preset(ControlPreset::LeftHanded);
+    CHECK(lefty.binding(PhysicalInput::L) == ControlAction::RgssC);
+    CHECK(lefty.binding(PhysicalInput::X) == ControlAction::RgssUp);
+    CHECK(lefty.binding(PhysicalInput::CStickRight) == ControlAction::RgssRight);
+
+    // 3. INI serialization round-trip + global & per-game override precedence.
+    std::error_code ec;
+    const fs::path tmp_dir = fs::temp_directory_path(ec) / "pocketxp_control_profile_test";
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+
+    const fs::path global_ini = tmp_dir / "controls.ini";
+    const fs::path game_ini = tmp_dir / "game_controls.ini";
+
+    ControlProfile custom_global = ControlProfile::from_preset(ControlPreset::ActionRunOnB);
+    custom_global.circle_pad_deadzone = 52;
+    custom_global.cstick_deadzone = 28;
+    custom_global.cstick_scroll_enabled = true;
+    CHECK(save_control_profile_file(global_ini.string(), custom_global));
+
+    // Per-game override only tweaks ZR -> SYS_QUICKSAVE and C-Stick Left -> F9.
+    {
+        std::FILE* fp = std::fopen(game_ini.string().c_str(), "wb");
+        CHECK(fp != nullptr);
+        const char* override_txt =
+            "# Per-game override\n"
+            "zr = SYS_QUICKSAVE\n"
+            "cstick_left = F9\n"
+            "bogus_key = ignored_value\n";
+        std::fwrite(override_txt, 1, std::strlen(override_txt), fp);
+        std::fclose(fp);
+    }
+
+    const ControlProfile eff =
+        load_effective_control_profile(global_ini.string(), game_ini.string());
+    CHECK(eff.preset == ControlPreset::Custom);
+    CHECK(eff.circle_pad_deadzone == 52);
+    CHECK(eff.cstick_deadzone == 28);
+    CHECK(eff.cstick_scroll_enabled);
+    CHECK(eff.binding(PhysicalInput::B) == ControlAction::RgssA);  // Inherited from global ActionRunOnB
+    CHECK(eff.binding(PhysicalInput::ZR) == ControlAction::SysQuickSave);  // Overridden per-game
+    CHECK(eff.binding(PhysicalInput::CStickLeft) == ControlAction::RgssF9);  // Overridden per-game
+
+    const EvaluatedControls eval_game = evaluate_physical_controls(
+        eff,
+        physical_bit(PhysicalInput::ZR) | physical_bit(PhysicalInput::CStickLeft) |
+            physical_bit(PhysicalInput::CStickDown),
+        physical_bit(PhysicalInput::ZR));
+    CHECK(eval_game.quick_save_triggered);
+    CHECK(eval_game.button_down(pocketxp::pal::Button::F9));
+    CHECK(eval_game.scroll_v_dir == -1);
+
+    // 4. Malformed INI never crashes and clamps deadzones safely.
+    ControlProfile malformed = ControlProfile::from_preset(ControlPreset::Standard);
+    parse_control_profile_ini(
+        "preset = invalid_preset\n"
+        "circle_pad_deadzone = 9999\n"
+        "cstick_deadzone = -500\n"
+        "a = NOT_AN_ACTION\n"
+        "===\n",
+        malformed);
+    CHECK(malformed.circle_pad_deadzone == 140);
+    CHECK(malformed.cstick_deadzone == 5);
+    CHECK(malformed.binding(PhysicalInput::A) == ControlAction::RgssC);
+
+    fs::remove_all(tmp_dir, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -1109,6 +1221,7 @@ int main() {
     test_adpcm_se_cache_headless();
     test_input_mappings_and_cadence();
     test_touch_to_mouse_and_text();
+    test_control_profile_presets_overrides_and_new3ds_bindings();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "FAILED: %d check(s) failed\n", g_failures);

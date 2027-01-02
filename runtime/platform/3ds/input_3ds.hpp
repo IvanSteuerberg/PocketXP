@@ -5,34 +5,18 @@
 #include <cstdint>
 #include <string>
 
+#include "pocketxp/input/control_profile.hpp"
 #include "pocketxp/input/input_manager.hpp"
 #include "pocketxp/pal/input.hpp"
 
 namespace pocketxp::platform3ds {
 
-// Remappable 3DS physical HID bitmask to RGSS1 logical button profile.
-struct Input3dsProfile {
-    std::uint32_t up = 0;
-    std::uint32_t down = 0;
-    std::uint32_t left = 0;
-    std::uint32_t right = 0;
-    std::uint32_t btn_a = 0;   // RGSS1 A (default X / Shift)
-    std::uint32_t btn_b = 0;   // RGSS1 B (default B / Escape)
-    std::uint32_t btn_c = 0;   // RGSS1 C (default A / Enter)
-    std::uint32_t btn_x = 0;   // RGSS1 X (default Y)
-    std::uint32_t btn_y = 0;   // RGSS1 Y (default ZL)
-    std::uint32_t btn_z = 0;   // RGSS1 Z (default ZR)
-    std::uint32_t btn_l = 0;   // RGSS1 L (default L)
-    std::uint32_t btn_r = 0;   // RGSS1 R (default R)
-    std::uint32_t btn_f5 = 0;  // RGSS1 F5 (default Select)
-    std::uint32_t btn_f8 = 0;  // RGSS1 F8 (default Start)
-    std::uint32_t right_click_mask = 0;  // Holding this while touching emits RMB (0x02)
-    std::int16_t circle_pad_deadzone = 40;
-    std::int16_t cstick_deadzone = 32;
-    bool cstick_scroll_enabled = true;
-
-    static Input3dsProfile default_profile();
-    static Input3dsProfile left_shoulder_right_click_profile();
+// Latched edge-triggered PocketXP system actions produced by ControlProfile bindings.
+struct PendingSystemActions {
+    bool toggle_turbo = false;
+    bool toggle_hud = false;
+    bool toggle_stretch = false;
+    bool quick_save = false;
 };
 
 // Nintendo 3DS HID + bottom touchscreen touch-to-mouse + swkbd backend.
@@ -70,8 +54,16 @@ public:
                             std::size_t max_length,
                             std::string& out_text) override;
 
-    void set_profile(const Input3dsProfile& profile) noexcept { profile_ = profile; }
-    const Input3dsProfile& profile() const noexcept { return profile_; }
+    void set_control_profile(const input::ControlProfile& profile) noexcept {
+        control_profile_ = profile;
+    }
+    const input::ControlProfile& control_profile() const noexcept { return control_profile_; }
+
+    PendingSystemActions consume_pending_system_actions() noexcept {
+        const PendingSystemActions out = pending_sys_actions_;
+        pending_sys_actions_ = {};
+        return out;
+    }
 
     // Blocks touches within a bottom-screen HUD rect from generating game mouse clicks.
     void set_touch_blocked_rect(bool enabled,
@@ -93,7 +85,9 @@ public:
 
 private:
     input::InputCore core_{};
-    Input3dsProfile profile_{};
+    input::ControlProfile control_profile_{};
+    PendingSystemActions pending_sys_actions_{};
+    std::uint32_t prev_phys_held_mask_ = 0;
     pal::RawTouchState raw_touch_{};
     std::uint32_t pulsed_buttons_mask_ = 0;
     bool touch_block_enabled_ = false;

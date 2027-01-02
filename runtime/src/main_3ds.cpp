@@ -28,6 +28,7 @@
 #include "pocketxp/config/user_config.hpp"
 #include "pocketxp/core/frame_timing.hpp"
 #include "pocketxp/core/hud_companion.hpp"
+#include "pocketxp/input/control_profile.hpp"
 #include "pocketxp/ruby/engine.hpp"
 #include "sprite2d_embedded.h"
 
@@ -49,6 +50,7 @@ constexpr const char* kAutorunPath = "sdmc:/pocketxp_3ds_autorun";
 constexpr const char* kDefaultScreenshotPath = "sdmc:/pocketxp_3ds_frame.png";
 constexpr const char* kBaseDir = "sdmc:/3ds/pocketxp";
 constexpr const char* kConfigIniPath = "sdmc:/3ds/pocketxp/config.ini";
+constexpr const char* kControlsIniPath = "sdmc:/3ds/pocketxp/controls.ini";
 constexpr const char* kBootPxpPath = "sdmc:/3ds/pocketxp/boot.pxp";
 constexpr const char* kGamesDir = "sdmc:/3ds/pocketxp/games";
 constexpr const char* kSavesDir = "sdmc:/3ds/pocketxp/saves";
@@ -313,10 +315,12 @@ std::vector<GameEntry> scan_games_dir(const char* dir_path) {
 std::string run_game_picker(const std::vector<GameEntry>& entries,
                             const char* model_name,
                             unsigned long long linear_free_bytes,
-                            bool has_dspfirm) {
+                            bool has_dspfirm,
+                            pocketxp::input::ControlProfile& global_controls) {
     consoleInit(GFX_TOP, nullptr);
     std::size_t selected = 0;
     bool dirty = true;
+    std::string status_banner;
     const double linear_mib = static_cast<double>(linear_free_bytes) / (1024.0 * 1024.0);
 
     while (aptMainLoop()) {
@@ -324,6 +328,15 @@ std::string run_game_picker(const std::vector<GameEntry>& entries,
         const u32 k_down = hidKeysDown();
         if (k_down & KEY_START) {
             return {};
+        }
+        if (k_down & KEY_L) {
+            const auto next_preset = pocketxp::input::next_control_preset(global_controls.preset);
+            global_controls = pocketxp::input::ControlProfile::from_preset(next_preset);
+            const bool ok = pocketxp::input::save_control_profile_file(kControlsIniPath, global_controls);
+            status_banner = std::string("Controls: ") +
+                            pocketxp::input::control_preset_label(global_controls.preset) +
+                            (ok ? " (saved)" : " (save failed)");
+            dirty = true;
         }
         if (!entries.empty()) {
             if ((k_down & KEY_DOWN) && selected + 1 < entries.size()) {
@@ -349,10 +362,15 @@ std::string run_game_picker(const std::vector<GameEntry>& entries,
                         model_name,
                         linear_mib);
             std::printf("  D-Pad: Select   A: Launch   START: Exit\n");
+            std::printf("  L: Controls [%s]\n",
+                        pocketxp::input::control_preset_label(global_controls.preset));
             std::printf("==============================================\n");
             if (!has_dspfirm) {
                 std::printf("  [!] Audio OFF: missing %s\n", kDspFirmPath);
                 std::printf("      Dump DSP firmware to enable 3DS sound.\n");
+            }
+            if (!status_banner.empty()) {
+                std::printf("  [*] %s\n", status_banner.c_str());
             }
             std::printf("\n");
             if (entries.empty()) {
@@ -360,7 +378,7 @@ std::string run_game_picker(const std::vector<GameEntry>& entries,
                 std::printf("Copy a .pxp archive or game folder there,\n");
                 std::printf("or place a default archive at:\n  %s\n", kBootPxpPath);
             } else {
-                const std::size_t max_rows = has_dspfirm ? 16 : 14;
+                const std::size_t max_rows = has_dspfirm ? 14 : 12;
                 const std::size_t start = (selected >= max_rows) ? (selected - max_rows + 1) : 0;
                 const std::size_t end = std::min(entries.size(), start + max_rows);
                 for (std::size_t i = start; i < end; ++i) {
@@ -482,6 +500,9 @@ struct HudSnapshot {
     std::string clock_date = "2000-01-01";
     std::string session_time = "00:00:00";
     bool custom_bottom_attached = false;
+    pocketxp::input::ControlProfile controls =
+        pocketxp::input::ControlProfile::from_preset(pocketxp::input::ControlPreset::Standard);
+    std::string ctrl_status;
 };
 
 class PtmuGuard {
@@ -626,23 +647,79 @@ public:
             return;
         }
 
-        // Shared header bar with [SYS] and [WATCH] tabs.
+        // Shared header bar with [SYS], [WATCH], and [CTRL] tabs.
         fill_rect(0, 0, kW, 24, c_hdr);
         fill_rect(0, 22, kW, 2, c_cyan);
         char title[48];
-        std::snprintf(title, sizeof(title), "POCKETXP %s", pocketxp::kVersionString);
+        std::snprintf(title, sizeof(title), "PXP %s", pocketxp::kVersionString);
         draw_text(8, 8, title, 1, c_white);
 
+        const bool is_sys = (s.active_tab == pocketxp::core::HudTab::System);
         const bool is_watch = (s.active_tab == pocketxp::core::HudTab::Watch);
+        const bool is_ctrl = (s.active_tab == pocketxp::core::HudTab::Controls);
         draw_button(layout::kTabSys, "SYS",
-                    !is_watch ? c_cyan_bg : c_btn_bg,
-                    !is_watch ? c_cyan : c_border,
-                    !is_watch ? c_white : c_dim);
+                    is_sys ? c_cyan_bg : c_btn_bg,
+                    is_sys ? c_cyan : c_border,
+                    is_sys ? c_white : c_dim);
         draw_button(layout::kTabWatch, "WATCH",
                     is_watch ? c_cyan_bg : c_btn_bg,
                     is_watch ? c_cyan : c_border,
                     is_watch ? c_white : c_dim);
+        draw_button(layout::kTabCtrl, "CTRL",
+                    is_ctrl ? c_cyan_bg : c_btn_bg,
+                    is_ctrl ? c_cyan : c_border,
+                    is_ctrl ? c_white : c_dim);
         draw_text(276, 8, s.model_short, 1, c_green);
+
+        if (is_ctrl) {
+            using pocketxp::input::PhysicalInput;
+            char preset_btn[40];
+            std::snprintf(preset_btn, sizeof(preset_btn), "PRESET: %s",
+                          pocketxp::input::control_preset_label(s.controls.preset));
+            draw_button(layout::kCtrlBtnPreset, preset_btn, c_cyan_bg, c_cyan, c_white);
+            draw_button(layout::kCtrlBtnReset, "RESET STD", c_btn_bg, c_btn_border, c_amber);
+
+            auto draw_remap_tile = [&](const pocketxp::core::HudRect& r,
+                                       const char* phys_lbl,
+                                       PhysicalInput phys) {
+                const auto act = s.controls.binding(phys);
+                const bool is_sys_act =
+                    (act == pocketxp::input::ControlAction::SysToggleTurbo ||
+                     act == pocketxp::input::ControlAction::SysQuickSave ||
+                     act == pocketxp::input::ControlAction::SysToggleStretch ||
+                     act == pocketxp::input::ControlAction::SysToggleHud);
+                draw_box(r.x, r.y, r.w, r.h, c_card, is_sys_act ? c_amber : c_btn_border);
+                draw_text(r.x + 6, r.y + 8, phys_lbl, 1, c_dim);
+                std::string act_lbl = pocketxp::input::control_action_name(act);
+                if (act_lbl.size() > 10) {
+                    act_lbl = act_lbl.substr(0, 10);
+                }
+                const int tw = static_cast<int>(act_lbl.size()) * 6 - 1;
+                const int tx = r.x + std::max(4, (r.w - tw) / 2);
+                draw_text(tx, r.y + 28, act_lbl.c_str(), 1, is_sys_act ? c_amber : c_cyan);
+            };
+
+            draw_remap_tile(layout::kCtrlBtnMapA, "3DS A", PhysicalInput::A);
+            draw_remap_tile(layout::kCtrlBtnMapB, "3DS B", PhysicalInput::B);
+            draw_remap_tile(layout::kCtrlBtnMapX, "3DS X", PhysicalInput::X);
+            draw_remap_tile(layout::kCtrlBtnMapY, "3DS Y", PhysicalInput::Y);
+            draw_remap_tile(layout::kCtrlBtnMapL, "3DS L", PhysicalInput::L);
+            draw_remap_tile(layout::kCtrlBtnMapR, "3DS R", PhysicalInput::R);
+            draw_remap_tile(layout::kCtrlBtnMapZL, "N3DS ZL", PhysicalInput::ZL);
+            draw_remap_tile(layout::kCtrlBtnMapZR, "N3DS ZR", PhysicalInput::ZR);
+
+            if (!s.ctrl_status.empty()) {
+                draw_text(8, 179, s.ctrl_status.substr(0, 48).c_str(), 1, c_green);
+            } else {
+                draw_text(8, 179, "TAP TILE TO REMAP  C-STK:F6/F7/Y/Z", 1, c_dim);
+            }
+
+            draw_button(layout::kCtrlBtnSaveGame, "SAVE GAME", c_green_bg, c_green, c_white);
+            draw_button(layout::kCtrlBtnSaveGlobal, "SAVE GLB", c_btn_bg, c_cyan, c_white);
+            draw_button(layout::kCtrlBtnSys, "SYS", c_cyan_bg, c_cyan, c_white);
+            draw_button(layout::kCtrlBtnExit, "EXIT", c_red_bg, c_red, c_white);
+            return;
+        }
 
         if (is_watch) {
             // Card 1: Live 3DS system clock & session timer.
@@ -1069,6 +1146,9 @@ int main(int argc, char* argv[]) {
     ensure_dir(kSavesDir);
     ensure_dir(kPluginsDir);
 
+    pocketxp::input::ControlProfile global_controls =
+        pocketxp::input::load_effective_control_profile(kControlsIniPath);
+
     const AutorunConfig autorun = load_autorun_config();
     std::string chosen_game;
     if (autorun.enabled) {
@@ -1105,7 +1185,7 @@ int main(int argc, char* argv[]) {
         const auto games = scan_games_dir(kGamesDir);
         const bool has_dspfirm = file_exists(kDspFirmPath);
         logger.logf("dspfirm=%d path=%s", has_dspfirm ? 1 : 0, kDspFirmPath);
-        chosen_game = run_game_picker(games, model_name, boot_lin_free, has_dspfirm);
+        chosen_game = run_game_picker(games, model_name, boot_lin_free, has_dspfirm, global_controls);
         if (chosen_game.empty()) {
             logger.logf("picker cancelled by user");
             gfxExit();
@@ -1115,6 +1195,7 @@ int main(int argc, char* argv[]) {
 
     const std::string game_slug = sanitize_game_slug(chosen_game);
     const std::string game_save_dir = std::string(kSavesDir) + "/" + game_slug;
+    const std::string game_controls_ini_path = game_save_dir + "/controls.ini";
     ensure_dir(game_save_dir.c_str());
     logger.logf("selected_game=%s slug=%s save_dir=%s",
                 chosen_game.c_str(), game_slug.c_str(), game_save_dir.c_str());
@@ -1126,6 +1207,15 @@ int main(int argc, char* argv[]) {
     pocketxp::platform::n3ds::GraphicsCitro3DBackend gfx(kSprite2dShbin_data, kSprite2dShbin_size);
     pocketxp::platform3ds::AudioNdsp audio;
     pocketxp::platform3ds::Input3ds input;
+
+    pocketxp::input::ControlProfile active_controls =
+        pocketxp::input::load_effective_control_profile(kControlsIniPath, game_controls_ini_path);
+    input.set_control_profile(active_controls);
+    std::string ctrl_status_msg;
+    logger.logf("controls_ini preset=%s global=%s game_override=%d",
+                pocketxp::input::control_preset_id(active_controls.preset),
+                kControlsIniPath,
+                file_exists(game_controls_ini_path.c_str()) ? 1 : 0);
 
     pocketxp::config::UserConfig user_cfg;
     const bool cfg_loaded = pocketxp::config::load_user_config_file(kConfigIniPath, user_cfg);
@@ -1192,7 +1282,8 @@ int main(int argc, char* argv[]) {
             input.set_touch_blocked_rect(false, 0, 0, 0, 0);
             return;
         }
-        if (hud_tab == pocketxp::core::HudTab::Watch) {
+        if (hud_tab == pocketxp::core::HudTab::Watch ||
+            hud_tab == pocketxp::core::HudTab::Controls) {
             input.set_touch_blocked_rect(true, 0, 0, layout::kScreenW, layout::kScreenH);
         } else {
             input.set_touch_blocked_rect(true, 0, layout::kSysDeckMinY,
@@ -1264,6 +1355,8 @@ int main(int argc, char* argv[]) {
         snap.expanded = hud_expanded;
         snap.active_tab = hud_tab;
         snap.battery = cached_battery;
+        snap.controls = active_controls;
+        snap.ctrl_status = ctrl_status_msg;
 
         const u64 elapsed_ms = osGetTime() >= session_start_ms
                                    ? (osGetTime() - session_start_ms)
@@ -1426,6 +1519,22 @@ int main(int argc, char* argv[]) {
             apply_turbo_mode(!turbo_mode);
         }
 
+        // Apply edge-triggered ControlProfile system actions (e.g. New 3DS ZL -> 2X Turbo).
+        const auto sys_act = input.consume_pending_system_actions();
+        if (sys_act.toggle_turbo) {
+            apply_turbo_mode(!turbo_mode);
+        }
+        if (sys_act.toggle_stretch) {
+            gfx.set_stretch_top_screen(!gfx.stretch_top_screen());
+            persist_user_config();
+            hud_dirty = true;
+        }
+        if (sys_act.quick_save && engine_ptr && engine_ptr->is_initialized()) {
+            const bool saved = engine_ptr->trigger_autosave_now(false);
+            logger.logf("[ctrl] sys_quicksave ok=%d", saved ? 1 : 0);
+            hud_dirty = true;
+        }
+
         const bool cur_bottom_active =
             (engine_ptr && engine_ptr->is_initialized() && engine_ptr->bottom_screen_active());
         if (cur_bottom_active != prev_bottom_active) {
@@ -1436,14 +1545,14 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // System / Watch HUD touch hit-testing (skipped while custom BottomScreen owns bottom LCD).
+        // System / Watch / Controls HUD touch hit-testing (skipped while custom BottomScreen owns bottom LCD).
         if (!cur_bottom_active && hud_expanded && (down & KEY_TOUCH)) {
             touchPosition tp{};
             hidTouchRead(&tp);
             const int tx = static_cast<int>(tp.px);
             const int ty = static_cast<int>(tp.py);
 
-            // Header tab switches work from either tab.
+            // Header tab switches work from any tab.
             if (layout::kTabSys.contains(tx, ty)) {
                 if (hud_tab != pocketxp::core::HudTab::System) {
                     hud_tab = pocketxp::core::HudTab::System;
@@ -1456,6 +1565,80 @@ int main(int argc, char* argv[]) {
                     cached_battery = ptmu_guard.poll();
                     update_touch_block();
                     hud_dirty = true;
+                }
+            } else if (layout::kTabCtrl.contains(tx, ty)) {
+                if (hud_tab != pocketxp::core::HudTab::Controls) {
+                    hud_tab = pocketxp::core::HudTab::Controls;
+                    ctrl_status_msg.clear();
+                    update_touch_block();
+                    hud_dirty = true;
+                }
+            } else if (hud_tab == pocketxp::core::HudTab::Controls) {
+                using pocketxp::input::PhysicalInput;
+                auto cycle_phys = [&](PhysicalInput phys) {
+                    const auto next_act =
+                        pocketxp::input::next_remappable_action(active_controls.binding(phys));
+                    active_controls.set_binding(phys, next_act);
+                    active_controls.preset = pocketxp::input::ControlPreset::Custom;
+                    input.set_control_profile(active_controls);
+                    ctrl_status_msg = std::string(pocketxp::input::physical_input_name(phys)) +
+                                      " -> " + pocketxp::input::control_action_name(next_act);
+                    hud_dirty = true;
+                };
+                if (layout::kCtrlBtnPreset.contains(tx, ty)) {
+                    const auto next_p =
+                        pocketxp::input::next_control_preset(active_controls.preset);
+                    active_controls = pocketxp::input::ControlProfile::from_preset(next_p);
+                    input.set_control_profile(active_controls);
+                    ctrl_status_msg = std::string("PRESET: ") +
+                                      pocketxp::input::control_preset_label(active_controls.preset);
+                    hud_dirty = true;
+                } else if (layout::kCtrlBtnReset.contains(tx, ty)) {
+                    active_controls = pocketxp::input::ControlProfile::from_preset(
+                        pocketxp::input::ControlPreset::Standard);
+                    input.set_control_profile(active_controls);
+                    ctrl_status_msg = "RESET TO STANDARD";
+                    hud_dirty = true;
+                } else if (layout::kCtrlBtnMapA.contains(tx, ty)) {
+                    cycle_phys(PhysicalInput::A);
+                } else if (layout::kCtrlBtnMapB.contains(tx, ty)) {
+                    cycle_phys(PhysicalInput::B);
+                } else if (layout::kCtrlBtnMapX.contains(tx, ty)) {
+                    cycle_phys(PhysicalInput::X);
+                } else if (layout::kCtrlBtnMapY.contains(tx, ty)) {
+                    cycle_phys(PhysicalInput::Y);
+                } else if (layout::kCtrlBtnMapL.contains(tx, ty)) {
+                    cycle_phys(PhysicalInput::L);
+                } else if (layout::kCtrlBtnMapR.contains(tx, ty)) {
+                    cycle_phys(PhysicalInput::R);
+                } else if (layout::kCtrlBtnMapZL.contains(tx, ty)) {
+                    cycle_phys(PhysicalInput::ZL);
+                } else if (layout::kCtrlBtnMapZR.contains(tx, ty)) {
+                    cycle_phys(PhysicalInput::ZR);
+                } else if (layout::kCtrlBtnSaveGame.contains(tx, ty)) {
+                    const bool ok = pocketxp::input::save_control_profile_file(
+                        game_controls_ini_path, active_controls);
+                    ctrl_status_msg = ok ? "SAVED GAME CONTROLS.INI" : "SAVE GAME FAILED";
+                    logger.logf("[ctrl] save_game ok=%d path=%s", ok ? 1 : 0, game_controls_ini_path.c_str());
+                    hud_dirty = true;
+                } else if (layout::kCtrlBtnSaveGlobal.contains(tx, ty)) {
+                    const bool ok = pocketxp::input::save_control_profile_file(
+                        kControlsIniPath, active_controls);
+                    ctrl_status_msg = ok ? "SAVED GLOBAL CONTROLS.INI" : "SAVE GLOBAL FAILED";
+                    logger.logf("[ctrl] save_global ok=%d path=%s", ok ? 1 : 0, kControlsIniPath);
+                    hud_dirty = true;
+                } else if (layout::kCtrlBtnSys.contains(tx, ty)) {
+                    hud_tab = pocketxp::core::HudTab::System;
+                    update_touch_block();
+                    hud_dirty = true;
+                } else if (layout::kCtrlBtnExit.contains(tx, ty)) {
+                    logger.logf("ctrl_btn -> EXIT requested at frame %llu",
+                                static_cast<unsigned long long>(frame_idx));
+                    user_exit_requested = true;
+                    if (engine_ptr) {
+                        engine_ptr->options().max_frames = std::max<std::uint64_t>(1, frame_idx);
+                    }
+                    return;
                 }
             } else if (hud_tab == pocketxp::core::HudTab::Watch) {
                 if (layout::kWatchBtnAutosave.contains(tx, ty)) {
