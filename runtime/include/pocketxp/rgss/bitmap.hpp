@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -70,6 +71,9 @@ struct BitmapPage {
     bool pre_swizzled = false;
     bool dirty = false;
     Rect dirty_rect{};
+    // Byte size of the packed TEX_PICA payload; survives CPU-side release so
+    // on-demand reloads can validate what the loader returns.
+    std::uint32_t payload_bytes = 0;
     std::vector<std::uint8_t> raw_bytes;  // Static packed TEX_PICA bytes prior to CoW promotion.
     pal::TextureHandle handle{};
 };
@@ -99,13 +103,22 @@ public:
     static std::unique_ptr<Bitmap> load_file(const std::string& path,
                                              pal::IGraphicsBackend* backend = nullptr,
                                              std::string* error = nullptr);
+    // A view whose owner keeps even a temporary linear-RAM allocation alive
+    // through one upload or CPU read. Nothing pins that allocation afterwards.
+    struct PackedPageData {
+        std::shared_ptr<const std::uint8_t> bytes;
+        std::size_t size = 0;
+    };
+    using PackedPageLoader = std::function<PackedPageData(std::size_t)>;
+
     // Creates a lazy static packed bitmap backed by PXP v1 TEX_PICA pre-swizzled pages.
     // Supports arbitrary 2D grids (e.g., 48k px wide strips or 24k px tall tilesets).
     static std::unique_ptr<Bitmap> from_tex_pica(
         const pal::TexPicaHeader& header,
         const std::vector<pal::TexPageDesc>& page_descs,
-        const std::vector<std::vector<std::uint8_t>>& page_payloads,
-        pal::IGraphicsBackend* backend = nullptr);
+        std::vector<std::vector<std::uint8_t>> page_payloads,
+        pal::IGraphicsBackend* backend = nullptr,
+        PackedPageLoader loader = nullptr);
 
     void attach_backend(pal::IGraphicsBackend* backend);
     void detach_backend() noexcept;
@@ -122,6 +135,9 @@ public:
                height_ > pal::TexPicaHeader::kMaxPageDimension;
     }
     bool is_static_packed() const noexcept { return static_packed_; }
+
+    // Bytes of packed page payloads currently resident on the CPU side (test hook).
+    std::size_t resident_packed_bytes() const noexcept;
 
     Font& font() noexcept { return font_; }
     const Font& font() const noexcept { return font_; }
@@ -229,6 +245,7 @@ private:
     bool ensure_mutable();
     std::vector<std::uint8_t> decode_all_to_rgba() const;
     bool upload_page(BitmapPage& page, pal::IGraphicsBackend& backend);
+    const std::uint8_t* packed_page_bytes(std::size_t index, PackedPageData& scratch) const;
     static void union_rect(Rect& dst, const Rect& add) noexcept;
 
     std::int32_t width_ = 0;
@@ -240,6 +257,7 @@ private:
     bool static_packed_ = false;
     bool disposed_ = true;
     Font font_{};
+    PackedPageLoader packed_page_loader_;
     std::vector<std::uint8_t> pixels_;  // Tightly packed RGBA8 (width_ * height_ * 4).
     std::vector<BitmapPage> pages_;
     pal::IGraphicsBackend* bound_backend_ = nullptr;

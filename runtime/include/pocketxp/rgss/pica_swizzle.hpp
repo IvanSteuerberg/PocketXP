@@ -223,7 +223,9 @@ inline void decode_etc1_block_4x4(std::uint64_t block,
                                   std::uint32_t dst_y,
                                   std::uint32_t logical_w,
                                   std::uint32_t logical_h,
-                                  std::uint8_t* out_rgba) noexcept {
+                                  std::uint8_t* out_rgba,
+                                  std::uint32_t stride_pixels = 0) noexcept {
+    if (!stride_pixels) stride_pixels = logical_w;
     static constexpr int kEtc1ModifierTable[8][4] = {
         {2, 8, -2, -8},
         {5, 17, -5, -17},
@@ -294,7 +296,7 @@ inline void decode_etc1_block_4x4(std::uint64_t block,
             }
 
             const std::size_t out_off =
-                (static_cast<std::size_t>(py) * logical_w + px) * 4U;
+                (static_cast<std::size_t>(py) * stride_pixels + px) * 4U;
             out_rgba[out_off + 0] = clamp_u8_int(base[0] + mod);
             out_rgba[out_off + 1] = clamp_u8_int(base[1] + mod);
             out_rgba[out_off + 2] = clamp_u8_int(base[2] + mod);
@@ -311,8 +313,10 @@ inline bool unswizzle_pica_to_rgba(const std::uint8_t* src_pica,
                                    std::uint32_t logical_w,
                                    std::uint32_t logical_h,
                                    pal::PixelFormat fmt,
-                                   std::uint8_t* out_rgba) noexcept {
-    if (!src_pica || !out_rgba || src_w_pot < 8 || src_h_pot < 8) {
+                                   std::uint8_t* out_rgba,
+                                  std::uint32_t stride_pixels = 0) noexcept {
+    if (!stride_pixels) stride_pixels = logical_w;
+    if (stride_pixels < logical_w || !src_pica || !out_rgba || src_w_pot < 8 || src_h_pot < 8) {
         return false;
     }
     const std::size_t required = calc_texture_bytes(src_w_pot, src_h_pot, fmt);
@@ -327,7 +331,7 @@ inline bool unswizzle_pica_to_rgba(const std::uint8_t* src_pica,
         for (std::uint32_t y = 0; y < ch; ++y) {
             for (std::uint32_t x = 0; x < cw; ++x) {
                 const std::uint32_t idx = tiled_texel_index(x, y, src_w_pot);
-                const std::size_t off = (static_cast<std::size_t>(y) * logical_w + x) * 4U;
+                const std::size_t off = (static_cast<std::size_t>(y) * stride_pixels + x) * 4U;
                 unpack_pica_rgba8(in32[idx], out_rgba[off], out_rgba[off + 1], out_rgba[off + 2],
                                   out_rgba[off + 3]);
             }
@@ -339,7 +343,7 @@ inline bool unswizzle_pica_to_rgba(const std::uint8_t* src_pica,
         for (std::uint32_t y = 0; y < ch; ++y) {
             for (std::uint32_t x = 0; x < cw; ++x) {
                 const std::uint32_t idx = tiled_texel_index(x, y, src_w_pot);
-                const std::size_t off = (static_cast<std::size_t>(y) * logical_w + x) * 4U;
+                const std::size_t off = (static_cast<std::size_t>(y) * stride_pixels + x) * 4U;
                 unpack_pica_rgba5551(in16[idx], out_rgba[off], out_rgba[off + 1], out_rgba[off + 2],
                                      out_rgba[off + 3]);
             }
@@ -351,7 +355,7 @@ inline bool unswizzle_pica_to_rgba(const std::uint8_t* src_pica,
         for (std::uint32_t y = 0; y < ch; ++y) {
             for (std::uint32_t x = 0; x < cw; ++x) {
                 const std::uint32_t idx = tiled_texel_index(x, y, src_w_pot);
-                const std::size_t off = (static_cast<std::size_t>(y) * logical_w + x) * 4U;
+                const std::size_t off = (static_cast<std::size_t>(y) * stride_pixels + x) * 4U;
                 unpack_pica_rgba4444(in16[idx], out_rgba[off], out_rgba[off + 1], out_rgba[off + 2],
                                      out_rgba[off + 3]);
             }
@@ -379,7 +383,7 @@ inline bool unswizzle_pica_to_rgba(const std::uint8_t* src_pica,
                     }
                     decode_etc1_block_4x4(color_val, has_alpha ? &alpha_val : nullptr,
                                           tx * 8U + sx, ty * 8U + sy, logical_w, logical_h,
-                                          out_rgba);
+                                          out_rgba, stride_pixels);
                     offset += block_stride;
                 }
             }

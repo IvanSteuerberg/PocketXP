@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <memory>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -423,6 +425,53 @@ void test_2d_paged_mega_and_cow() {
     CHECK(!packed->is_static_packed());
     CHECK(near_color(packed->get_pixel(2, 2), 10, 20, 250, 255, 0));
     CHECK(packed->get_pixel(10, 2).green() > 200);  // page 1 decoded intact
+
+    // Simulate transient archive buffers. Neither upload nor get_pixel may
+    // retain the scratch owner, even when the backend evicts the texture.
+    std::weak_ptr<const std::uint8_t> last_read;
+    int reads = 0;
+    bool truncate = false;
+    auto loader = [&](std::size_t index) -> Bitmap::PackedPageData {
+        ++reads;
+        auto bytes = std::make_shared<std::vector<std::uint8_t>>(payloads.at(index));
+        std::shared_ptr<const std::uint8_t> view(bytes, bytes->data());
+        last_read = view;
+        return {view, bytes->size() - (truncate ? 1u : 0u)};
+    };
+    auto streamed = Bitmap::from_tex_pica(hdr, descs, {}, &backend, loader);
+    CHECK(streamed && streamed->resident_packed_bytes() == 0);
+    if (!streamed) return;
+    const Rect left(0, 0, 8, 8);
+    streamed->sync_to_backend(backend, &left);
+    const auto first = streamed->pages()[0].handle;
+    CHECK(backend.texture_alive(first) && !streamed->pages()[1].handle);
+    CHECK(reads == 1 && last_read.expired());
+    streamed->sync_to_backend(backend, &left);
+    CHECK(reads == 1);
+    backend.destroy_texture(first);
+    CHECK(!backend.texture_alive(first));
+    streamed->sync_to_backend(backend, &left);
+    CHECK(reads == 2 && backend.texture_alive(streamed->pages()[0].handle));
+    CHECK(streamed->get_pixel(10, 2).green() > 200);
+    CHECK(reads == 3 && last_read.expired() && streamed->resident_packed_bytes() == 0);
+
+    // A short read must not permanently replace a valid bitmap with blank pixels.
+    truncate = true;
+    streamed->set_pixel(0, 0, Color(1, 2, 3, 255));
+    CHECK(streamed->is_static_packed() && streamed->raw_data().empty());
+    truncate = false;
+    Bitmap moved(std::move(*streamed));
+    moved.set_pixel(0, 0, Color(1, 2, 3, 255));
+    CHECK(!moved.is_static_packed() && last_read.expired());
+    CHECK(near_color(moved.get_pixel(0, 0), 1, 2, 3, 255, 0));
+    CHECK(moved.get_pixel(0, 7).red() > 200 && moved.get_pixel(15, 7).green() > 200);
+    moved.sync_to_backend(backend, &left);
+    backend.destroy_texture(moved.pages()[0].handle);
+    moved.sync_to_backend(backend, &left);
+    CHECK(backend.texture_alive(moved.pages()[0].handle));
+
+    descs[0].byte_size -= 1;
+    CHECK(!Bitmap::from_tex_pica(hdr, descs, {}, &backend, loader));
 }
 
 void test_scene_graph_pixels() {
