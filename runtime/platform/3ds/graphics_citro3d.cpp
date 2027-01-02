@@ -916,9 +916,10 @@ void GraphicsCitro3DBackend::draw_transition(pal::TextureHandle mask_texture,
                                              float progress,
                                              std::uint32_t vague) {
     if (!in_frame_ || !has_freeze_) return;
+    const float p = std::clamp(progress, 0.0f, 1.0f);
+    if (p >= 1.0f) return;
     flush_quad_batch();
     invalidate_gpu_state();
-    const float p = std::clamp(progress, 0.0f, 1.0f);
 
     C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
     C3D_TexBind(0, &freeze_tex_);

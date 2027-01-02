@@ -1417,35 +1417,43 @@ void Bitmap::blur() {
     if (disposed_ || width_ <= 0 || height_ <= 0 || !ensure_mutable()) return;
     const std::vector<std::uint8_t> src = pixels_;
     for (std::int32_t y = 0; y < height_; ++y) {
+        const std::int32_t y0 = std::max<std::int32_t>(0, y - 1);
+        const std::int32_t y2 = std::min<std::int32_t>(height_ - 1, y + 1);
+        const std::uint8_t* row0 = src.data() + static_cast<std::size_t>(y0) * width_ * 4U;
+        const std::uint8_t* row1 = src.data() + static_cast<std::size_t>(y) * width_ * 4U;
+        const std::uint8_t* row2 = src.data() + static_cast<std::size_t>(y2) * width_ * 4U;
+        std::uint8_t* dst_row = pixels_.data() + static_cast<std::size_t>(y) * width_ * 4U;
+
         for (std::int32_t x = 0; x < width_; ++x) {
-            double acc_r = 0.0;
-            double acc_g = 0.0;
-            double acc_b = 0.0;
-            double acc_a = 0.0;
-            double samples = 0.0;
-            for (std::int32_t ky = -1; ky <= 1; ++ky) {
-                const std::int32_t sy = std::clamp<std::int32_t>(y + ky, 0, height_ - 1);
-                for (std::int32_t kx = -1; kx <= 1; ++kx) {
-                    const std::int32_t sx = std::clamp<std::int32_t>(x + kx, 0, width_ - 1);
-                    const std::size_t soff = (static_cast<std::size_t>(sy) * width_ + sx) * 4U;
-                    const double a = src[soff + 3] / 255.0;
-                    acc_r += src[soff] * a;
-                    acc_g += src[soff + 1] * a;
-                    acc_b += src[soff + 2] * a;
-                    acc_a += src[soff + 3];
-                    samples += 1.0;
+            const std::size_t x0 = static_cast<std::size_t>(std::max<std::int32_t>(0, x - 1)) * 4U;
+            const std::size_t x1 = static_cast<std::size_t>(x) * 4U;
+            const std::size_t x2 = static_cast<std::size_t>(std::min<std::int32_t>(width_ - 1, x + 1)) * 4U;
+
+            std::uint32_t acc_r = 0;
+            std::uint32_t acc_g = 0;
+            std::uint32_t acc_b = 0;
+            std::uint32_t acc_a = 0;
+            const std::uint8_t* rows[3] = {row0, row1, row2};
+            const std::size_t cols[3] = {x0, x1, x2};
+            for (int r = 0; r < 3; ++r) {
+                for (int c = 0; c < 3; ++c) {
+                    const std::uint8_t* p = rows[r] + cols[c];
+                    const std::uint32_t a = p[3];
+                    acc_r += static_cast<std::uint32_t>(p[0]) * a;
+                    acc_g += static_cast<std::uint32_t>(p[1]) * a;
+                    acc_b += static_cast<std::uint32_t>(p[2]) * a;
+                    acc_a += a;
                 }
             }
-            const std::size_t doff = (static_cast<std::size_t>(y) * width_ + x) * 4U;
-            const double out_a = acc_a / samples;
-            if (out_a > 0.0) {
-                const double norm = 255.0 / acc_a;
-                pixels_[doff] = to_u8(acc_r * norm);
-                pixels_[doff + 1] = to_u8(acc_g * norm);
-                pixels_[doff + 2] = to_u8(acc_b * norm);
-                pixels_[doff + 3] = to_u8(out_a);
+            std::uint8_t* out = dst_row + x1;
+            if (acc_a > 0U) {
+                const std::uint32_t half_a = acc_a / 2U;
+                out[0] = static_cast<std::uint8_t>(std::min<std::uint32_t>(255U, (acc_r + half_a) / acc_a));
+                out[1] = static_cast<std::uint8_t>(std::min<std::uint32_t>(255U, (acc_g + half_a) / acc_a));
+                out[2] = static_cast<std::uint8_t>(std::min<std::uint32_t>(255U, (acc_b + half_a) / acc_a));
+                out[3] = static_cast<std::uint8_t>(std::min<std::uint32_t>(255U, (acc_a + 4U) / 9U));
             } else {
-                pixels_[doff] = pixels_[doff + 1] = pixels_[doff + 2] = pixels_[doff + 3] = 0;
+                out[0] = out[1] = out[2] = out[3] = 0;
             }
         }
     }
@@ -1453,48 +1461,58 @@ void Bitmap::blur() {
 }
 
 void Bitmap::radial_blur(double angle_deg, std::int32_t division) {
-    if (disposed_ || width_ <= 0 || height_ <= 0 || division < 2 || !ensure_mutable()) return;
+    if (disposed_ || width_ <= 0 || height_ <= 0 || !std::isfinite(angle_deg) || division < 2 ||
+        !ensure_mutable()) {
+        return;
+    }
+    if (std::fabs(angle_deg) < 1e-6) {
+        return;
+    }
+    const std::int32_t clamped_div = std::clamp<std::int32_t>(division, 2, 360);
     const std::vector<std::uint8_t> src = pixels_;
     const double cx = (width_ - 1) * 0.5;
     const double cy = (height_ - 1) * 0.5;
     const double total_rad = angle_deg * (kPi / 180.0);
 
-    std::vector<double> cos_t(static_cast<std::size_t>(division));
-    std::vector<double> sin_t(static_cast<std::size_t>(division));
-    for (std::int32_t i = 0; i < division; ++i) {
+    std::vector<double> cos_t(static_cast<std::size_t>(clamped_div));
+    std::vector<double> sin_t(static_cast<std::size_t>(clamped_div));
+    for (std::int32_t i = 0; i < clamped_div; ++i) {
         const double theta =
-            -0.5 * total_rad + total_rad * (static_cast<double>(i) / (division - 1));
-        cos_t[i] = std::cos(theta);
-        sin_t[i] = std::sin(theta);
+            -0.5 * total_rad + total_rad * (static_cast<double>(i) / (clamped_div - 1));
+        cos_t[static_cast<std::size_t>(i)] = std::cos(theta);
+        sin_t[static_cast<std::size_t>(i)] = std::sin(theta);
     }
 
+    const std::uint32_t div_u = static_cast<std::uint32_t>(clamped_div);
     for (std::int32_t y = 0; y < height_; ++y) {
         const double ry = y - cy;
         for (std::int32_t x = 0; x < width_; ++x) {
             const double rx = x - cx;
-            double acc_r = 0.0;
-            double acc_g = 0.0;
-            double acc_b = 0.0;
-            double acc_a = 0.0;
-            for (std::int32_t i = 0; i < division; ++i) {
-                const std::int32_t sx = static_cast<std::int32_t>(std::lround(cx + rx * cos_t[i] - ry * sin_t[i]));
-                const std::int32_t sy = static_cast<std::int32_t>(std::lround(cy + rx * sin_t[i] + ry * cos_t[i]));
+            std::uint32_t acc_r = 0;
+            std::uint32_t acc_g = 0;
+            std::uint32_t acc_b = 0;
+            std::uint32_t acc_a = 0;
+            for (std::int32_t i = 0; i < clamped_div; ++i) {
+                const std::size_t ti = static_cast<std::size_t>(i);
+                const std::int32_t sx =
+                    static_cast<std::int32_t>(std::lround(cx + rx * cos_t[ti] - ry * sin_t[ti]));
+                const std::int32_t sy =
+                    static_cast<std::int32_t>(std::lround(cy + rx * sin_t[ti] + ry * cos_t[ti]));
                 if (sx < 0 || sy < 0 || sx >= width_ || sy >= height_) continue;
                 const std::size_t soff = (static_cast<std::size_t>(sy) * width_ + sx) * 4U;
-                const double a = src[soff + 3] / 255.0;
-                acc_r += src[soff] * a;
-                acc_g += src[soff + 1] * a;
-                acc_b += src[soff + 2] * a;
-                acc_a += src[soff + 3];
+                const std::uint32_t a = src[soff + 3];
+                acc_r += static_cast<std::uint32_t>(src[soff]) * a;
+                acc_g += static_cast<std::uint32_t>(src[soff + 1]) * a;
+                acc_b += static_cast<std::uint32_t>(src[soff + 2]) * a;
+                acc_a += a;
             }
             const std::size_t doff = (static_cast<std::size_t>(y) * width_ + x) * 4U;
-            const double out_a = acc_a / division;
-            if (out_a > 0.0) {
-                const double norm = 255.0 / acc_a;
-                pixels_[doff] = to_u8(acc_r * norm);
-                pixels_[doff + 1] = to_u8(acc_g * norm);
-                pixels_[doff + 2] = to_u8(acc_b * norm);
-                pixels_[doff + 3] = to_u8(out_a);
+            if (acc_a > 0U) {
+                const std::uint32_t half_a = acc_a / 2U;
+                pixels_[doff] = static_cast<std::uint8_t>(std::min<std::uint32_t>(255U, (acc_r + half_a) / acc_a));
+                pixels_[doff + 1] = static_cast<std::uint8_t>(std::min<std::uint32_t>(255U, (acc_g + half_a) / acc_a));
+                pixels_[doff + 2] = static_cast<std::uint8_t>(std::min<std::uint32_t>(255U, (acc_b + half_a) / acc_a));
+                pixels_[doff + 3] = static_cast<std::uint8_t>(std::min<std::uint32_t>(255U, (acc_a + div_u / 2U) / div_u));
             } else {
                 pixels_[doff] = pixels_[doff + 1] = pixels_[doff + 2] = pixels_[doff + 3] = 0;
             }
@@ -1557,26 +1575,6 @@ void Bitmap::draw_text(std::int32_t x,
     const std::uint8_t out_b = to_u8(font_.out_color.blue());
     const std::uint8_t out_a = to_u8(font_.out_color.alpha());
 
-    Rect dirty{};
-    auto stamp_glyph = [&](const FontManager::GlyphBitmap& g, std::int32_t gx, std::int32_t gy,
-                           std::uint8_t r, std::uint8_t gr, std::uint8_t b, std::uint8_t a) {
-        if (a == 0) return;
-        for (std::int32_t row = 0; row < g.height; ++row) {
-            const std::int32_t dy = gy + row;
-            if (dy < clip.y || dy >= clip.y + clip.height) continue;
-            for (std::int32_t col = 0; col < g.width; ++col) {
-                const std::int32_t dx = gx + col;
-                if (dx < clip.x || dx >= clip.x + clip.width) continue;
-                const std::uint8_t cov = g.coverage[static_cast<std::size_t>(row) * g.width + col];
-                if (cov == 0) continue;
-                const std::uint8_t eff_a = static_cast<std::uint8_t>((cov * a + 127) / 255);
-                alpha_over(pixels_.data() + (static_cast<std::size_t>(dy) * width_ + dx) * 4U, r,
-                           gr, b, eff_a);
-                union_rect(dirty, Rect(dx, dy, 1, 1));
-            }
-        }
-    };
-
     struct PositionedGlyph {
         FontManager::GlyphBitmap bmp;
         std::int32_t x = 0;
@@ -1605,25 +1603,121 @@ void Bitmap::draw_text(std::int32_t x,
         g.y = baseline - g.bmp.bearing_y;
     }
 
-    if (font_.shadow) {
-        const std::uint8_t sa = static_cast<std::uint8_t>(fg_a * 0.65);
-        for (const auto& g : glyphs) {
-            stamp_glyph(g.bmp, g.x + 1, g.y + 1, 0, 0, 0, sa);
+    // Compute a tight clipped bounding box for the line (including outline/shadow margins)
+    // so outline and shadow composite ONCE per pixel via max-coverage instead of
+    // double-blending overlapping 8-neighbor passes (critical for semi-transparent out_color).
+    std::int32_t min_x = clip.x + clip.width;
+    std::int32_t min_y = clip.y + clip.height;
+    std::int32_t max_x = clip.x;
+    std::int32_t max_y = clip.y;
+    const std::int32_t pad = (font_.outline && font_.shadow) ? 2 : ((font_.outline || font_.shadow) ? 1 : 0);
+    for (const auto& g : glyphs) {
+        if (g.bmp.width <= 0 || g.bmp.height <= 0) continue;
+        min_x = std::min(min_x, g.x - pad);
+        min_y = std::min(min_y, g.y - pad);
+        max_x = std::max(max_x, g.x + g.bmp.width + pad);
+        max_y = std::max(max_y, g.y + g.bmp.height + pad);
+    }
+    const std::int32_t bx0 = std::max(clip.x, min_x);
+    const std::int32_t by0 = std::max(clip.y, min_y);
+    const std::int32_t bx1 = std::min(clip.x + clip.width, max_x);
+    const std::int32_t by1 = std::min(clip.y + clip.height, max_y);
+    if (bx0 >= bx1 || by0 >= by1) {
+        return;
+    }
+
+    const std::int32_t bw = bx1 - bx0;
+    const std::int32_t bh = by1 - by0;
+    const std::size_t mask_len = static_cast<std::size_t>(bw) * static_cast<std::size_t>(bh);
+    std::vector<std::uint8_t> fg_cov(mask_len, 0);
+    for (const auto& g : glyphs) {
+        if (g.bmp.width <= 0 || g.bmp.height <= 0) continue;
+        for (std::int32_t row = 0; row < g.bmp.height; ++row) {
+            const std::int32_t dy = g.y + row;
+            if (dy < by0 || dy >= by1) continue;
+            const std::size_t dst_row = static_cast<std::size_t>(dy - by0) * static_cast<std::size_t>(bw);
+            const std::size_t src_row = static_cast<std::size_t>(row) * static_cast<std::size_t>(g.bmp.width);
+            for (std::int32_t col = 0; col < g.bmp.width; ++col) {
+                const std::int32_t dx = g.x + col;
+                if (dx < bx0 || dx >= bx1) continue;
+                const std::uint8_t c = g.bmp.coverage[src_row + static_cast<std::size_t>(col)];
+                std::uint8_t& slot = fg_cov[dst_row + static_cast<std::size_t>(dx - bx0)];
+                if (c > slot) slot = c;
+            }
         }
     }
+
+    Rect dirty{};
+    auto composite_mask = [&](const std::vector<std::uint8_t>& mask,
+                              std::uint8_t r, std::uint8_t gr, std::uint8_t b, std::uint8_t a) {
+        if (a == 0) return;
+        for (std::int32_t row = 0; row < bh; ++row) {
+            const std::int32_t dy = by0 + row;
+            const std::size_t mrow = static_cast<std::size_t>(row) * static_cast<std::size_t>(bw);
+            for (std::int32_t col = 0; col < bw; ++col) {
+                const std::uint8_t cov = mask[mrow + static_cast<std::size_t>(col)];
+                if (cov == 0) continue;
+                const std::int32_t dx = bx0 + col;
+                const std::uint8_t eff_a = static_cast<std::uint8_t>((cov * a + 127) / 255);
+                alpha_over(pixels_.data() + (static_cast<std::size_t>(dy) * width_ + dx) * 4U,
+                           r, gr, b, eff_a);
+                union_rect(dirty, Rect(dx, dy, 1, 1));
+            }
+        }
+    };
+
+    if (font_.shadow && fg_a > 0) {
+        const std::uint8_t sa = static_cast<std::uint8_t>(fg_a * 0.65);
+        // Offset shadow by (+2,+2) when outline is active so it peeks cleanly beneath the 1px border.
+        const std::int32_t s_off = (font_.outline && out_a > 0) ? 2 : 1;
+        std::vector<std::uint8_t> shadow_cov(mask_len, 0);
+        for (const auto& g : glyphs) {
+            if (g.bmp.width <= 0 || g.bmp.height <= 0) continue;
+            for (std::int32_t row = 0; row < g.bmp.height; ++row) {
+                const std::int32_t dy = g.y + row + s_off;
+                if (dy < by0 || dy >= by1) continue;
+                const std::size_t dst_row = static_cast<std::size_t>(dy - by0) * static_cast<std::size_t>(bw);
+                const std::size_t src_row = static_cast<std::size_t>(row) * static_cast<std::size_t>(g.bmp.width);
+                for (std::int32_t col = 0; col < g.bmp.width; ++col) {
+                    const std::int32_t dx = g.x + col + s_off;
+                    if (dx < bx0 || dx >= bx1) continue;
+                    const std::uint8_t c = g.bmp.coverage[src_row + static_cast<std::size_t>(col)];
+                    std::uint8_t& slot = shadow_cov[dst_row + static_cast<std::size_t>(dx - bx0)];
+                    if (c > slot) slot = c;
+                }
+            }
+        }
+        composite_mask(shadow_cov, 0, 0, 0, sa);
+    }
+
     if (font_.outline && out_a > 0) {
         static constexpr int kOffsets[8][2] = {
             {-1, 0}, {1, 0}, {0, -1}, {0, 1}, {-1, -1}, {1, -1}, {-1, 1}, {1, 1},
         };
+        std::vector<std::uint8_t> out_cov(mask_len, 0);
         for (const auto& g : glyphs) {
-            for (const auto& off : kOffsets) {
-                stamp_glyph(g.bmp, g.x + off[0], g.y + off[1], out_r, out_g, out_b, out_a);
+            if (g.bmp.width <= 0 || g.bmp.height <= 0) continue;
+            for (std::int32_t row = 0; row < g.bmp.height; ++row) {
+                const std::size_t src_row = static_cast<std::size_t>(row) * static_cast<std::size_t>(g.bmp.width);
+                for (std::int32_t col = 0; col < g.bmp.width; ++col) {
+                    const std::uint8_t c = g.bmp.coverage[src_row + static_cast<std::size_t>(col)];
+                    if (c == 0) continue;
+                    for (const auto& off : kOffsets) {
+                        const std::int32_t dx = g.x + col + off[0];
+                        const std::int32_t dy = g.y + row + off[1];
+                        if (dx < bx0 || dx >= bx1 || dy < by0 || dy >= by1) continue;
+                        std::uint8_t& slot = out_cov[static_cast<std::size_t>(dy - by0) *
+                                                         static_cast<std::size_t>(bw) +
+                                                     static_cast<std::size_t>(dx - bx0)];
+                        if (c > slot) slot = c;
+                    }
+                }
             }
         }
+        composite_mask(out_cov, out_r, out_g, out_b, out_a);
     }
-    for (const auto& g : glyphs) {
-        stamp_glyph(g.bmp, g.x, g.y, fg_r, fg_g, fg_b, fg_a);
-    }
+
+    composite_mask(fg_cov, fg_r, fg_g, fg_b, fg_a);
 
     if (!dirty.is_empty()) {
         mark_dirty(dirty);

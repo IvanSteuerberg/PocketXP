@@ -215,10 +215,12 @@ VALUE gfx_transition(int argc, VALUE* argv, VALUE) {
     eng->graphics_context().transition(duration, active_mask, vague);
     for (std::uint32_t i = 0; i < duration; ++i) {
         if (!eng->advance_frame()) {
+            eng->graphics_context().clear_transition_mask();
             g_transition_mask.reset();
             rb_raise(classes().eMaxFrames, "max frames reached");
         }
     }
+    eng->graphics_context().clear_transition_mask();
     g_transition_mask.reset();
     return Qnil;
 }

@@ -403,7 +403,11 @@ void GraphicsHeadlessBackend::draw_transition(pal::TextureHandle mask_texture,
         return;
     }
     const float p = std::clamp(progress, 0.0f, 1.0f);
-    const float v = std::max(static_cast<float>(vague) / 255.0f, 1.0f / 255.0f);
+    if (p >= 1.0f) {
+        return;
+    }
+    const std::uint32_t clamped_vague = std::clamp<std::uint32_t>(vague, 1U, 255U);
+    const float v = static_cast<float>(clamped_vague) / 255.0f;
 
     const TextureEntry* mask = nullptr;
     if (mask_texture.valid()) {

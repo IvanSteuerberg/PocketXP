@@ -498,6 +498,7 @@ public:
     void transition(std::uint32_t duration = 8,
                     Bitmap* mask_bitmap = nullptr,
                     std::uint32_t vague = 40);
+    void clear_transition_mask() noexcept { trans_mask_ = nullptr; }
 
     // Captures the most recently rendered frame as a mutable RGBA8 Bitmap.
     std::unique_ptr<Bitmap> snap_to_bitmap();

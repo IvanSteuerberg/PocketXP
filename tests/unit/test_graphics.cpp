@@ -1682,6 +1682,190 @@ void test_rgss1_wave_plane_viewport_transition_and_batch() {
     }
 }
 
+void test_visual_fidelity_effects_hardening() {
+    // 1. Bitmap#blur: uniform preservation + impulse spread + premultiplied alpha RGB safety.
+    {
+        Bitmap bmp(9, 9);
+        bmp.fill_rect(0, 0, 9, 9, Color(0, 0, 0, 0));
+        bmp.set_pixel(4, 4, Color(200, 100, 50, 255));
+        bmp.blur();
+        // Center and 8 neighbors share premultiplied RGB (200,100,50) with alpha ~255/9 = 28.
+        CHECK(near_color(bmp.get_pixel(4, 4), 200, 100, 50, 28, 1));
+        CHECK(near_color(bmp.get_pixel(3, 3), 200, 100, 50, 28, 1));
+        CHECK(near_color(bmp.get_pixel(5, 5), 200, 100, 50, 28, 1));
+        CHECK(near_color(bmp.get_pixel(0, 0), 0, 0, 0, 0, 0));
+
+        // Uniform opaque bitmap remains bit-exact after blur.
+        Bitmap solid(8, 8);
+        solid.fill_rect(0, 0, 8, 8, Color(42, 137, 211, 255));
+        solid.blur();
+        CHECK(near_color(solid.get_pixel(0, 0), 42, 137, 211, 255, 0));
+        CHECK(near_color(solid.get_pixel(4, 4), 42, 137, 211, 255, 0));
+    }
+
+    // 2. Bitmap#radial_blur: NaN/zero-angle safety + rotational smearing around center.
+    {
+        Bitmap bmp(17, 17);
+        bmp.clear();
+        bmp.fill_rect(8, 2, 1, 13, Color(240, 80, 40, 255));  // vertical spoke through center
+        bmp.radial_blur(std::numeric_limits<double>::quiet_NaN(), 8);
+        CHECK(near_color(bmp.get_pixel(8, 8), 240, 80, 40, 255, 0));
+        bmp.radial_blur(0.0, 8);
+        CHECK(near_color(bmp.get_pixel(8, 8), 240, 80, 40, 255, 0));
+        bmp.radial_blur(60.0, 12);
+        // Center stays bright opaque; off-axis pixels adjacent to top of spoke pick up rotational smear.
+        CHECK(near_color(bmp.get_pixel(8, 8), 240, 80, 40, 255, 2));
+        CHECK(bmp.get_pixel(10, 3).alpha() > 0.0);
+        CHECK(bmp.get_pixel(6, 3).alpha() > 0.0);
+    }
+
+    // 3. Bitmap#gradient_fill_rect: horizontal, vertical, alpha, 1x1, and clipped negative origin.
+    {
+        Bitmap bmp(16, 16);
+        bmp.clear();
+        bmp.gradient_fill_rect(0, 0, 16, 4, Color(0, 0, 255, 255), Color(255, 0, 0, 55), false);
+        CHECK(near_color(bmp.get_pixel(0, 1), 0, 0, 255, 255, 1));
+        CHECK(near_color(bmp.get_pixel(15, 1), 255, 0, 0, 55, 1));
+        CHECK(bmp.get_pixel(7, 1).red() > 100.0 && bmp.get_pixel(7, 1).blue() > 100.0);
+
+        bmp.gradient_fill_rect(0, 4, 4, 12, Color(0, 255, 0, 255), Color(0, 0, 255, 255), true);
+        CHECK(near_color(bmp.get_pixel(1, 4), 0, 255, 0, 255, 1));
+        CHECK(near_color(bmp.get_pixel(1, 15), 0, 0, 255, 255, 1));
+
+        // 1x1 gradient does not divide by zero.
+        bmp.gradient_fill_rect(10, 10, 1, 1, Color(12, 34, 56, 200), Color(99, 99, 99, 255), false);
+        CHECK(near_color(bmp.get_pixel(10, 10), 12, 34, 56, 200, 0));
+
+        // Clipped negative-origin rect interpolates from true logical start.
+        bmp.gradient_fill_rect(-4, 8, 9, 2, Color(0, 0, 0, 255), Color(200, 0, 0, 255), false);
+        CHECK(near_color(bmp.get_pixel(0, 8), 100, 0, 0, 255, 2));
+        CHECK(near_color(bmp.get_pixel(4, 8), 200, 0, 0, 255, 1));
+    }
+
+    // 4. Font#outline / out_color / shadow: single-pass max-coverage prevents 8x alpha compounding.
+    {
+        Bitmap bmp(64, 32);
+        bmp.clear();
+        bmp.font().size = 16;
+        bmp.font().color = Color(255, 255, 255, 255);
+        bmp.font().outline = true;
+        bmp.font().out_color = Color(0, 0, 200, 128);  // 50% alpha blue outline
+        bmp.font().shadow = false;
+        bmp.draw_text(4, 4, 56, 24, "HI", 0);
+
+        int outline_pixels = 0;
+        int overblended_outline_pixels = 0;
+        for (std::int32_t y = 0; y < 32; ++y) {
+            for (std::int32_t x = 0; x < 64; ++x) {
+                const Color p = bmp.get_pixel(x, y);
+                if (p.alpha() > 10.0 && p.blue() > 150.0 && p.red() < 20.0) {
+                    ++outline_pixels;
+                    // Pure outline pixels must stay near out_color.alpha (128), NOT ~254 from 8x overdraw!
+                    if (p.alpha() > 140.0) {
+                        ++overblended_outline_pixels;
+                    }
+                }
+            }
+        }
+        CHECK(outline_pixels > 10);
+        CHECK(overblended_outline_pixels == 0);
+
+        // With both outline AND shadow enabled, dark shadow peeks beyond (+2,+2) of outline.
+        Bitmap bmp_sh(64, 32);
+        bmp_sh.clear();
+        bmp_sh.font().size = 16;
+        bmp_sh.font().color = Color(255, 255, 255, 255);
+        bmp_sh.font().outline = true;
+        bmp_sh.font().out_color = Color(0, 0, 200, 255);
+        bmp_sh.font().shadow = true;
+        bmp_sh.draw_text(4, 4, 56, 24, "HI", 0);
+        int pure_shadow_pixels = 0;
+        for (std::int32_t y = 0; y < 32; ++y) {
+            for (std::int32_t x = 0; x < 64; ++x) {
+                const Color p = bmp_sh.get_pixel(x, y);
+                if (p.alpha() > 40.0 && p.red() < 10.0 && p.green() < 10.0 && p.blue() < 10.0) {
+                    ++pure_shadow_pixels;
+                }
+            }
+        }
+        CHECK(pure_shadow_pixels > 0);
+    }
+
+    // 5. Sprite#wave_* pixel-level horizontal displacement & Graphics.transition edge cases.
+    {
+        platform::host::GraphicsHeadlessBackend backend;
+        CHECK(backend.init(64, 64));
+        GraphicsContext gfx(backend, 64, 64);
+
+        Bitmap stripe(8, 32, &backend);
+        stripe.fill_rect(0, 0, 8, 32, Color(255, 40, 40, 255));
+        Sprite sp(&gfx);
+        sp.set_bitmap(&stripe);
+        sp.set_x(28.0f);
+        sp.set_y(16.0f);
+        sp.set_wave_amp(10.0f);
+        sp.set_wave_length(32.0f);
+        sp.set_wave_phase(0.0f);
+        gfx.update();
+
+        auto snap_wave = gfx.snap_to_bitmap();
+        CHECK(snap_wave != nullptr);
+        if (snap_wave) {
+            // Around y = 16 + 8 (quarter wavelength, sin(+pi/2) = +1): shifted right (~x=38).
+            // Around y = 16 + 24 (three-quarter wavelength, sin(3pi/2) = -1): shifted left (~x=18).
+            CHECK(snap_wave->get_pixel(40, 24).red() > 200.0);
+            CHECK(snap_wave->get_pixel(20, 40).red() > 200.0);
+            CHECK(snap_wave->get_pixel(20, 24).red() < 10.0);
+        }
+
+        // Custom-mask Graphics.transition edge cases: vague=0 (clamped to 1), vague=255,
+        // progress 0..1, and disposed mask mid-transition graceful fallback.
+        Bitmap frozen_bg(64, 64, &backend);
+        frozen_bg.fill_rect(0, 0, 64, 64, Color(220, 20, 20, 255));  // red
+        Bitmap live_bg(64, 64, &backend);
+        live_bg.fill_rect(0, 0, 64, 64, Color(20, 220, 40, 255));    // green
+        Bitmap grad_mask(64, 64, &backend);
+        grad_mask.gradient_fill_rect(0, 0, 64, 64, Color(0, 0, 0, 255), Color(255, 255, 255, 255), false);
+
+        sp.set_wave_amp(0.0f);
+        sp.set_x(0.0f);
+        sp.set_y(0.0f);
+        sp.set_bitmap(&frozen_bg);
+        gfx.freeze();
+        sp.set_bitmap(&live_bg);
+
+        // vague=0 must clamp cleanly to 1 (sharp wipe): at progress 0.5 left side is live green, right is frozen red.
+        gfx.transition(2, &grad_mask, 0);
+        gfx.update();  // progress = 0.5
+        auto mid_sharp = gfx.snap_to_bitmap();
+        CHECK(mid_sharp != nullptr);
+        if (mid_sharp) {
+            CHECK(mid_sharp->get_pixel(8, 32).green() > 200.0);
+            CHECK(mid_sharp->get_pixel(56, 32).red() > 200.0);
+        }
+        // Dispose mask mid-transition -> final update must NOT crash and must finish cleanly on live green!
+        grad_mask.dispose();
+        gfx.update();  // progress = 1.0
+        auto end_sharp = gfx.snap_to_bitmap();
+        CHECK(end_sharp != nullptr && !gfx.is_transitioning());
+        if (end_sharp) {
+            CHECK(near_color(end_sharp->get_pixel(56, 32), 20, 220, 40, 255, 2));
+        }
+
+        // vague=255 soft wipe + TEV planner boundary parity at p=0.0 and p=1.0.
+        for (std::uint32_t v_edge : {0U, 1U, 255U}) {
+            const auto plan0 = plan_transition_tev(0.0f, v_edge);
+            const auto plan1 = plan_transition_tev(1.0f, v_edge);
+            CHECK(simulate_transition_tev_alpha(0, 0, 0, plan0) == 255);
+            CHECK(simulate_transition_tev_alpha(255, 255, 255, plan0) == 255);
+            CHECK(simulate_transition_tev_alpha(0, 0, 0, plan1) == 0);
+            CHECK(simulate_transition_tev_alpha(255, 255, 255, plan1) == 0);
+        }
+
+        backend.shutdown();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1697,6 +1881,7 @@ int main() {
     test_tilemap_flash_and_sprite_pattern();
     test_turbo_mode_frame_skip();
     test_rgss1_wave_plane_viewport_transition_and_batch();
+    test_visual_fidelity_effects_hardening();
 
     if (g_failures > 0) {
         std::cerr << "GRAPHICS TESTS FAILED: " << g_failures << " assertion(s) failed\n";

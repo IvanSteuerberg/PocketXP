@@ -2150,6 +2150,109 @@ int main(int argc, char* argv[]) {
         CHECK(hit5, "boot-accel(v2-hit): refreshed V2 cache hit");
     }
 
+    // 2o. Visual fidelity Ruby E2E: Bitmap#blur/radial_blur/gradient_fill_rect,
+    // Font#outline/out_color/shadow, Sprite#wave_*, and Graphics.transition edge cases.
+    {
+        const fs::path fx_dir = temp_root / "fx_e2e_proj";
+        fs::create_directories(fx_dir / "Data", ec);
+        write_text_file(fx_dir / "Game.ini", "[Game]\nTitle=EffectsE2E\nScripts=Data/Scripts.rxdata\n");
+
+        const std::string fx_script = R"RUBY(
+# 1. Bitmap#gradient_fill_rect + blur + radial_blur
+b = Bitmap.new(16, 16)
+b.gradient_fill_rect(0, 0, 16, 16, Color.new(255, 0, 0, 255), Color.new(0, 0, 255, 255), false)
+p0 = b.get_pixel(0, 8)
+p1 = b.get_pixel(15, 8)
+raise "gradient start mismatch" unless p0.red > 240 && p0.blue < 10
+raise "gradient end mismatch" unless p1.blue > 240 && p1.red < 10
+b.blur
+b.radial_blur(45.0, 8)
+
+# 2. Font#outline / out_color / shadow crisp single-pass render
+tb = Bitmap.new(64, 32)
+tb.font.size = 16
+tb.font.color = Color.new(255, 255, 255, 255)
+tb.font.outline = true
+tb.font.out_color = Color.new(0, 0, 220, 128)
+tb.font.shadow = true
+tb.draw_text(4, 4, 56, 24, "OK", 0)
+found_outline = false
+64.times do |x|
+  32.times do |y|
+    px = tb.get_pixel(x, y)
+    if px.blue > 180 && px.red < 20 && px.alpha > 10
+      raise "outline alpha compounded: #{px.alpha}" if px.alpha > 145
+      found_outline = true
+    end
+  end
+end
+raise "outline pixel not found" unless found_outline
+
+# 3. Sprite#wave_* + Graphics.transition (vague=0, vague=255, missing mask, Bitmap mask)
+Graphics.resize_screen(64, 64)
+bg1 = Bitmap.new(64, 64)
+bg1.fill_rect(0, 0, 64, 64, Color.new(200, 30, 30, 255))
+bg2 = Bitmap.new(64, 64)
+bg2.fill_rect(0, 0, 64, 64, Color.new(30, 200, 60, 255))
+mask = Bitmap.new(64, 64)
+mask.gradient_fill_rect(0, 0, 64, 64, Color.new(0, 0, 0, 255), Color.new(255, 255, 255, 255), false)
+
+sp = Sprite.new
+sp.bitmap = bg1
+sp.wave_amp = 6.0
+sp.wave_length = 32.0
+sp.wave_speed = 120.0
+sp.update
+raise "wave_phase did not advance" unless sp.wave_phase > 0.0
+Graphics.freeze
+sp.wave_amp = 0.0
+sp.bitmap = bg2
+Graphics.transition(2, mask, 0)
+Graphics.freeze
+sp.bitmap = bg1
+Graphics.transition(2, "Graphics/Transitions/DoesNotExist", 255)
+snap = Graphics.snap_to_bitmap
+c = snap.get_pixel(16, 16)
+raise "transition end pixel mismatch: #{c.red},#{c.green}" unless c.red > 180 && c.green < 60
+snap.dispose
+sp.dispose
+bg1.dispose
+bg2.dispose
+mask.dispose
+tb.dispose
+b.dispose
+$pxp_fx_e2e_ok = true
+)RUBY";
+
+        write_text_file(fx_dir / "Data" / "fx_main.rb", fx_script);
+        const auto enc = vm.eval(
+            "require 'zlib'\n"
+            "src = File.__pxp_orig_open('" + (fx_dir / "Data" / "fx_main.rb").string() + "', 'rb') { |f| f.read }\n"
+            "data = [[1, 'Main', Zlib::Deflate.deflate(src)]]\n"
+            "File.__pxp_orig_open('" + (fx_dir / "Data" / "Scripts.rxdata").string() + "', 'wb') { |f| f.write(Marshal.dump(data)) }\n",
+            "(pack_fx_scripts)", 1);
+        CHECK(enc.ok, "fx-e2e: created synthetic Scripts.rxdata");
+
+        pocketxp::platform::host::GraphicsHeadlessBackend gfx;
+        pocketxp::host::AudioHeadless audio;
+        pocketxp::host::InputHeadless input;
+        pocketxp::ruby::EngineOptions opts;
+        opts.game_path = fx_dir.string();
+        opts.save_dir = (fx_dir / "saves").string();
+        opts.max_frames = 30;
+        pocketxp::ruby::EngineRuntime eng(gfx, audio, input, std::move(opts));
+        std::string err;
+        CHECK(eng.init(vm, &err), "fx-e2e: engine init succeeded");
+        const auto res = eng.boot_and_run_scripts();
+        if (!res.ok) {
+            std::fprintf(stderr, "fx-e2e error: %s: %s\n", res.error_class.c_str(), res.error_message.c_str());
+        }
+        CHECK(res.ok, "fx-e2e: visual effects E2E script succeeded");
+        const auto chk = vm.eval("$pxp_fx_e2e_ok == true || raise('flag missing')", "(chk_fx)", 1);
+        CHECK(chk.ok, "fx-e2e: verified all pixel and transition assertions in Ruby");
+        eng.shutdown();
+    }
+
     vm.shutdown();
     fs::remove_all(temp_root, ec);
 
