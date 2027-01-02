@@ -16,6 +16,7 @@
 #include <ctime>
 #include <exception>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "pocketxp/version.hpp"
@@ -527,6 +528,60 @@ public:
     BottomHudRenderer() : pixels_(static_cast<std::size_t>(kW) * kH * 4U, 0) {}
 
     const std::uint8_t* data() const noexcept { return pixels_.data(); }
+
+    void render_loading(const char* model_short,
+                        const std::string& game_slug,
+                        std::string_view stage,
+                        std::size_t current,
+                        std::size_t total) {
+        const std::uint32_t c_bg = 0x0E1525FFU;
+        const std::uint32_t c_hdr = 0x111E36FFU;
+        const std::uint32_t c_card = 0x18243EFFU;
+        const std::uint32_t c_border = 0x2A3D66FFU;
+        const std::uint32_t c_cyan = 0x38BDF8FFU;
+        const std::uint32_t c_green = 0x34D399FFU;
+        const std::uint32_t c_white = 0xF8FAFCFFU;
+        const std::uint32_t c_dim = 0x94A3B8FFU;
+
+        fill_rect(0, 0, kW, kH, c_bg);
+        fill_rect(0, 0, kW, 24, c_hdr);
+        fill_rect(0, 22, kW, 2, c_cyan);
+        char title[48];
+        std::snprintf(title, sizeof(title), "POCKETXP %s", pocketxp::kVersionString);
+        draw_text(8, 8, title, 1, c_white);
+        draw_text(276, 8, model_short ? model_short : "3DS", 1, c_green);
+
+        draw_box(12, 54, kW - 24, 132, c_card, c_border);
+        draw_text(24, 68, "LOADING PROJECT", 2, c_cyan);
+
+        std::string slug_disp = game_slug.substr(0, 34);
+        draw_text(24, 92, slug_disp.c_str(), 1, c_white);
+
+        std::string stage_disp(stage.substr(0, 36));
+        draw_text(24, 114, stage_disp.c_str(), 1, c_dim);
+
+        // Progress bar frame & filled indicator.
+        const int bar_x = 24;
+        const int bar_y = 132;
+        const int bar_w = kW - 48;
+        const int bar_h = 20;
+        draw_box(bar_x, bar_y, bar_w, bar_h, c_bg, c_cyan);
+        const std::size_t clamped_total = std::max<std::size_t>(1, total);
+        const std::size_t clamped_cur = std::min(current, clamped_total);
+        const int fill_w = static_cast<int>(
+            (static_cast<std::uint64_t>(bar_w - 4) * clamped_cur) / clamped_total);
+        if (fill_w > 0) {
+            fill_rect(bar_x + 2, bar_y + 2, fill_w, bar_h - 4, c_green);
+        }
+
+        const unsigned int pct = static_cast<unsigned int>((clamped_cur * 100ULL) / clamped_total);
+        char pct_buf[40];
+        std::snprintf(pct_buf, sizeof(pct_buf), "%3u%%  (%lu / %lu)",
+                      pct,
+                      static_cast<unsigned long>(clamped_cur),
+                      static_cast<unsigned long>(clamped_total));
+        draw_text(24, 160, pct_buf, 1, c_white);
+    }
 
     void render(const HudSnapshot& s) {
         namespace layout = pocketxp::core::hud_layout;
@@ -1278,10 +1333,33 @@ int main(int argc, char* argv[]) {
     if (autorun.enabled) {
         opts.max_frames = autorun.max_frames;
     }
+    bool boot_loading_active = true;
+    u64 last_boot_paint_ms = 0;
+    std::string last_boot_stage;
+    opts.on_boot_progress = [&](std::string_view stage, std::size_t current, std::size_t total) {
+        if (!boot_loading_active || !gfx.is_initialized()) {
+            return;
+        }
+        const u64 now_ms = osGetTime();
+        const bool stage_changed = (last_boot_stage != stage);
+        const bool boundary = (current == 0 || (total > 0 && current >= total));
+        if (!stage_changed && !boundary && (now_ms - last_boot_paint_ms) < 60ULL) {
+            return;
+        }
+        last_boot_stage.assign(stage.data(), stage.size());
+        last_boot_paint_ms = now_ms;
+        hud_renderer.render_loading(model_short, game_slug, stage, current, total);
+        gfx.set_bottom_hud_rgba(hud_renderer.data(),
+                                BottomHudRenderer::kW,
+                                BottomHudRenderer::kH);
+        gfx.begin_frame();
+        gfx.end_frame();
+    };
     opts.on_log = [&logger](const std::string& msg) {
         logger.log_line(msg);
     };
     opts.on_frame = [&](std::uint64_t frame_idx) {
+        boot_loading_active = false;
         namespace layout = pocketxp::core::hud_layout;
         const u64 now_ms = osGetTime();
         if (frame_idx > 0) {

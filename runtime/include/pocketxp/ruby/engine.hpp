@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "pocketxp/compat/win32_shim.hpp"
@@ -35,11 +36,13 @@ struct EngineOptions {
     bool enable_vfs_ruby_shim = true;
     bool auto_load_fonts = true;
     bool auto_rewrite_ruby18 = true;
+    bool enable_iseq_cache = true;                // optional YARV bytecode cache under <save_root>/cache/
     std::uint32_t autosave_interval_minutes = 0;  // 0 = disabled
     bool enable_plugins = false;                  // opt-in drop-in Ruby plugins
     std::string plugins_dir;                      // optional override; defaults to <save_root>/../plugins
-    std::string game_slug;                        // optional slug for per-game plugins/<slug>/*.rb
+    std::string game_slug;                        // optional slug for per-game plugins/<slug>/*.rb & cache
     std::function<void(std::uint64_t frame_index)> on_frame;
+    std::function<void(std::string_view stage, std::size_t current, std::size_t total)> on_boot_progress;
     std::function<void(const std::string& message)> on_log;
 };
 
@@ -261,6 +264,13 @@ public:
     }
     void mark_bottom_screen_dirty() noexcept { bottom_screen_dirty_ = true; }
 
+    // Boot progress callback helper (VFS mount, fonts, script batches, large load_data).
+    void report_boot_progress(std::string_view stage, std::size_t current, std::size_t total);
+
+    // Optional YARV bytecode cache (<save_root>/cache/<slug>_iseq.bin) telemetry.
+    bool iseq_cache_hit() const noexcept { return iseq_cache_hit_; }
+    std::string iseq_cache_path() const;
+
     // Opt-in drop-in Ruby plugin loader (<plugins_dir>/*.rb and <plugins_dir>/<slug>/*.rb).
     void load_dropin_plugins();
     const std::vector<std::string>& loaded_plugins() const noexcept { return loaded_plugins_; }
@@ -275,7 +285,9 @@ private:
     void sync_custom_bottom_screen();
     bool run_single_script(const std::string& name,
                            const std::string& source,
-                           ScriptRunResult& result);
+                           ScriptRunResult& result,
+                           std::string* out_final_source = nullptr,
+                           int* out_eval_line = nullptr);
     bool run_scripts_rxdata(const std::string& scripts_path, ScriptRunResult& result);
     bool load_tex_pica_bitmap(const std::string& resolved_path,
                               std::unique_ptr<rgss::Bitmap>& out_bmp);
@@ -328,6 +340,7 @@ private:
     const rgss::Bitmap* bottom_screen_last_bmp_ = nullptr;
     std::uint64_t bottom_screen_last_rev_ = 0;
     std::vector<std::uint8_t> bottom_screen_scratch_rgba_;
+    bool iseq_cache_hit_ = false;
     bool plugins_loaded_ = false;
     std::vector<std::string> loaded_plugins_;
     std::vector<std::string> plugin_errors_;

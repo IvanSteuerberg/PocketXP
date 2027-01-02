@@ -2004,6 +2004,151 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    // 2n. Verify Fast Boot Acceleration: on_boot_progress stages, GC-paused large load_data
+    //     (>= 512 KiB / >= 1 MiB) restoring GC cleanly even on error, and YARV bytecode cache
+    //     (cold miss -> atomic write -> warm hit -> corrupt fallback -> script-change invalidation).
+    {
+        const fs::path boot_root = temp_root / "boot_accel_e2e";
+        const fs::path boot_game_dir = boot_root / "game";
+        const fs::path boot_save_dir = boot_root / "saves" / "fast_slug";
+        fs::remove_all(boot_root, ec);
+        fs::create_directories(boot_game_dir / "Data", ec);
+        fs::create_directories(boot_save_dir, ec);
+
+        {
+            std::ofstream ini(boot_game_dir / "Game.ini", std::ios::binary);
+            ini << "[Game]\nTitle=BootAccelTest\nScripts=Data\\Scripts.rxdata\n";
+        }
+
+        // Write a >1 MiB synthetic Marshal blob to verify large load_data progress + GC pause restore.
+        const std::string big_data_path = (boot_game_dir / "Data" / "BigTable.rxdata").string();
+        const std::string bad_data_path = (boot_game_dir / "Data" / "CorruptBig.rxdata").string();
+        {
+            const std::string prep_rb =
+                "blob = Marshal.dump('X' * (1100 * 1024))\n"
+                "corrupt = 'BAD_MARSHAL' + ('Z' * (1100 * 1024))\n"
+                "write_raw = lambda do |p, b|\n"
+                "  if File.respond_to?(:__pxp_orig_open)\n"
+                "    File.__pxp_orig_open(p, 'wb') { |f| f.write(b) }\n"
+                "  else\n"
+                "    File.binwrite(p, b)\n"
+                "  end\n"
+                "end\n"
+                "write_raw.call('" + big_data_path + "', blob)\n"
+                "write_raw.call('" + bad_data_path + "', corrupt)\n";
+            const auto bres = vm.eval(prep_rb, "(prep_big_data)", 1);
+            CHECK(bres.ok, "boot-accel: generated >1 MiB synthetic Marshal fixtures");
+        }
+
+        auto write_scripts_version = [&](const std::string& version_tag) -> bool {
+            const std::string scripts_out = (boot_game_dir / "Data" / "Scripts.rxdata").string();
+            const std::string rb =
+                "require 'zlib'\n"
+                "s1 = \"module BootAccelMod; VERSION = '" + version_tag + "'; def self.val; 40 + 2; end; end\\n\"\n"
+                "s2 = \"$pxp_boot_ver = BootAccelMod::VERSION\\n$pxp_boot_val = BootAccelMod.val\\n\"\n"
+                "s3 = \"big = load_data('Data/BigTable.rxdata')\\n"
+                "raise 'big size mismatch' unless big.bytesize == 1100 * 1024\\n"
+                "raise 'GC left disabled after big load_data' if GC.enable\\n"
+                "begin; load_data('Data/CorruptBig.rxdata'); rescue TypeError, ArgumentError; end\\n"
+                "raise 'GC left disabled after corrupt load_data' if GC.enable\\n"
+                "Graphics.update\\n\"\n"
+                "arr = [[1, 'CoreMod', Zlib::Deflate.deflate(s1)], "
+                "[2, 'InitState', Zlib::Deflate.deflate(s2)], "
+                "[3, 'Main', Zlib::Deflate.deflate(s3)]]\n"
+                "blob = Marshal.dump(arr)\n"
+                "out_path = '" + scripts_out + "'\n"
+                "if File.respond_to?(:__pxp_orig_open)\n"
+                "  File.__pxp_orig_open(out_path, 'wb') { |f| f.write(blob) }\n"
+                "else\n"
+                "  File.binwrite(out_path, blob)\n"
+                "end\n";
+            return vm.eval(rb, "(write_boot_scripts)", 1).ok;
+        };
+
+        CHECK(write_scripts_version("V1"), "boot-accel: wrote Scripts.rxdata V1");
+
+        const fs::path expected_cache = boot_root / "saves" / "cache" / "fast_slug_iseq.bin";
+        auto run_boot_once = [&](bool& out_hit, std::vector<std::string>& out_stages) -> bool {
+            out_stages.clear();
+            pocketxp::platform::host::GraphicsHeadlessBackend gfx;
+            pocketxp::host::AudioHeadless audio;
+            pocketxp::host::InputHeadless input;
+            pocketxp::ruby::EngineOptions opts;
+            opts.game_path = boot_game_dir.string();
+            opts.save_dir = boot_save_dir.string();
+            opts.game_slug = "fast_slug";
+            opts.enable_iseq_cache = true;
+            opts.max_frames = 10;
+            opts.on_boot_progress = [&](std::string_view stage, std::size_t, std::size_t) {
+                out_stages.emplace_back(stage);
+            };
+            pocketxp::ruby::EngineRuntime engine(gfx, audio, input, std::move(opts));
+            std::string init_err;
+            if (!engine.init(vm, &init_err)) {
+                return false;
+            }
+            const auto run = engine.boot_and_run_scripts();
+            out_hit = engine.iseq_cache_hit();
+            if (!run.ok) {
+                std::fprintf(stderr, "FAIL (boot-accel run): %s: %s\n",
+                             run.error_class.c_str(), run.error_message.c_str());
+            }
+            engine.shutdown();
+            return run.ok;
+        };
+
+        // 1. Cold boot: miss -> compiles & writes cache atomically, emits progress stages.
+        bool hit1 = true;
+        std::vector<std::string> stages1;
+        CHECK(run_boot_once(hit1, stages1), "boot-accel(cold): boot succeeded");
+        CHECK(!hit1, "boot-accel(cold): initial boot is cache miss");
+        CHECK(fs::is_regular_file(expected_cache), "boot-accel(cold): cache written to <save_root>/cache/<slug>_iseq.bin");
+        CHECK(!fs::exists(expected_cache.string() + ".tmp"), "boot-accel(cold): no leftover .tmp file");
+        const bool saw_mount = std::find(stages1.begin(), stages1.end(), "Mounting archive") != stages1.end();
+        const bool saw_compile = std::find(stages1.begin(), stages1.end(), "Compiling scripts") != stages1.end();
+        const bool saw_big_data = std::find(stages1.begin(), stages1.end(), "Loading data") != stages1.end();
+        CHECK(saw_mount && saw_compile && saw_big_data,
+              "boot-accel(cold): emitted Mounting archive, Compiling scripts, and Loading data progress stages");
+
+        // 2. Warm boot: cache HIT with identical Scripts.rxdata.
+        bool hit2 = false;
+        std::vector<std::string> stages2;
+        CHECK(run_boot_once(hit2, stages2), "boot-accel(warm): boot succeeded");
+        CHECK(hit2, "boot-accel(warm): second boot hit YARV bytecode cache");
+        CHECK(std::find(stages2.begin(), stages2.end(), "Loading script cache") != stages2.end(),
+              "boot-accel(warm): emitted Loading script cache progress stage");
+
+        // 3. Corrupt cache fallback: flip bytes in cache file -> graceful fallback & clean rebuild.
+        {
+            std::fstream cf(expected_cache, std::ios::binary | std::ios::in | std::ios::out);
+            cf.seekp(16, std::ios::beg);
+            const char junk[8] = {'B', 'A', 'D', 'C', 'A', 'C', 'H', 'E'};
+            cf.write(junk, sizeof(junk));
+        }
+        bool hit3 = true;
+        std::vector<std::string> stages3;
+        CHECK(run_boot_once(hit3, stages3), "boot-accel(corrupt): recovered cleanly via source fallback");
+        CHECK(!hit3, "boot-accel(corrupt): corrupt cache rejected cleanly");
+
+        // 4. Script-change invalidation: update Scripts.rxdata V1 -> V2 -> miss, runs V2, updates cache.
+        CHECK(write_scripts_version("V2"), "boot-accel: wrote Scripts.rxdata V2");
+        bool hit4 = true;
+        std::vector<std::string> stages4;
+        CHECK(run_boot_once(hit4, stages4), "boot-accel(v2-miss): boot succeeded with V2");
+        CHECK(!hit4, "boot-accel(v2-miss): hash mismatch invalidated stale V1 cache");
+        {
+            const auto check_v2 = vm.eval("$pxp_boot_ver == 'V2' && $pxp_boot_val == 42 || raise($pxp_boot_ver.inspect)",
+                                          "(check_v2)", 1);
+            CHECK(check_v2.ok, "boot-accel(v2-miss): executed updated V2 scripts");
+        }
+
+        // 5. Subsequent V2 boot hits the refreshed V2 cache!
+        bool hit5 = false;
+        std::vector<std::string> stages5;
+        CHECK(run_boot_once(hit5, stages5), "boot-accel(v2-hit): boot succeeded");
+        CHECK(hit5, "boot-accel(v2-hit): refreshed V2 cache hit");
+    }
+
     vm.shutdown();
     fs::remove_all(temp_root, ec);
 

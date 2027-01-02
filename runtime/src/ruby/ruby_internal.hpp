@@ -186,6 +186,23 @@ void reset_module_bindings_state();
 // immediate Ruby Input.update preserves trigger?/release? edges.
 void mark_input_auto_updated() noexcept;
 
+// Safe RAII GC pause guard for large boot Marshal.load and Scripts.rxdata batches.
+// Restores exact prior GC state on scope exit (or explicit restore() before rb_jump_tag).
+class GcPauseGuard {
+public:
+    explicit GcPauseGuard(bool enable = true) noexcept;
+    ~GcPauseGuard();
+
+    GcPauseGuard(const GcPauseGuard&) = delete;
+    GcPauseGuard& operator=(const GcPauseGuard&) = delete;
+
+    void restore() noexcept;
+    bool paused() const noexcept { return should_reenable_; }
+
+private:
+    bool should_reenable_ = false;
+};
+
 // Ruby 3.1 cxxanyargs.hpp requires compile-time arity literals and enforces exact signatures.
 #define pxp_define_method(klass, name, fn, argc) rb_define_method((klass), (name), (fn), argc)
 #define pxp_define_singleton_method(obj, name, fn, argc) rb_define_singleton_method((obj), (name), (fn), argc)

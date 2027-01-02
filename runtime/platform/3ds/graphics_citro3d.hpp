@@ -97,6 +97,13 @@ public:
     std::uint64_t vbo_overflow_count() const noexcept { return vbo_overflows_; }
     std::size_t pending_delete_count() const noexcept;
     std::size_t texture_budget_bytes() const noexcept { return metrics_.texture_bytes_budget; }
+    bool is_initialized() const noexcept {
+#ifdef __3DS__
+        return initialized_;
+#else
+        return false;
+#endif
+    }
 
 private:
 #ifdef __3DS__

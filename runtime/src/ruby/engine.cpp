@@ -1046,13 +1046,30 @@ VALUE streaming_load_data(VALUE, VALUE path) {
     if (!eng->save_directory().empty() && p.find("..") == std::string::npos) {
         const std::string candidate = join_path(eng->save_directory(), p);
         if (is_regular_file(candidate)) {
+            struct stat st_file{};
+            const std::uint64_t fbytes =
+                (::stat(candidate.c_str(), &st_file) == 0 && st_file.st_size > 0)
+                    ? static_cast<std::uint64_t>(st_file.st_size)
+                    : 0ULL;
+            const bool report_large = (fbytes >= (512ULL * 1024ULL));
+            if (report_large) {
+                eng->report_boot_progress("Loading data", 0, 2);
+            }
             VALUE fpath = rb_str_new(candidate.data(), static_cast<long>(candidate.size()));
             VALUE io = rb_file_open_str(fpath, "rb");
             int state = 0;
-            VALUE res = rb_protect(detail::load_rgss_marshal, io, &state);
+            VALUE res = Qnil;
+            {
+                detail::GcPauseGuard gc_guard(fbytes >= (1024ULL * 1024ULL));
+                res = rb_protect(detail::load_rgss_marshal, io, &state);
+                gc_guard.restore();
+            }
             rb_io_close(io);
             if (state != 0) {
                 rb_jump_tag(state);
+            }
+            if (report_large) {
+                eng->report_boot_progress("Loading data", 2, 2);
             }
             return res;
         }
@@ -1066,8 +1083,13 @@ VALUE streaming_load_data(VALUE, VALUE path) {
     }
     const std::uint64_t t_read = monotonic_ms();
     const std::uint64_t bytes_size = st->size();
+    const bool report_large = (bytes_size >= (512ULL * 1024ULL));
+    const bool pause_gc = (bytes_size >= (1024ULL * 1024ULL));
     const bool log_large = (eng->options().on_log && bytes_size >= (256u * 1024u));
-    if (bytes_size >= (1024u * 1024u)) {
+    if (report_large) {
+        eng->report_boot_progress("Loading data", 0, 2);
+    }
+    if (pause_gc) {
         // Reclaim transient script/buffer garbage before large Marshal object graphs.
         rb_gc_start();
     }
@@ -1081,11 +1103,16 @@ VALUE streaming_load_data(VALUE, VALUE path) {
         hp_before = query_process_heap_bytes();
     }
     int state = 0;
-    VALUE res = rb_protect(detail::load_rgss_marshal, stream, &state);
+    VALUE res = Qnil;
+    {
+        detail::GcPauseGuard gc_guard(pause_gc);
+        res = rb_protect(detail::load_rgss_marshal, stream, &state);
+        gc_guard.restore();
+    }
     // Immediately drop the raw serialized buffer before returning or re-raising.
     raw_ptr->release();
     RB_GC_GUARD(stream);
-    if (bytes_size >= (1024u * 1024u) && state == 0) {
+    if (pause_gc && state == 0) {
         // Reclaim transient Marshal buffers and coalesce fragmented Ruby heap pages.
         VALUE mGC = rb_const_get(rb_cObject, rb_intern("GC"));
         rb_gc_start();
@@ -1117,6 +1144,9 @@ VALUE streaming_load_data(VALUE, VALUE path) {
     }
     if (state != 0) {
         rb_jump_tag(state);
+    }
+    if (report_large) {
+        eng->report_boot_progress("Loading data", 2, 2);
     }
     return res;
 }
@@ -1979,7 +2009,301 @@ unless defined?(PocketXP::VfsShimInstalled)
 end
 )PXP_SHIM";
 
+// ============================================================================
+// YARV Bytecode Cache (RubyVM::InstructionSequence.to_binary / load_from_binary)
+// ============================================================================
+
+constexpr char kIseqCacheMagic[8] = {'P', 'X', 'P', 'I', 'S', 'E', 'Q', '1'};
+constexpr std::uint32_t kIseqCacheVersion = 1U;
+constexpr std::uint64_t kFnv1a64Offset = 0xcbf29ce484222325ULL;
+constexpr std::uint64_t kFnv1a64Prime = 0x100000001b3ULL;
+
+std::uint64_t fnv1a64_update(std::uint64_t h, const void* data, std::size_t len) noexcept {
+    const auto* bytes = static_cast<const std::uint8_t*>(data);
+    for (std::size_t i = 0; i < len; ++i) {
+        h ^= static_cast<std::uint64_t>(bytes[i]);
+        h *= kFnv1a64Prime;
+    }
+    return h;
+}
+
+void append_u32_le(std::vector<std::uint8_t>& out, std::uint32_t v) {
+    out.push_back(static_cast<std::uint8_t>(v & 0xFFU));
+    out.push_back(static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+    out.push_back(static_cast<std::uint8_t>((v >> 16U) & 0xFFU));
+    out.push_back(static_cast<std::uint8_t>((v >> 24U) & 0xFFU));
+}
+
+void append_u64_le(std::vector<std::uint8_t>& out, std::uint64_t v) {
+    for (unsigned shift = 0; shift < 64U; shift += 8U) {
+        out.push_back(static_cast<std::uint8_t>((v >> shift) & 0xFFU));
+    }
+}
+
+bool read_u32_le(const std::vector<std::uint8_t>& buf, std::size_t& off, std::uint32_t& out) noexcept {
+    if (off + 4U > buf.size()) return false;
+    out = static_cast<std::uint32_t>(buf[off + 0]) |
+          (static_cast<std::uint32_t>(buf[off + 1]) << 8U) |
+          (static_cast<std::uint32_t>(buf[off + 2]) << 16U) |
+          (static_cast<std::uint32_t>(buf[off + 3]) << 24U);
+    off += 4U;
+    return true;
+}
+
+bool read_u64_le(const std::vector<std::uint8_t>& buf, std::size_t& off, std::uint64_t& out) noexcept {
+    if (off + 8U > buf.size()) return false;
+    std::uint64_t v = 0;
+    for (unsigned i = 0; i < 8U; ++i) {
+        v |= static_cast<std::uint64_t>(buf[off + i]) << (i * 8U);
+    }
+    off += 8U;
+    out = v;
+    return true;
+}
+
+std::string query_ruby_description_abi() {
+    int state = 0;
+    VALUE desc = rb_protect(
+        [](VALUE) -> VALUE {
+            if (rb_const_defined(rb_cObject, rb_intern("RUBY_DESCRIPTION"))) {
+                return rb_const_get(rb_cObject, rb_intern("RUBY_DESCRIPTION"));
+            }
+            return Qnil;
+        },
+        Qnil, &state);
+    if (state != 0) {
+        rb_set_errinfo(Qnil);
+        return {};
+    }
+    if (TYPE(desc) == T_STRING) {
+        return std::string(RSTRING_PTR(desc), static_cast<std::size_t>(RSTRING_LEN(desc)));
+    }
+    return {};
+}
+
+struct IseqCompiledSource {
+    std::string name;
+    std::string source;
+    int eval_line = 1;
+};
+
+struct IseqCachedBlob {
+    std::string name;
+    std::vector<std::uint8_t> binary;
+};
+
+bool try_load_iseq_cache_file(const std::string& cache_path,
+                              const std::string& expected_ruby_abi,
+                              std::uint64_t expected_scripts_hash,
+                              std::size_t expected_count,
+                              std::vector<IseqCachedBlob>& out_entries) {
+    out_entries.clear();
+    if (cache_path.empty() || expected_ruby_abi.empty() || expected_count == 0) {
+        return false;
+    }
+    std::ifstream ifs(cache_path, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+        return false;
+    }
+    const std::streamoff sz = ifs.tellg();
+    if (sz < 36 || sz > 32 * 1024 * 1024) {
+        return false;
+    }
+    std::vector<std::uint8_t> buf(static_cast<std::size_t>(sz));
+    ifs.seekg(0, std::ios::beg);
+    if (!ifs.read(reinterpret_cast<char*>(buf.data()), sz)) {
+        return false;
+    }
+
+    // Verify full-file trailing FNV-1a 64-bit checksum before parsing fields.
+    std::size_t trailer_off = buf.size() - 8U;
+    std::uint64_t stored_checksum = 0;
+    if (!read_u64_le(buf, trailer_off, stored_checksum)) {
+        return false;
+    }
+    const std::uint64_t calc_checksum = fnv1a64_update(kFnv1a64Offset, buf.data(), buf.size() - 8U);
+    if (stored_checksum != calc_checksum) {
+        return false;
+    }
+
+    std::size_t off = 0;
+    if (std::memcmp(buf.data(), kIseqCacheMagic, sizeof(kIseqCacheMagic)) != 0) {
+        return false;
+    }
+    off += sizeof(kIseqCacheMagic);
+
+    std::uint32_t version = 0;
+    std::uint32_t abi_len = 0;
+    if (!read_u32_le(buf, off, version) || version != kIseqCacheVersion) {
+        return false;
+    }
+    if (!read_u32_le(buf, off, abi_len) || off + abi_len + 12U > buf.size() - 8U) {
+        return false;
+    }
+    const std::string abi(reinterpret_cast<const char*>(buf.data() + off), abi_len);
+    off += abi_len;
+    if (abi != expected_ruby_abi) {
+        return false;
+    }
+
+    std::uint64_t scripts_hash = 0;
+    std::uint32_t entry_count = 0;
+    if (!read_u64_le(buf, off, scripts_hash) || scripts_hash != expected_scripts_hash) {
+        return false;
+    }
+    if (!read_u32_le(buf, off, entry_count) || entry_count != expected_count) {
+        return false;
+    }
+
+    out_entries.reserve(entry_count);
+    const std::size_t body_end = buf.size() - 8U;
+    for (std::uint32_t i = 0; i < entry_count; ++i) {
+        std::uint32_t name_len = 0;
+        if (!read_u32_le(buf, off, name_len) || off + name_len + 4U > body_end) {
+            out_entries.clear();
+            return false;
+        }
+        IseqCachedBlob item;
+        item.name.assign(reinterpret_cast<const char*>(buf.data() + off), name_len);
+        off += name_len;
+
+        std::uint32_t bin_len = 0;
+        if (!read_u32_le(buf, off, bin_len) || bin_len == 0 || off + bin_len > body_end) {
+            out_entries.clear();
+            return false;
+        }
+        item.binary.assign(buf.data() + off, buf.data() + off + bin_len);
+        off += bin_len;
+        out_entries.push_back(std::move(item));
+    }
+
+    if (off != body_end) {
+        out_entries.clear();
+        return false;
+    }
+    return true;
+}
+
+bool write_iseq_cache_file(const std::string& cache_path,
+                           const std::string& ruby_abi,
+                           std::uint64_t scripts_hash,
+                           const std::vector<IseqCompiledSource>& sources) {
+    if (cache_path.empty() || ruby_abi.empty() || sources.empty()) {
+        return false;
+    }
+
+    struct CompileArgs {
+        const std::vector<IseqCompiledSource>* sources = nullptr;
+        std::vector<IseqCachedBlob>* out = nullptr;
+    };
+    std::vector<IseqCachedBlob> blobs;
+    blobs.reserve(sources.size());
+    CompileArgs cargs{&sources, &blobs};
+
+    int state = 0;
+    rb_protect(
+        [](VALUE arg) -> VALUE {
+            auto* ca = reinterpret_cast<CompileArgs*>(arg);
+            VALUE cRubyVM = rb_const_get(rb_cObject, rb_intern("RubyVM"));
+            VALUE cISeq = rb_const_get(cRubyVM, rb_intern("InstructionSequence"));
+            ID id_compile = rb_intern("compile");
+            ID id_to_binary = rb_intern("to_binary");
+            for (const auto& entry : *ca->sources) {
+                VALUE v_src = rb_str_new(entry.source.data(), static_cast<long>(entry.source.size()));
+                rb_enc_associate(v_src, rb_utf8_encoding());
+                VALUE v_name = rb_str_new(entry.name.data(), static_cast<long>(entry.name.size()));
+                rb_enc_associate(v_name, rb_utf8_encoding());
+                VALUE iseq = rb_funcall(cISeq, id_compile, 4, v_src, v_name, v_name, INT2NUM(entry.eval_line));
+                VALUE bin = rb_funcall(iseq, id_to_binary, 0);
+                StringValue(bin);
+                if (RSTRING_LEN(bin) <= 0) {
+                    rb_raise(rb_eRuntimeError, "empty instruction sequence binary");
+                }
+                IseqCachedBlob blob;
+                blob.name = entry.name;
+                blob.binary.assign(reinterpret_cast<const std::uint8_t*>(RSTRING_PTR(bin)),
+                                   reinterpret_cast<const std::uint8_t*>(RSTRING_PTR(bin)) +
+                                       static_cast<std::size_t>(RSTRING_LEN(bin)));
+                ca->out->push_back(std::move(blob));
+            }
+            return Qtrue;
+        },
+        reinterpret_cast<VALUE>(&cargs), &state);
+    if (state != 0) {
+        rb_set_errinfo(Qnil);
+        return false;
+    }
+
+    std::vector<std::uint8_t> file_bytes;
+    file_bytes.reserve(64U + ruby_abi.size() + blobs.size() * 256U);
+    file_bytes.insert(file_bytes.end(), kIseqCacheMagic, kIseqCacheMagic + sizeof(kIseqCacheMagic));
+    append_u32_le(file_bytes, kIseqCacheVersion);
+    append_u32_le(file_bytes, static_cast<std::uint32_t>(ruby_abi.size()));
+    file_bytes.insert(file_bytes.end(),
+                      reinterpret_cast<const std::uint8_t*>(ruby_abi.data()),
+                      reinterpret_cast<const std::uint8_t*>(ruby_abi.data()) + ruby_abi.size());
+    append_u64_le(file_bytes, scripts_hash);
+    append_u32_le(file_bytes, static_cast<std::uint32_t>(blobs.size()));
+    for (const auto& blob : blobs) {
+        append_u32_le(file_bytes, static_cast<std::uint32_t>(blob.name.size()));
+        file_bytes.insert(file_bytes.end(),
+                          reinterpret_cast<const std::uint8_t*>(blob.name.data()),
+                          reinterpret_cast<const std::uint8_t*>(blob.name.data()) + blob.name.size());
+        append_u32_le(file_bytes, static_cast<std::uint32_t>(blob.binary.size()));
+        file_bytes.insert(file_bytes.end(), blob.binary.begin(), blob.binary.end());
+    }
+    const std::uint64_t checksum = fnv1a64_update(kFnv1a64Offset, file_bytes.data(), file_bytes.size());
+    append_u64_le(file_bytes, checksum);
+
+    ensure_parent_dirs(cache_path);
+    std::string err;
+    return pocketxp::core::write_atomic_with_backups(
+        cache_path, file_bytes.data(), file_bytes.size(), /*max_backups=*/0, &err);
+}
+
+bool can_safely_pause_gc() noexcept {
+#ifdef __3DS__
+    if (linearSpaceFree() < (4ULL * 1024ULL * 1024ULL)) {
+        return false;
+    }
+    const struct mallinfo mi = ::mallinfo();
+    const std::size_t used = static_cast<std::size_t>(static_cast<unsigned int>(mi.uordblks));
+    const std::size_t app_mem = static_cast<std::size_t>(osGetMemRegionSize(MEMREGION_APPLICATION));
+    if (used > (256ULL * 1024ULL * 1024ULL)) {
+        return false;
+    }
+    return app_mem > used + (16ULL * 1024ULL * 1024ULL);
+#else
+    return true;
+#endif
+}
+
 }  // namespace
+
+namespace detail {
+
+GcPauseGuard::GcPauseGuard(bool enable) noexcept {
+    if (!enable || !can_safely_pause_gc()) {
+        return;
+    }
+    VALUE was_disabled = rb_gc_disable();
+    if (!RTEST(was_disabled)) {
+        should_reenable_ = true;
+    }
+}
+
+GcPauseGuard::~GcPauseGuard() {
+    restore();
+}
+
+void GcPauseGuard::restore() noexcept {
+    if (should_reenable_) {
+        should_reenable_ = false;
+        rb_gc_enable();
+    }
+}
+
+}  // namespace detail
 
 EngineRuntime::EngineRuntime(pal::IGraphicsBackend& graphics,
                              pal::IAudioBackend& audio,
@@ -2003,7 +2327,9 @@ bool EngineRuntime::init(CRubyVm& vm, std::string* out_error) {
     start_time_ns_ = monotonic_ns();
     frame_index_ = 0;
     max_frames_reached_ = false;
+    iseq_cache_hit_ = false;
 
+    report_boot_progress("Mounting archive", 0, 4);
     if (!options_.game_path.empty()) {
         const std::uint64_t t0 = monotonic_ms();
         if (!mount_game_path(options_.game_path, out_error)) {
@@ -2019,6 +2345,7 @@ bool EngineRuntime::init(CRubyVm& vm, std::string* out_error) {
                       format_mem_snapshot().c_str());
         log_phase(*this, buf);
     }
+    report_boot_progress("Mounting archive", 1, 4);
 
     if (!options_.save_dir.empty()) {
         save_directory_ = options_.save_dir;
@@ -2072,6 +2399,7 @@ bool EngineRuntime::init(CRubyVm& vm, std::string* out_error) {
         return false;
     }
     audio_inited_ = true;
+    report_boot_progress("Initializing hardware", 2, 4);
     {
         char buf[160];
         std::snprintf(buf, sizeof(buf), "[prof] backends=%llums %s",
@@ -2105,6 +2433,7 @@ bool EngineRuntime::init(CRubyVm& vm, std::string* out_error) {
     win32_dispatcher_ = std::make_unique<compat::Win32ShimDispatcher>(win32_host_);
 
     if (options_.auto_load_fonts) {
+        report_boot_progress("Loading fonts", 3, 4);
         const std::uint64_t t0 = monotonic_ms();
         register_fonts_from_vfs();
         char buf[160];
@@ -2114,6 +2443,7 @@ bool EngineRuntime::init(CRubyVm& vm, std::string* out_error) {
         log_phase(*this, buf);
     }
 
+    report_boot_progress("Initializing Ruby VM", 4, 4);
     const std::uint64_t t_vm = monotonic_ms();
     if (!vm_->initialized()) {
         char arg0_buf[128];
@@ -2142,6 +2472,7 @@ bool EngineRuntime::init(CRubyVm& vm, std::string* out_error) {
     bottom_screen_dirty_ = false;
     bottom_screen_last_bmp_ = nullptr;
     bottom_screen_last_rev_ = 0;
+    iseq_cache_hit_ = false;
     plugins_loaded_ = false;
     loaded_plugins_.clear();
     plugin_errors_.clear();
@@ -2497,9 +2828,44 @@ bool EngineRuntime::install_vfs_ruby_shim() {
     return true;
 }
 
+void EngineRuntime::report_boot_progress(std::string_view stage,
+                                         std::size_t current,
+                                         std::size_t total) {
+    if (options_.on_boot_progress) {
+        options_.on_boot_progress(stage, current, total);
+    }
+}
+
+std::string EngineRuntime::iseq_cache_path() const {
+    if (!options_.enable_iseq_cache || save_directory_.empty() || save_directory_ == ".") {
+        return {};
+    }
+    std::string slug = options_.game_slug;
+    if (slug.empty()) {
+        const std::size_t sep = save_directory_.find_last_of("/\\");
+        slug = (sep == std::string::npos) ? save_directory_ : save_directory_.substr(sep + 1);
+    }
+    if (slug.empty() || slug == "." || slug == "..") {
+        slug = "default";
+    }
+    std::string cache_dir;
+    if (!options_.game_slug.empty()) {
+        const std::string saves_root = parent_dir(save_directory_);
+        if (!saves_root.empty()) {
+            cache_dir = join_path(saves_root, "cache");
+        }
+    }
+    if (cache_dir.empty()) {
+        cache_dir = join_path(save_directory_, "cache");
+    }
+    return join_path(cache_dir, slug + "_iseq.bin");
+}
+
 bool EngineRuntime::run_single_script(const std::string& name,
                                       const std::string& source,
-                                      ScriptRunResult& result) {
+                                      ScriptRunResult& result,
+                                      std::string* out_final_source,
+                                      int* out_eval_line) {
     bool hit_max = false;
     auto eval_once = [&](const std::string& code, int line) {
         return vm_->eval_protected(code, name, line, &hit_max);
@@ -2593,11 +2959,20 @@ bool EngineRuntime::run_single_script(const std::string& name,
         result.backtrace = ev.backtrace;
         return false;
     }
+    if (out_final_source) {
+        *out_final_source = std::move(script);
+    }
+    if (out_eval_line) {
+        *out_eval_line = eval_line;
+    }
     ++result.scripts_executed;
     return true;
 }
 
 bool EngineRuntime::run_scripts_rxdata(const std::string& scripts_path, ScriptRunResult& result) {
+    iseq_cache_hit_ = false;
+    report_boot_progress("Unpacking scripts", 0, 1);
+
     const std::uint64_t t_read0 = monotonic_ms();
     std::vector<std::uint8_t> raw_rxdata;
     if (!vfs_read_bytes(scripts_path, raw_rxdata)) {
@@ -2646,7 +3021,11 @@ bool EngineRuntime::run_scripts_rxdata(const std::string& scripts_path, ScriptRu
         return out;
     };
 
-    rb_protect(unpack_body, reinterpret_cast<VALUE>(&uargs), &state);
+    {
+        detail::GcPauseGuard unpack_gc_guard(raw_size >= (512ULL * 1024ULL));
+        rb_protect(unpack_body, reinterpret_cast<VALUE>(&uargs), &state);
+        unpack_gc_guard.restore();
+    }
     if (state != 0) {
         VALUE err = rb_errinfo();
         rb_set_errinfo(Qnil);
@@ -2735,6 +3114,7 @@ bool EngineRuntime::run_scripts_rxdata(const std::string& scripts_path, ScriptRu
     uargs.raw = Qnil;
     uargs.scripts_arr = Qnil;
     rb_gc_start();
+    report_boot_progress("Unpacking scripts", 1, 1);
     const std::uint64_t t_unpack_ms = monotonic_ms() - t_unpack0;
     if (options_.on_log) {
         char buf[256];
@@ -2750,14 +3130,161 @@ bool EngineRuntime::run_scripts_rxdata(const std::string& scripts_path, ScriptRu
         log_phase(*this, buf);
     }
 
+    // Identify pre-Main scripts eligible for YARV bytecode caching and GC pause.
+    std::size_t pre_main_count = scripts.size();
+    for (std::size_t i = 0; i < scripts.size(); ++i) {
+        if ((i + 1 == scripts.size()) || scripts[i].name == "Main") {
+            pre_main_count = i;
+            break;
+        }
+    }
+
+    const std::string cache_path = iseq_cache_path();
+    const std::string ruby_abi = (!cache_path.empty() && pre_main_count > 0)
+                                     ? query_ruby_description_abi()
+                                     : std::string{};
+    const bool use_iseq_cache =
+        options_.enable_iseq_cache && pre_main_count > 0 && !cache_path.empty() && !ruby_abi.empty();
+
+    std::uint64_t scripts_hash = kFnv1a64Offset;
+    if (use_iseq_cache) {
+        const std::uint8_t rw_flag = options_.auto_rewrite_ruby18 ? 1U : 0U;
+        scripts_hash = fnv1a64_update(scripts_hash, &rw_flag, 1U);
+        for (std::size_t i = 0; i < pre_main_count; ++i) {
+            const auto& s = scripts[i];
+            const std::uint32_t name_len = static_cast<std::uint32_t>(s.name.size());
+            const std::uint32_t body_len = static_cast<std::uint32_t>(s.length);
+            scripts_hash = fnv1a64_update(scripts_hash, &name_len, sizeof(name_len));
+            scripts_hash = fnv1a64_update(scripts_hash, s.name.data(), s.name.size());
+            scripts_hash = fnv1a64_update(scripts_hash, &body_len, sizeof(body_len));
+            if (s.length > 0 && script_blob.data()) {
+                scripts_hash = fnv1a64_update(scripts_hash, script_blob.data() + s.offset, s.length);
+            }
+        }
+    }
+
     const std::uint64_t t_eval_start = monotonic_ms();
     std::uint64_t t_batch_start = t_eval_start;
     std::size_t gc_batch_start = options_.on_log ? query_gc_count() : 0;
 
-    for (std::size_t i = 0; i < scripts.size(); ++i) {
+    std::size_t start_idx = 0;
+
+    // Attempt YARV bytecode cache hit for pre-Main scripts before compiling source.
+    if (use_iseq_cache) {
+        std::vector<IseqCachedBlob> cached_blobs;
+        if (try_load_iseq_cache_file(cache_path, ruby_abi, scripts_hash, pre_main_count, cached_blobs)) {
+            detail::GcPauseGuard cache_gc_guard(true);
+            // Phase 1: Deserialize all ISeq binaries up front with zero side effects.
+            struct LoadAllArgs {
+                const std::vector<IseqCachedBlob>* blobs = nullptr;
+                VALUE iseqs = Qnil;
+            } largs{&cached_blobs, Qnil};
+
+            int load_state = 0;
+            rb_protect(
+                [](VALUE arg) -> VALUE {
+                    auto* la = reinterpret_cast<LoadAllArgs*>(arg);
+                    VALUE cRubyVM = rb_const_get(rb_cObject, rb_intern("RubyVM"));
+                    VALUE cISeq = rb_const_get(cRubyVM, rb_intern("InstructionSequence"));
+                    ID id_load = rb_intern("load_from_binary");
+                    VALUE arr = rb_ary_new_capa(static_cast<long>(la->blobs->size()));
+                    for (const auto& item : *la->blobs) {
+                        VALUE v_bin = rb_str_new(reinterpret_cast<const char*>(item.binary.data()),
+                                                 static_cast<long>(item.binary.size()));
+                        VALUE iseq = rb_funcall(cISeq, id_load, 1, v_bin);
+                        rb_ary_push(arr, iseq);
+                    }
+                    la->iseqs = arr;
+                    return arr;
+                },
+                reinterpret_cast<VALUE>(&largs), &load_state);
+
+            if (load_state == 0 && TYPE(largs.iseqs) == T_ARRAY &&
+                static_cast<std::size_t>(RARRAY_LEN(largs.iseqs)) == pre_main_count) {
+                bool eval_ok = true;
+                for (std::size_t idx = 0; idx < pre_main_count; ++idx) {
+                    if (idx == 0 || ((idx + 1) % 8U) == 0U || (idx + 1) == pre_main_count) {
+                        report_boot_progress("Loading script cache", idx + 1, pre_main_count);
+                    }
+                    VALUE iseq = rb_ary_entry(largs.iseqs, static_cast<long>(idx));
+                    int ev_state = 0;
+                    rb_protect(
+                        [](VALUE seq) -> VALUE { return rb_funcall(seq, rb_intern("eval"), 0); },
+                        iseq, &ev_state);
+                    if (ev_state != 0) {
+                        VALUE err = rb_errinfo();
+                        rb_set_errinfo(Qnil);
+                        cache_gc_guard.restore();
+                        if (!NIL_P(err) && rb_obj_is_kind_of(err, detail::classes().eMaxFrames)) {
+                            max_frames_reached_ = true;
+                            result.max_frames_reached = true;
+                            result.ok = true;
+                            return true;
+                        }
+                        result.ok = false;
+                        result.error_class = !NIL_P(err)
+                                                 ? detail::rb_value_to_utf8_string(rb_class_name(rb_obj_class(err)))
+                                                 : "RuntimeError";
+                        result.error_message = !NIL_P(err)
+                                                   ? detail::rb_value_to_utf8_string(rb_funcall(err, rb_intern("message"), 0))
+                                                   : "ISeq cache eval error";
+                        eval_ok = false;
+                        break;
+                    }
+                }
+                cache_gc_guard.restore();
+                if (!eval_ok) {
+                    return false;
+                }
+                iseq_cache_hit_ = true;
+                result.scripts_executed += pre_main_count;
+                start_idx = pre_main_count;
+                if (options_.on_log) {
+                    char buf[224];
+                    std::snprintf(buf, sizeof(buf),
+                                  "[iseq_cache] HIT entries=%lu ms=%llums path=%s",
+                                  static_cast<unsigned long>(pre_main_count),
+                                  static_cast<unsigned long long>(monotonic_ms() - t_eval_start),
+                                  cache_path.c_str());
+                    log_phase(*this, buf);
+                }
+            } else {
+                rb_set_errinfo(Qnil);
+                cache_gc_guard.restore();
+                log_message("[iseq_cache] decode failed; removing corrupt cache and falling back to source");
+                std::remove(cache_path.c_str());
+            }
+        }
+    }
+
+    std::vector<IseqCompiledSource> compiled_for_cache;
+    if (use_iseq_cache && start_idx == 0) {
+        compiled_for_cache.reserve(pre_main_count);
+    }
+
+    // Pause GC while evaluating pre-Main scripts to eliminate redundant full boot sweeps.
+    detail::GcPauseGuard pre_main_gc_guard(start_idx < pre_main_count);
+
+    for (std::size_t i = start_idx; i < scripts.size(); ++i) {
         auto& s = scripts[i];
         const std::size_t code_bytes = s.length;
         const bool is_last = (i + 1 == scripts.size());
+        const bool entering_main = (i == pre_main_count) || is_last || (s.name == "Main");
+
+        if (entering_main) {
+            pre_main_gc_guard.restore();
+            if (use_iseq_cache && !iseq_cache_hit_ && !compiled_for_cache.empty() &&
+                compiled_for_cache.size() == pre_main_count) {
+                const bool wrote = write_iseq_cache_file(
+                    cache_path, ruby_abi, scripts_hash, compiled_for_cache);
+                if (options_.on_log) {
+                    log_message(std::string("[iseq_cache] ") +
+                                (wrote ? "SAVED " : "SKIP ") + cache_path);
+                }
+            }
+            std::vector<IseqCompiledSource>().swap(compiled_for_cache);
+        }
+
         std::string script_code;
         if (s.length > 0 && script_blob.data()) {
             script_code.assign(script_blob.data() + s.offset, s.length);
@@ -2782,7 +3309,10 @@ bool EngineRuntime::run_scripts_rxdata(const std::string& scripts_path, ScriptRu
                 }
             }
 #endif
+        } else if (i == 0 || ((i + 1) % 4U) == 0U || (i + 1) == pre_main_count) {
+            report_boot_progress("Compiling scripts", i + 1, std::max<std::size_t>(1, pre_main_count));
         }
+
         if (options_.on_log && (is_last || s.name == "Main")) {
             char buf[256];
             std::snprintf(buf, sizeof(buf),
@@ -2799,8 +3329,18 @@ bool EngineRuntime::run_scripts_rxdata(const std::string& scripts_path, ScriptRu
         const std::uint64_t ts0 = options_.on_log ? monotonic_ms() : 0;
         const std::size_t gc0 = options_.on_log ? query_gc_count() : 0;
         const std::size_t hp0 = options_.on_log ? query_process_heap_bytes() : 0;
-        const bool ok = run_single_script(s.name, script_code, result);
+
+        std::string final_src;
+        int final_line = 1;
+        const bool capture_for_cache = (use_iseq_cache && !iseq_cache_hit_ && i < pre_main_count);
+        const bool ok = run_single_script(
+            s.name, script_code, result,
+            capture_for_cache ? &final_src : nullptr,
+            capture_for_cache ? &final_line : nullptr);
         std::string().swap(script_code);  // release source buffer immediately after eval
+        if (ok && capture_for_cache) {
+            compiled_for_cache.push_back({s.name, std::move(final_src), final_line});
+        }
 
         if (options_.on_log) {
             const std::uint64_t ts_ms = monotonic_ms() - ts0;
@@ -2839,9 +3379,11 @@ bool EngineRuntime::run_scripts_rxdata(const std::string& scripts_path, ScriptRu
         }
 
         if (!ok) {
+            pre_main_gc_guard.restore();
             return result.max_frames_reached;
         }
     }
+    pre_main_gc_guard.restore();
     result.ok = true;
     return true;
 }

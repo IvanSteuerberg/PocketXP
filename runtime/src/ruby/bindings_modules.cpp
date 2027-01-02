@@ -859,9 +859,30 @@ VALUE rgss_load_data(VALUE, VALUE path) {
     if (!loaded && !eng->vfs_read_bytes(p, bytes)) {
         rb_syserr_fail(ENOENT, p.c_str());
     }
+    const std::size_t payload_bytes = bytes.size();
+    const bool report_large = (payload_bytes >= 512ULL * 1024ULL);
+    const bool pause_gc = (payload_bytes >= 1024ULL * 1024ULL);
+    if (report_large) {
+        eng->report_boot_progress("Loading data", 0, 2);
+    }
     VALUE raw = rb_str_new(reinterpret_cast<const char*>(bytes.data()),
                            static_cast<long>(bytes.size()));
-    return load_rgss_marshal(raw);
+    std::vector<std::uint8_t>().swap(bytes);
+
+    int state = 0;
+    VALUE result = Qnil;
+    {
+        GcPauseGuard gc_guard(pause_gc);
+        result = rb_protect(load_rgss_marshal, raw, &state);
+        gc_guard.restore();
+    }
+    if (state != 0) {
+        rb_jump_tag(state);
+    }
+    if (report_large) {
+        eng->report_boot_progress("Loading data", 2, 2);
+    }
+    return result;
 }
 
 VALUE rgss_save_data(VALUE, VALUE obj, VALUE path) {
