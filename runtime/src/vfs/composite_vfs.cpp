@@ -31,6 +31,13 @@ bool CompositeVfs::exists(const std::string& path) const {
 }
 
 VfsError CompositeVfs::stat(const std::string& path, VfsEntry& out) const {
+    const IVfs* source = nullptr;
+    return stat_with_source(path, out, source);
+}
+
+VfsError CompositeVfs::stat_with_source(const std::string& path, VfsEntry& out,
+                                        const IVfs*& source) const {
+    source = nullptr;
     out = VfsEntry{};
     if (mounts_.empty()) {
         return VfsError::NotFound;
@@ -44,6 +51,7 @@ VfsError CompositeVfs::stat(const std::string& path, VfsEntry& out) const {
         VfsEntry candidate;
         const VfsError err = store->stat(norm, candidate);
         if (err == VfsError::Ok) {
+            source = store;
             out = std::move(candidate);
             return VfsError::Ok;
         }

@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <utility>
 
 #include "lz4_min.hpp"
@@ -314,6 +316,84 @@ VfsError PxpArchiveVfs::read_file(const std::string& path,
     return read_record(*rec, out);
 }
 
+VfsError PxpArchiveVfs::read_file_into(const std::string& path,
+                                       std::uint8_t* dst,
+                                       std::size_t dst_capacity,
+                                       std::size_t& out_size) const {
+    out_size = 0;
+    const Record* rec = nullptr;
+    const VfsError err = resolve(path, rec);
+    if (err != VfsError::Ok || rec == nullptr) {
+        return err == VfsError::Ok ? VfsError::NotFound : err;
+    }
+    if (rec->uncompressed_size > dst_capacity || (rec->uncompressed_size > 0 && dst == nullptr)) {
+        return VfsError::Unsupported;
+    }
+    if (rec->compression == static_cast<std::uint8_t>(VfsCompression::None)) {
+        if (rec->stored_size != rec->uncompressed_size) {
+            return VfsError::CorruptArchive;
+        }
+        if (rec->stored_size > 0) {
+            std::lock_guard<std::mutex> lock(io_mutex_);
+            if (!read_at(file_, rec->data_offset, dst, rec->stored_size)) {
+                return VfsError::IoError;
+            }
+        }
+        out_size = rec->uncompressed_size;
+        return VfsError::Ok;
+    }
+    if (rec->compression == static_cast<std::uint8_t>(VfsCompression::Lz4)) {
+        std::unique_ptr<std::uint8_t[]> raw;
+        if (rec->stored_size) {
+            raw.reset(new (std::nothrow) std::uint8_t[rec->stored_size]);
+            if (!raw) return VfsError::IoError;
+            std::lock_guard<std::mutex> lock(io_mutex_);
+            if (!read_at(file_, rec->data_offset, raw.get(), rec->stored_size)) {
+                return VfsError::IoError;
+            }
+        }
+        std::size_t actual = 0;
+        if (!lz4::decompress_block(raw.get(), rec->stored_size, dst, rec->uncompressed_size, actual) ||
+            actual != rec->uncompressed_size) {
+            return VfsError::CorruptArchive;
+        }
+        out_size = actual;
+        return VfsError::Ok;
+    }
+    return VfsError::Unsupported;
+}
+
+VfsError PxpArchiveVfs::read_slice(const std::string& path,
+                                   std::uint64_t offset,
+                                   std::uint8_t* dst,
+                                   std::size_t len,
+                                   std::size_t& out_read) const {
+    out_read = 0;
+    const Record* rec = nullptr;
+    const VfsError err = resolve(path, rec);
+    if (err != VfsError::Ok || rec == nullptr) {
+        return err == VfsError::Ok ? VfsError::NotFound : err;
+    }
+    if (rec->compression != static_cast<std::uint8_t>(VfsCompression::None) ||
+        rec->stored_size != rec->uncompressed_size) {
+        return VfsError::Unsupported;
+    }
+    if (offset >= rec->uncompressed_size || len == 0) {
+        return VfsError::Ok;
+    }
+    const std::size_t avail = static_cast<std::size_t>(rec->uncompressed_size - offset);
+    const std::size_t to_read = std::min(len, avail);
+    if (dst == nullptr) {
+        return VfsError::InvalidPath;
+    }
+    std::lock_guard<std::mutex> lock(io_mutex_);
+    if (!read_at(file_, rec->data_offset + offset, dst, to_read)) {
+        return VfsError::IoError;
+    }
+    out_read = to_read;
+    return VfsError::Ok;
+}
+
 std::vector<VfsEntry> PxpArchiveVfs::list_prefix(const std::string& prefix) const {
     std::vector<VfsEntry> results;
     if (file_ == nullptr) {
@@ -324,7 +404,9 @@ std::vector<VfsEntry> PxpArchiveVfs::list_prefix(const std::string& prefix) cons
     if (!all && !normalize_vfs_path(prefix, norm_prefix)) {
         return results;
     }
-    results.reserve(records_.size());
+    if (all) {
+        results.reserve(records_.size());
+    }
     for (const Record& rec : records_) {
         bool match = all;
         if (!all) {
@@ -360,10 +442,15 @@ VfsError PxpArchiveVfs::read_tex_pica_meta(const std::string& path, TexPicaMeta&
     if (err != VfsError::Ok) {
         return err;
     }
-    if (payload.size() < 16) {
+    return parse_tex_pica_meta(payload.data(), payload.size(), out);
+}
+
+VfsError PxpArchiveVfs::parse_tex_pica_meta(const std::uint8_t* data, std::size_t size,
+                                             TexPicaMeta& out) {
+    out = TexPicaMeta{};
+    if (!data || size < 16) {
         return VfsError::CorruptArchive;
     }
-    const std::uint8_t* data = payload.data();
     TexPicaMeta meta;
     meta.orig_width = detail::read_le16(data + 0);
     meta.orig_height = detail::read_le16(data + 2);
@@ -396,9 +483,10 @@ VfsError PxpArchiveVfs::read_tex_pica_meta(const std::string& path, TexPicaMeta&
     }
 
     std::size_t pos = 16;
+    if (meta.page_count > (size - pos) / 12) return VfsError::CorruptArchive;
     meta.pages.resize(meta.page_count);
     for (std::uint16_t i = 0; i < meta.page_count; ++i) {
-        if (payload.size() - pos < 12) {
+        if (size - pos < 12) {
             return VfsError::CorruptArchive;
         }
         TexPicaPage& page = meta.pages[i];
@@ -422,7 +510,7 @@ VfsError PxpArchiveVfs::read_tex_pica_meta(const std::string& path, TexPicaMeta&
             page.logical_w > page.page_w_pot || page.logical_h > page.page_h_pot) {
             return VfsError::CorruptArchive;
         }
-        if (static_cast<std::size_t>(page.byte_size) > payload.size() - pos) {
+        if (static_cast<std::size_t>(page.byte_size) > size - pos) {
             return VfsError::CorruptArchive;
         }
         page.payload_offset = pos;
