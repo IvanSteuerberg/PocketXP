@@ -533,28 +533,36 @@ def find_game_png_candidate(local_path: Path) -> Path | None:
 def generate_forwarder_rsf(meta: ForwarderMetadata) -> str:
     safe_title = meta.title.replace('"', "'")[:64]
     return f"""# SPDX-License-Identifier: MIT
-# Generated clean-room PocketXP 3DS Home Menu Forwarder RSF.
+# Generated clean-room PocketXP 3DS Home Menu Forwarder RSF (makerom v0.19.0).
 
 BasicInfo:
   Title                   : "{safe_title}"
   CompanyCode             : "00"
   ProductCode             : "{meta.product_code}"
+  ContentType             : Application
   Logo                    : Homebrew
-  UseOnSD                 : true
-  FreeProductCode         : true
-  MediaSize               : 128MB
-  MediaType               : SDMC
-  EnableCrypt             : false
-  EnableCompress          : true
 
 TitleInfo:
+  Platform                : CTR
   Category                : Application
   UniqueId                : 0x{meta.unique_id:05X}
   Version                 : 1
 
+CardInfo:
+  MediaSize               : 128MB
+  MediaType               : Card1
+  CardDevice              : NorFlash
+
+Option:
+  UseOnSD                 : true
+  FreeProductCode         : true
+  MediaFootPadding        : false
+  EnableCrypt             : false
+  EnableCompress          : true
+
 AccessControlInfo:
   CoreVersion             : 2
-  DescVersion             : 1
+  DescVersion             : 2
   MemoryType              : Application
   SystemMode              : 64MB
   SystemModeExt           : 124MB
@@ -562,17 +570,77 @@ AccessControlInfo:
   EnableL2Cache           : true
   IdealProcessor          : 0
   AffinityMask            : 1
-  MainThreadPriority      : 48
+  Priority                : 16
+  MaxCpu                  : 0x9E
+  HandleTableSize         : 0x200
+  ResourceLimitCategory   : Application
+  ReleaseKernelMajor      : "02"
+  ReleaseKernelMinor      : "33"
 
-  ServiceAccessControl    :
-    - "apt:U"
-    - "cfg:u"
-    - "fs:USER"
-    - "gsp::Gpu"
-    - "hid:USER"
-
-  FileSystemAccess        :
+  FileSystemAccess:
     - DirectSdmc
+
+  ServiceAccessControl:
+    - apt:U
+    - cfg:u
+    - fs:USER
+    - gsp::Gpu
+    - hid:USER
+
+  SystemCallAccess:
+    ControlMemory: 1
+    QueryMemory: 2
+    ExitProcess: 3
+    CreateThread: 8
+    ExitThread: 9
+    SleepThread: 10
+    GetThreadPriority: 11
+    SetThreadPriority: 12
+    GetCurrentProcessorNumber: 17
+    CreateMutex: 19
+    ReleaseMutex: 20
+    CreateSemaphore: 21
+    ReleaseSemaphore: 22
+    CreateEvent: 23
+    SignalEvent: 24
+    ClearEvent: 25
+    CreateTimer: 26
+    SetTimer: 27
+    CancelTimer: 28
+    ClearTimer: 29
+    CreateMemoryBlock: 30
+    MapMemoryBlock: 31
+    UnmapMemoryBlock: 32
+    CreateAddressArbiter: 33
+    ArbitrateAddress: 34
+    CloseHandle: 35
+    WaitSynchronization1: 36
+    WaitSynchronizationN: 37
+    DuplicateHandle: 39
+    GetSystemTick: 40
+    GetHandleInfo: 41
+    GetSystemInfo: 42
+    GetProcessInfo: 43
+    GetThreadInfo: 44
+    ConnectToPort: 45
+    SendSyncRequest1: 46
+    SendSyncRequest2: 47
+    SendSyncRequest3: 48
+    SendSyncRequest4: 49
+    SendSyncRequest: 50
+    GetProcessId: 53
+    GetThreadId: 55
+    GetResourceLimit: 56
+    GetResourceLimitLimitValues: 57
+    GetResourceLimitCurrentValues: 58
+    Break: 60
+    OutputDebugString: 61
+
+SystemControlInfo:
+  SaveDataSize            : 0KB
+  RemasterVersion         : 0
+  StackSize               : 0x00040000
+  JumpId                  : 0x{meta.title_id:016X}L
 """
 
 

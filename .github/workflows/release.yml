@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 name: Release
 
+# Runs ONLY on version tags (`v*`) or manual dispatch — never on regular dev/main pushes.
 on:
   push:
     tags:
@@ -34,9 +35,10 @@ jobs:
       - name: Check repository hygiene
         run: python3 scripts/check-repo-hygiene.py
 
-      - name: Validate 3DS CIA profile, procedural assets, and UniStore manifest
+      - name: Validate 3DS CIA profile, forwarder builder & UniStore manifest
         run: |
           bash scripts/build-3ds-cia.sh --check-only
+          bash scripts/build-forwarder-cia.sh --check-only
           python3 -c '
           import json, pathlib
           data = json.loads(pathlib.Path("packaging/3ds/pocketxp.unistore").read_text(encoding="utf-8"))
@@ -46,7 +48,7 @@ jobs:
           '
 
   build-host-bundle:
-    name: Build Host pxp-pack + GUI Bundle
+    name: Build Linux pxp-pack + GUI Bundle
     runs-on: ubuntu-latest
     needs: verify
     steps:
@@ -77,27 +79,96 @@ jobs:
       - name: Run full CTest suite
         run: ctest --test-dir build-host --output-on-failure
 
-      - name: Package pxp-pack + desktop GUI bundle
+      - name: Package Linux pxp-pack + GUI + forwarder tools bundle
         run: |
           STAGE="release-staging/pocketxp-tools-linux-x86_64"
-          mkdir -p "$STAGE/tools/pxp-pack-gui" "$STAGE/scripts"
+          mkdir -p "$STAGE/tools/pxp-pack-gui" "$STAGE/tools/pxp-forwarder" "$STAGE/scripts"
           cp build-host/pxp-pack "$STAGE/pxp-pack"
           cp tools/pxp-pack-gui/packer_controller.py "$STAGE/tools/pxp-pack-gui/"
           cp tools/pxp-pack-gui/pxp_pack_gui.py "$STAGE/tools/pxp-pack-gui/"
+          cp tools/pxp-forwarder/build_forwarder.py "$STAGE/tools/pxp-forwarder/"
+          cp scripts/build-forwarder-cia.sh "$STAGE/scripts/"
           cp scripts/pack-for-3ds.bat "$STAGE/scripts/"
           cp LICENSE README.md "$STAGE/"
           tar -C release-staging -czf release-staging/pocketxp-tools-linux-x86_64.tar.gz pocketxp-tools-linux-x86_64
           ls -lh release-staging/pocketxp-tools-linux-x86_64.tar.gz
 
-      - name: Upload host tools release artifact
+      - name: Upload Linux tools release artifact
         uses: actions/upload-artifact@v4
         with:
-          name: release-host-tools
+          name: release-host-tools-linux
           path: release-staging/pocketxp-tools-linux-x86_64.tar.gz
           if-no-files-found: error
 
+  build-windows-bundle:
+    name: Build Windows pxp-pack.exe + GUI Bundle
+    runs-on: windows-latest
+    needs: verify
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up MSYS2 MinGW64 toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-libpng
+            mingw-w64-x86_64-zlib
+            mingw-w64-x86_64-libvorbis
+            mingw-w64-x86_64-libogg
+            mingw-w64-x86_64-pkgconf
+
+      - name: Configure and build standalone pxp-pack.exe
+        run: |
+          cmake -S tools/pxp-pack -B build-win-pack -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=ON \
+            -DCMAKE_EXE_LINKER_FLAGS="-static-libgcc -static-libstdc++"
+          cmake --build build-win-pack
+          ctest --test-dir build-win-pack --output-on-failure
+
+      - name: Stage Windows pxp-pack.exe, runtime DLLs & GUI bundle
+        run: |
+          STAGE="release-staging/pocketxp-tools-windows-x86_64"
+          mkdir -p "$STAGE/tools/pxp-pack-gui" "$STAGE/tools/pxp-forwarder" "$STAGE/scripts"
+          cp build-win-pack/pxp-pack.exe "$STAGE/pxp-pack.exe"
+          ldd build-win-pack/pxp-pack.exe \
+            | awk '/\/mingw64\/bin\// { print $3 }' \
+            | while IFS= read -r dll; do
+                if [ -f "$dll" ]; then
+                  cp "$dll" "$STAGE/"
+                fi
+              done
+          cp tools/pxp-pack-gui/packer_controller.py "$STAGE/tools/pxp-pack-gui/"
+          cp tools/pxp-pack-gui/pxp_pack_gui.py "$STAGE/tools/pxp-pack-gui/"
+          cp tools/pxp-forwarder/build_forwarder.py "$STAGE/tools/pxp-forwarder/"
+          cp scripts/pack-for-3ds.bat "$STAGE/scripts/"
+          cp LICENSE README.md "$STAGE/"
+          ls -lh "$STAGE"
+
+      - name: Archive Windows tools bundle
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "release-staging/pocketxp-tools-windows-x86_64" -DestinationPath "release-staging/pocketxp-tools-windows-x86_64.zip" -Force
+          Get-Item "release-staging/pocketxp-tools-windows-x86_64.zip"
+
+      - name: Upload Windows tools release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-host-tools-windows
+          path: release-staging/pocketxp-tools-windows-x86_64.zip
+          if-no-files-found: error
+
   build-3ds-release:
-    name: Build Nintendo 3DS Release Artifacts
+    name: Build Playable Nintendo 3DS (.3dsx, .cia & Forwarder Stub)
     runs-on: ubuntu-latest
     needs: verify
     container:
@@ -106,10 +177,24 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Install 3DS portlibs and build tools
+      - name: Install host build tools & 3DS portlibs
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends cmake ninja-build python3
+          apt-get install -y --no-install-recommends \
+            autoconf \
+            automake \
+            bison \
+            build-essential \
+            ca-certificates \
+            cmake \
+            curl \
+            git \
+            ninja-build \
+            patch \
+            pkg-config \
+            python3 \
+            ruby \
+            zlib1g-dev
           for attempt in 1 2 3 4; do
             if dkp-pacman -Syu --noconfirm --needed \
               3ds-cmake \
@@ -128,31 +213,55 @@ jobs:
             sleep 15
           done
 
-      - name: Build Nintendo 3DS target (.3dsx and optional .cia)
+      - name: Cache cross-compiled CRuby 3.1.6 for Nintendo 3DS
+        id: cache-ruby-3ds
+        uses: actions/cache@v4
+        with:
+          path: third_party/install-3ds/ruby
+          key: pocketxp-ruby-3.1.6-3ds-${{ hashFiles('scripts/build-ruby-3ds.sh', 'third_party/patches/ruby-3.1.6/**') }}
+
+      - name: Cross-compile static CRuby 3.1.6 for Nintendo 3DS (on cache miss)
+        if: steps.cache-ruby-3ds.outputs.cache-hit != 'true'
+        run: bash scripts/build-ruby-3ds.sh
+
+      - name: Cache MIT makerom & bannertool
+        id: cache-3ds-tools
+        uses: actions/cache@v4
+        with:
+          path: .cache/3ds-tools/bin
+          key: pocketxp-3ds-pack-tools-makerom-v0.19.0-bannertool-734d33b
+
+      - name: Build MIT makerom & bannertool (on cache miss)
+        if: steps.cache-3ds-tools.outputs.cache-hit != 'true'
         run: |
+          mkdir -p .cache/3ds-tools/bin
+          git clone --depth 1 --branch makerom-v0.19.0 https://github.com/3DSGuy/Project_CTR.git /tmp/Project_CTR
+          make -C /tmp/Project_CTR/makerom -j"$(nproc)" deps
+          make -C /tmp/Project_CTR/makerom -j"$(nproc)"
+          install -m 0755 /tmp/Project_CTR/makerom/bin/makerom .cache/3ds-tools/bin/makerom
+          rm -rf /tmp/Project_CTR
+          git clone https://github.com/carstene1ns/3ds-bannertool.git /tmp/3ds-bannertool
+          git -C /tmp/3ds-bannertool checkout 734d33be79fd3f8c29c6296158f06ac7c5ca9dcb
+          sed -i 's/cmake_minimum_required(VERSION 3.28)/cmake_minimum_required(VERSION 3.20)/' /tmp/3ds-bannertool/CMakeLists.txt
+          cmake -S /tmp/3ds-bannertool -B /tmp/3ds-bannertool/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/3ds-bannertool/build
+          install -m 0755 /tmp/3ds-bannertool/build/bannertool .cache/3ds-tools/bin/bannertool
+          rm -rf /tmp/3ds-bannertool
+
+      - name: Build playable pocketxp.3dsx, pocketxp.cia & pxp-forwarder.elf
+        run: |
+          export PATH="$PWD/.cache/3ds-tools/bin:$PATH"
           mkdir -p release-3ds
-          if [ -d third_party/install-3ds/ruby ]; then
-            bash scripts/build-3ds-full.sh --out release-3ds/pocketxp.3dsx
-            if command -v makerom >/dev/null 2>&1 && command -v bannertool >/dev/null 2>&1; then
-              bash scripts/build-3ds-cia.sh \
-                --elf build-3ds-full/pocketxp.elf \
-                --out release-3ds/pocketxp.cia
-            fi
-          else
-            cmake -B build-3ds -G Ninja \
-              -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/3DS.cmake \
-              -DPOCKETXP_TARGET=3ds \
-              -DPOCKETXP_ENABLE_3DS_RUBY=OFF \
-              -DCMAKE_BUILD_TYPE=Release
-            cmake --build build-3ds
-            cp build-3ds/pocketxp.3dsx release-3ds/pocketxp-3ds-ci.3dsx
-            if command -v makerom >/dev/null 2>&1 && command -v bannertool >/dev/null 2>&1; then
-              bash scripts/build-3ds-cia.sh \
-                --elf build-3ds/pocketxp.elf \
-                --out release-3ds/pocketxp-3ds-ci.cia
-            fi
-          fi
+          bash scripts/build-3ds-full.sh --out release-3ds/pocketxp.3dsx
+          bash scripts/build-3ds-cia.sh \
+            --elf build-3ds-full/pocketxp.elf \
+            --smdh build-3ds-full/pocketxp.smdh \
+            --out release-3ds/pocketxp.cia
+          cp build-3ds-full/tools/pxp-forwarder/pxp-forwarder.elf release-3ds/pxp-forwarder.elf
           cp packaging/3ds/pocketxp.unistore release-3ds/pocketxp.unistore
+          test -s release-3ds/pocketxp.3dsx
+          test -s release-3ds/pocketxp.cia
+          test -s release-3ds/pxp-forwarder.elf
           ls -lh release-3ds/
 
       - name: Upload 3DS release artifacts
@@ -165,7 +274,7 @@ jobs:
   publish-release:
     name: Assemble SHA256SUMS & Publish Release
     runs-on: ubuntu-latest
-    needs: [build-host-bundle, build-3ds-release]
+    needs: [build-host-bundle, build-windows-bundle, build-3ds-release]
     steps:
       - name: Check out repository
         uses: actions/checkout@v4

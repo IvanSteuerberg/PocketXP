@@ -229,7 +229,7 @@ inline bool save_user_config_file(const std::string& path, const UserConfig& cfg
     const bool write_ok =
         std::fwrite(content.data(), 1, content.size(), fp) == content.size() &&
         std::fflush(fp) == 0;
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(__3DS__)
     if (write_ok) {
         ::fsync(fileno(fp));
     }

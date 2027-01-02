@@ -17,12 +17,19 @@
 #pragma GCC diagnostic pop
 #endif
 
-// ruby/subst.h redirects snprintf/vsnprintf to ruby_snprintf, which breaks std::snprintf.
+// ruby/subst.h and ruby/internal/memory.h redirect snprintf/vsnprintf/memcpy/memmove,
+// which breaks qualified std::snprintf / std::memcpy calls in C++17.
 #ifdef snprintf
 #undef snprintf
 #endif
 #ifdef vsnprintf
 #undef vsnprintf
+#endif
+#ifdef memcpy
+#undef memcpy
+#endif
+#ifdef memmove
+#undef memmove
 #endif
 
 #include <cstdint>

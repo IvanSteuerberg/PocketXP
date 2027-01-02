@@ -177,7 +177,7 @@ validate_rsf() {
     fi
 
     local section
-    for section in BasicInfo TitleInfo AccessControlInfo; do
+    for section in BasicInfo TitleInfo CardInfo Option AccessControlInfo SystemControlInfo; do
         grep -Eq "^${section}:[[:space:]]*$" "$rsf" \
             || die "RSF missing top-level section: ${section}"
     done
@@ -187,17 +187,21 @@ validate_rsf() {
         "Title|PocketXP"
         "CompanyCode|00"
         "ProductCode|CTR-P-PXPR"
-        "MediaType|SDMC"
+        "ContentType|Application"
+        "UseOnSD|true"
         "UniqueId|0x050C0"
         "CoreVersion|2"
         "EnableL2Cache|true"
+        "CanAccessCore2|true"
         "CpuSpeed|804MHz"
         "SystemMode|64MB"
         "SystemModeExt|124MB"
         "IdealProcessor|0"
         "AffinityMask|1"
-        "MainThreadPriority|48"
+        "Priority|16"
+        "HandleTableSize|0x200"
         "MemoryType|Application"
+        "StackSize|0x00200000"
     )
     for expected in "${required_fields[@]}"; do
         key="${expected%%|*}"
@@ -216,7 +220,7 @@ validate_rsf() {
     local svc
     local -a required_services=(
         "apt:U" "cfg:u" "dsp::DSP" "fs:USER" "gsp::Gpu" "hid:USER"
-        "ndm:u" "ptm:u" "ac:u" "am:net" "soc:U"
+        "http:C" "ndm:u" "ptm:u" "ac:u" "am:net" "soc:U"
     )
     for svc in "${required_services[@]}"; do
         grep -Eq "^[[:space:]]*-[[:space:]]+\"?${svc}\"?[[:space:]]*$" "$rsf" \
@@ -224,6 +228,8 @@ validate_rsf() {
     done
     grep -Eq '^[[:space:]]*-[[:space:]]+"?DirectSdmc"?[[:space:]]*$' "$rsf" \
         || die "RSF missing FileSystemAccess entry: DirectSdmc"
+    grep -Eq '^[[:space:]]*SystemCallAccess:[[:space:]]*$' "$rsf" \
+        || die "RSF missing AccessControlInfo/SystemCallAccess section"
 
     raw="$(rsf_value "$rsf" "Logo")"
     got="${raw%\"}"
