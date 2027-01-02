@@ -3,8 +3,8 @@ type: Status
 title: Implementation Status and Agent Handoff
 description: Live progress snapshot, verified build/benchmark metrics, active branches, and next steps for seamless handoff across agents.
 tags: [status, handoff, milestones, metrics, ci]
-status: draft
-generated: { by: "antigravity/pocketxp-coordinator", at: "2027-01-01T19:06:00Z" }
+status: active
+generated: { by: "antigravity/pocketxp-coordinator", at: "2027-01-02T04:30:00Z" }
 sources:
   - id: milestones
     resource: ./milestones.md
@@ -12,6 +12,12 @@ sources:
   - id: hardware-3ds
     resource: ../architecture/hardware-3ds.md
     title: Nintendo 3DS Hardware Reference
+  - id: graphics-pipeline
+    resource: ../architecture/graphics-pipeline.md
+    title: Graphics Pipeline Specification
+  - id: rgss1-compat
+    resource: ../specs/rgss1-compatibility.md
+    title: RGSS1 and Compatibility Contract
 ---
 
 # Current Milestone Status
@@ -20,31 +26,45 @@ Branch `dev` hosts the active integrated codebase (`main` remains at the clean r
 
 | Milestone | Status | Key Deliverables Merged on `dev` |
 | :--- | :--- | :--- |
-| **M0 — Toolchain & CRuby 3DS** | Issues #1 & #2 closed; #3 bench verified on Azahar (threading investigation in `wip/m0-bench`) | `docker/Dockerfile.3ds` (`pocketxp-dev:latest`), dual CMake (`host` + `3ds`), GitHub Actions CI, `scripts/build-ruby-3ds.sh` (static CRuby 3.1.6 ARMv6K VFPv2 hard-float + `d8-d15` coroutine patch + `posix_shims.c`). |
-| **M1 — PAL Contracts, Core, VFS & CRuby Engine** | Merged & green (`10/10` CTest) | Frozen PAL interfaces, `Table`/`Color`/`Tone`/`Rect`/`Font` (`Marshal 4.8`), `mkxp.json`/`Game.ini`, `LooseDirVfs` (fast `d_type`), `RgssadVfs` (v1 + v3), `PxpArchiveVfs` (`.pxp` v1, 16B 2D `TEX_PICA`, 3DS memory bounds), embedded CRuby 3.1 RGSS1 + `mkxp-z` C-API bindings, E2E synthetic game test. |
-| **M2 — Graphics (`citro3d` + Host)** | Merged & green | 2D-paged hybrid `Bitmap` (PNG/BMP/GIF + FreeType2 + embedded fallback font + copy-on-write `TEX_PICA`), RGSS1 Scene Graph (`Viewport`, `Sprite`, `Plane`, `Tilemap` w/ 48-pattern autotiles, `Window`, `GraphicsContext`), `GraphicsCitro3DBackend` (PICA200 6-stage TEV + `sprite2d.v.pica`), `GraphicsHeadlessBackend`. |
-| **M3 — Audio (`ndsp`) & Input** | Merged & green | Core 2 `AudioNdspBackend` (24 HW voices, DSP-ADPCM + Tremor OGG + WAV + `LOOPSTART`/`LOOPLENGTH`), `Input3dsBackend` (HID + bottom-screen touch-to-mouse + `swkbd`), deterministic host headless backends. |
-| **M4 — Compatibility Layer** | Merged & iterating | `Win32ShimDispatcher` (`user32`, `kernel32`, `gdi32`, `winmm`, `shell32`, `ole32`, `msvcrt`), lexer-aware `Ruby18Rewriter`, `rgss1_preload.rb` (full RGSS1 `RPG::*` hierarchy), `module MKXP`, CRLF/`invalid multibyte escape`/`Invalid next` fallbacks. |
-| **M5 — PC Packer (`pxp-pack`)** | Merged & verified at scale | Multi-threaded C++17 CLI emitting FAT32-safe `.pxp` v1 containers (LZ4-compressed 2D-paged `TEX_PICA`, native MIT `ETC1`/`ETC1A4` & `RGBA5551`/`RGBA4444` Morton swizzle, native MIT DSP-ADPCM encoder at ~63 dB SNR, `--audio-mode hybrid`). |
-| **M6 — Profiling, UX & Release** | Pending | 3DS game picker UI scaffolded in `main_3ds.cpp`; on-device profiler overlay, scaling toggles, and `.cia` packaging remain. |
+| **M0 — Toolchain & CRuby 3DS** | **Complete** (Issues #1, #2, #3 closed) | `docker/Dockerfile.3ds` (`pocketxp-dev:latest` incl. `ffmpeg`), dual CMake (`host` + `3ds`), GitHub Actions CI (`docs-okf` + `check-repo-hygiene.py`, `build-host`, `build-3ds` w/ `dkp-pacman` retry), static CRuby 3.1.6 ARMv6K VFPv2 hard-float (`scripts/build-ruby-3ds.sh`, `d8-d15` coroutine patch, 1 MiB `pthread_attr_setstacksize` fix for 3DS `Thread.new`, `posix_shims.c`). |
+| **M1 — PAL Contracts, Core, VFS & CRuby Engine** | **Complete** (`10/10` CTest green) | Frozen PAL interfaces, `Table`/`Color`/`Tone`/`Rect`/`Font` (`Marshal 4.8`), `mkxp.json`/`Game.ini`, `LooseDirVfs` (fast `d_type`), `RgssadVfs` (v1 + v3), `PxpArchiveVfs` (`.pxp` v1, `read_slice` O(1) streaming, 16B 2D `TEX_PICA`), `VfsReadStream` (16 KiB read-ahead, `each_byte`/`each_line`/`readline`/`readlines`), archive-mode relative save overlay, embedded CRuby 3.1 RGSS1 + `mkxp-z` C-API bindings. |
+| **M2 — Graphics (`citro3d` + Host)** | **Complete & visually verified** | 2D-paged hybrid `Bitmap` (PNG/BMP/GIF + FreeType2 w/ unclipped glyph descenders + post-upload `packed_pages` FCRAM release + `set_packed_page_loader` on-demand reload + `texture_alive()` LRU re-upload), RGSS1 Scene Graph (root/`Viewport` Z-interleaving, `Viewport#color` overlay, `Sprite#pattern` & `src_rect` preservation, `Tilemap#flash_data` 12-bit RGB444 pulsing overlay & 48-pattern autotiles, `Window` tiled borders & 4-edge cursor frame), `GraphicsCitro3DBackend` (PICA200 6-stage TEV, top-down ortho + bottom-origin scissor, deferred `C3D_FrameSync` texture deletes, 512×256 `RGBA5551` bottom HUD), `GraphicsHeadlessBackend`. |
+| **M3 — Audio (`ndsp`) & Input** | **Complete** | Core 2 `AudioNdspBackend` (24 HW voices, DSP-ADPCM + Tremor OGG w/ 64-bit loop clamping & `OV_HOLE` retry cap + WAV, 15 ms deferred `linearFree` for SE cache DMA safety, atomic telemetry), `Input3dsBackend` (HID + bottom-screen touch-to-mouse w/ HUD touch block rect + `swkbd`), host deterministic CLI (`--save-dir`, `--press start-end:btn`, `--text frame:str`, `--profile`). |
+| **M4 — Compatibility Layer** | **Complete** (full gameplay loop verified) | `Win32ShimDispatcher` (`user32`, `kernel32`, `gdi32`, `winmm`, `shell32` incl. `SHGetKnownFolderPath` UTF-16LE synthetic handle + `RtlMoveMemory` + `CoTaskMemFree` + `SHGetFolderPathW`, `advapi32` incl. `GetUserNameA/W`, `ole32`, `msvcrt`), lexer-aware `Ruby18Rewriter` (1.8 header colons, ivar block params, top-level `proc { return }` -> `lambda`), `rgss1_preload.rb` (`LegacyByte`, C-level `String#[]` preserving `$~`, `Kernel.respond_to?`, `IO` -> `StringIO`/`VfsReadStream` mixin mirroring, `RPG::*` & `RPG::Cache`, `MKXP`, offline `HTTPLite`), UTF-8 Marshal re-tagging, CRLF/encoding/`Invalid next` fallbacks. |
+| **M5 — PC Packer (`pxp-pack`)** | **Complete & verified at scale** | Multi-threaded C++17 CLI emitting FAT32-safe `.pxp` v1 containers (LZ4 2D-paged `TEX_PICA`, O(1) solid/transparent `ETC1`/`ETC1A4` fast paths, `RGBA5551`/`RGBA4444` Morton swizzle, native MIT DSP-ADPCM encoder at ~63 dB SNR, `--audio-mode hybrid` w/ `.mp3 -> .ogg` via `ffmpeg`, `--inspect`, `--verify`, `--quiet`). |
+| **M6 — Live 3DS UX, Profiling & Release** | **In Progress** (playable `.3dsx` ready) | Playable full 3DS `.3dsx` (`scripts/build-3ds-full.sh`, `4 MiB` stack + `16 MiB` linear heap), interactive bottom-screen HUD/control deck (`FIT/FULL`, `SMOOTH/SHARP`, `T:ABS/T:REL`, `HIDE`, `EXIT`, `SELECT`/`L+R+SELECT`/`L+R+START`), per-game save isolation (`sdmc:/3ds/pocketxp/saves/<slug>/`), structured `sdmc:/pocketxp_3ds.log`. Remaining: real New 3DS/2DS XL hardware pass (`dspfirm.cdc`), `.cia` packaging, and v0.1.0 release notes. |
 
 # Verified Metrics Snapshot
 
-* **CRuby 3.1.6 on emulated New 3DS (Azahar `2127.1.1`, `System_IsNew3ds: true`):**[^hardware-3ds]
-  * Baseline footprint: **`17.78 MiB`** (`5.70 MiB` image + `4.00 MiB` stack + `8.08 MiB` Ruby arena) — passes `<25 MiB` target.
-  * `ruby_init`: `152 ms` · `Init_enc`: `273 ms` · `yarv_dispatch_50k`: `105 ms` · `gc_churn_50k`: `164 ms` · `zlib_inflate_128k`: `6 ms`.
-  * Playable full 3DS binary (`pocketxp.3dsx` with CRuby 3.1.6 + `citro3d` + `ndsp`): **`7.4 MiB`** (`0` undefined symbols).
-* **Host CI & Unit/Integration Suite (`pocketxp-dev:latest` & GitHub Actions):**
-  * `10/10` CTest suites passing (`pocketxp_vfs`, `pocketxp_graphics`, `pocketxp_audio_input`, `pocketxp_pxp_pack`, `pocketxp_version_smoke`, `pocketxp_host_cli_smoke`, `pocketxp_rgss_values`, `pocketxp_mkxp_config`, `pocketxp_compat`, `pocketxp_ruby_rgss_e2e`).
-* **Large-Project `pxp-pack` Benchmark (17,399 files, 644 MB input):**
-  * Packed in `84.7 s` (`8` threads) to **`1.34 GiB`** (`fat32_limit_exceeded: false`); `8.97 GB` of Morton-swizzled 16-bit texture pages compressed `9.6×` with LZ4 (`891 MB`), plus `2,433` DSP-ADPCM SE/ME assets.
+* **CRuby 3.1.6 M0 Benchmark on emulated New 3DS (`System_IsNew3ds: true`, Issue #3 closed):**[^hardware-3ds]
+  * Result: **`36 passed, 0 failed`** (`8,301 ms`, `0` stderr, `0` fatal/unmapped memory faults, `ruby_cleanup rc=0`).
+  * Baseline footprint: **`17.78 MiB`** (`<25 MiB` target PASS); `ruby_init` `137 ms`, `threads_mutex_queue_cv` `57 ms` (`17.00 MiB` peak -> `12.68 MiB` post-GC).
+* **Live Emulated New 3DS Visual & Runtime QA (synthetic `boot.pxp`):**[^graphics-pipeline]
+  * **`ok=1 frames=60 fps=23.86 linear_free=16.57M heap_used=9.78M vram_free=2.45M`**; pixel-accurate top-down PICA200 framebuffer verified via `sdmc:/pocketxp_3ds_frame.png`.
+  * Full 3DS binary (`pocketxp.3dsx`, `POCKETXP_ENABLE_3DS_RUBY=ON`): **`7.5 MiB`** (`0` warnings, `0` undefined symbols). CI binary (`RUBY=OFF`): **`161 KiB`**.
+* **Host CI, Hygiene & Profiling (`pocketxp-dev:latest` & GitHub Actions):**
+  * `scripts/validate-okf-docs.py` (`13` Markdown files) + `scripts/check-repo-hygiene.py` (`151` tracked files, verifying `rgss1_preload.rb` <-> `rgss1_preload.hpp` byte parity, LF endings, zero forbidden assets).
+  * `10/10` CTest suites passing in ~`1.0 s` with zero compiler warnings.
+  * Host `--profile` benchmark on a heavy multi-thousand-asset `.pxp` project (tested strictly outside git): `init_ms=27.44`, `boot_ms=377.31`, `avg_frame_ms=15.69`, `peak_rss_mb=164.22`, full loop verified (title -> new game -> naming -> overworld -> pause menu -> save -> reboot -> load screen -> continue).
+* **PC Packer (`pxp-pack`) Benchmarks:**
+  * Large 17,399-file project (`644 MB` input): packed in `84.7 s` (`8` threads) to **`1.34 GiB`** (`fat32_limit_exceeded: false`); verified clean with `--inspect --verify`.
+  * `ETC1` / `ETC1A4` fast paths: **`895,985 blocks/s`** (`54.7 MB/s`), `64.94 dB` solid palette PSNR, `38.44 dB` `ETC1` / `39.45 dB` `ETC1A4` gradient PSNR.
 
-# Immediate Next Tasks (for Continuing Agents)
+# Next Steps & Seamless Agent Handoff
 
-1. **Resolve 3DS `Thread.new` heap anomaly (`wip/m0-bench`):** On emulated New 3DS, `Thread.new { 42 }.value` succeeds (`42`), but `mallinfo()` reports heap corruption immediately after Ruby thread teardown (`libctru` `pthread_create` stack alloc/free or `newlib` `__malloc_lock` interaction). Diagnose in `runtime/platform/3ds/posix_shims.c` / `third_party/patches/ruby-3.1.6/0003-*`, rebuild `libruby-static.a`, verify `=== POCKETXP_M0_BENCH_DONE failures=0 ===`, merge to `dev`, and close Issue #3.
-2. **Drive RGSS1 / `mkxp-z` compatibility to full title-screen rendering:** Iterate host `--game <dir_or_pxp> --max-frames N --dump-frame out.png` against large RGSS1 projects (kept strictly outside the repository), adding missing generic RGSS1/`mkxp-z` APIs and synthetic regression tests in `tests/integration/test_ruby_rgss_e2e.cpp`.
-3. **End-to-end 3DS visual verification in Azahar:** Copy a `.pxp` bundle to `sdmc:/3ds/pocketxp/boot.pxp`, launch full `pocketxp.3dsx` (built with `-DPOCKETXP_ENABLE_3DS_RUBY=ON`) in Azahar New 3DS mode, verify `citro3d` rendering, `ndsp` audio, and touch-to-mouse controls.
-4. **Milestone 6 polish:** On-device FPS/memory/GC profiler overlay, top-screen scaling modes, per-game save isolation, and optional `.cia` packaging.
+Any continuing engineer or AI coding agent can pick up directly from branch **`dev`**:
+
+1. **Real New 3DS / New 2DS XL Hardware Validation:**
+   - Copy the rebuilt `pocketxp.3dsx` (from `scripts/build-3ds-full.sh`) to `sdmc:/3ds/pocketxp/pocketxp.3dsx` and a `.pxp` bundle to `sdmc:/3ds/pocketxp/games/` (or `boot.pxp`), with `sdmc:/3ds/dspfirm.cdc` present for `ndsp` audio.
+   - Measure real-hardware frame pacing, FCRAM headroom (verifying the post-upload `packed_pages` release + `VfsReadStream` 16 KiB read-ahead under sustained gameplay), save/reload persistence on SD card, and audio latency.
+2. **Additional RGSS1 / `mkxp-z` Compatibility Edge Cases:**[^rgss1-compat]
+   - Audit extended `Sprite#wave_*` PICA200 horizontal-strip rendering, custom bitmap mask `Graphics.transition` edge cases, and `Audio` BGM/ME ducking/resume across long sessions, adding 100% synthetic unit/E2E tests in `tests/`.
+3. **Optional MIDI Offline Rendering in `pxp-pack`:**
+   - Evaluate optional permissively licensed offline MIDI-to-PCM rendering (e.g., TinySoundFont / FluidSynth when user supplies their own SoundFont) before DSP-ADPCM encoding.
+4. **Milestone 6 Packaging & v0.1.0 Release:**
+   - Add optional `.cia` packaging (`makerom` / `bannertool` with extended memory flags for Old 3DS compatibility where feasible), finalize user-facing documentation, and prepare PR from `dev` -> `main`.
 
 [^milestones]: Project Milestones (M0–M6)
 [^hardware-3ds]: Nintendo 3DS Hardware Reference
+[^graphics-pipeline]: Graphics Pipeline Specification
+[^rgss1-compat]: RGSS1 and Compatibility Contract

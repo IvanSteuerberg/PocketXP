@@ -3,8 +3,8 @@ type: Specification
 title: Graphics Pipeline Specification
 description: Hybrid linear-RAM Bitmap model, LRU texture cache, PICA200 TEV compositor, and >1024 px Tilemap pagination.
 tags: [graphics, citro3d, pica200, bitmap, tilemap, tev]
-status: draft
-generated: { by: "antigravity/pocketxp-architect", at: "2027-01-01T17:35:00Z" }
+status: active
+generated: { by: "antigravity/pocketxp-architect", at: "2027-01-02T04:30:00Z" }
 sources:
   - id: hardware-3ds
     resource: ./hardware-3ds.md
@@ -21,14 +21,15 @@ Because PICA200 offscreen render targets (`C3D_RenderTarget`) MUST reside inside
 
 1. **Static Packed Bitmaps (`.pxp` `TEX_PICA`):**
    - Loaded directly into `linearAlloc` as pre-swizzled `C3D_Tex` (`ETC1A4` at 8 bpp, `ETC1` at 4 bpp, or `RGBA5551`/`RGBA4444` at 16 bpp).
-   - Zero PNG decode and zero CPU Morton swizzling at load time.
-   - If a Ruby script mutates a static bitmap (`set_pixel`, `blt`, `stretch_blt`, `fill_rect`, `draw_text`, `hue_change`), it promotes **copy-on-write** to a mutable linear pixel buffer.
+   - Zero PNG decode and zero CPU Morton swizzling at load time; on 3DS, large transient decompression buffers (`>= 256 KiB`) use `linearAlloc` to keep the newlib heap unfragmented.
+   - **Post-Upload `packed_pages` Release:** Once a static `TEX_PICA` bitmap uploads its GPU textures, CPU-side `packed_pages` payloads are freed immediately and backed by a `set_packed_page_loader` callback (using `PxpArchiveVfs::read_slice` for uncompressed entries). If a GPU texture is later evicted by LRU (detected via `IGraphicsBackend::texture_alive()`) or a script invokes CPU pixel reads/mutations (`get_pixel`, `set_pixel`, `blt`, `stretch_blt`, `fill_rect`, `draw_text`, `hue_change`), pages stream back on demand and promote **copy-on-write** to a mutable buffer.
 2. **Mutable / Dynamic Bitmaps:**
-   - Maintain a CPU-accessible pixel buffer in FCRAM for immediate `blt`, `stretch_blt`, `fill_rect`, `clear`, `get_pixel`/`set_pixel`, `hue_change`, and FreeType `draw_text` without VRAM exhaustion or GPU readback stalls.
+   - Maintain a CPU-accessible pixel buffer in FCRAM for immediate `blt`, `stretch_blt`, `fill_rect`, `clear`, `get_pixel`/`set_pixel`, `hue_change` (with `NaN` guard), and FreeType2 `draw_text` (aligning baseline with ascender + descender metrics to prevent bottom glyph clipping) without VRAM exhaustion or GPU readback stalls.
    - Track dirty bounds (`Rect`) and upload/swizzle into a pooled `C3D_Tex` in `linearAlloc` lazily on the next `Graphics.update`.
-3. **LRU Texture Residency:**
-   - GPU-bound textures occupy a bounded `linearAlloc` pool (40–50 MB target on New 3DS).[^hardware-3ds]
-   - Least-recently-used immutable textures evict cleanly and reload from VFS on demand.
+   - `Bitmap::detach_backend()` cleans up GPU handles deterministically during `EngineRuntime::shutdown()` before VM teardown to eliminate shutdown use-after-free hazards.
+3. **LRU Texture Residency & Safe Deferred Deletion:**
+   - GPU-bound textures occupy a bounded `linearAlloc` pool (`__ctru_linear_heap_size = 16 MiB` tuned on 3DS so CRuby FCRAM stays maximized).[^hardware-3ds]
+   - Destroyed or evicted `C3D_Tex` buffers are queued for deletion after `C3D_FrameSync()` so the PICA200 never samples freed linear memory mid-frame, and mid-frame LRU eviction guards prevent runaway churn.
 
 # PICA200 Compositor (`Graphics.update`)
 
@@ -42,8 +43,15 @@ All RGSS1 drawable objects (`Tilemap`, `Sprite`, `Plane`, `Window`, `Viewport`) 
   * Stage 1–2: RGSS1 `Tone` grayscale mix (`dot(rgb, luma)` interpolated by `tone.gray`) + signed RGB offset (`tone.red/green/blue`).
   * Stage 3: RGSS1 `Color` / `flash` alpha-weighted tint (`lerp(rgb, color.rgb, color.a)`).
   * Blending: Hardware `C3D_AlphaBlend` mapped to `blend_type` (`0` normal, `1` additive, `2` subtractive).
-* **PICASO Vertex Shader:**
-  * Handles `ox`/`oy`, `zoom_x`/`zoom_y`, `angle`, `mirror`, `Viewport` scissor/offset, and sliced horizontal strips for `Sprite#wave_amp` and `bush_depth`.
+* **PICA200 Orientation & Scissor:**
+  * Uses top-down `Mtx_Ortho` projection (`top = 0, bottom = h`) paired with inverted V texture coordinates (`1 - v`) and bottom-origin `C3D_SetScissor` translation for the 90°-rotated 3DS hardware framebuffers, matching top-left RGSS1 coordinates pixel-for-pixel.
+* **Scene Graph & Drawable Semantics:**
+  * Root-level drawables and `Viewport`s interleave cleanly by `(z, creation_order)`; each `Viewport` applies clipped scissor bounds, `Viewport#tone`, and a full-rect `Viewport#color` overlay after its children.
+  * `Sprite` preserves `src_rect` when reassigned the same `Bitmap` instance and supports `Sprite#pattern` tiled/scrolled/zoomed/stretched overlays (skipping rotated/wave transforms to prevent AABB bleed and enforcing a minimum 4 px tile step).
+  * `Window` renders non-stretched tiled frame borders and all 4 cursor border edges alongside 9-slice skin corners and `contents`.
+  * `Tilemap` supports `flash_data` 12-bit RGB444 (`0xRGB`) 32-frame pulsing tile overlays on top of paginated ground/priority layers and 48-pattern autotiles.
+* **Bottom-Screen HUD Canvas:**
+  * `GraphicsCitro3DBackend` maintains a bounded `512×256` `RGBA5551` HUD texture updated via `set_bottom_hud_rgba` (synchronized with `C3D_FrameSync`) to render the interactive bottom-screen control deck and live telemetry without touching game VRAM targets.
 
 # Tall `Tilemap` Pagination (>1024 px)
 
