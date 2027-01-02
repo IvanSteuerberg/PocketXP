@@ -2,7 +2,7 @@
 
 **PocketXP** is an open-source, clean-room **RGSS1** (Ruby Game Scripting System 1) runtime targeting **Nintendo 3DS homebrew** (prioritizing **New Nintendo 3DS / New 2DS XL**), paired with an optional PC asset optimizer/packer (**`pxp-pack`**) and a desktop host build for automated testing.
 
-> **Status:** Milestones **M0–M5 complete** and **M6 release-candidate ready** on branch `dev` (cross-compiled CRuby 3.1.6 for `devkitARM`, native `citro3d` PICA200 graphics w/ 6-stage TEV transitions, Core 2 `ndsp` audio w/ `aptHook` sleep/resume, RGSS1/`mkxp-z`/Ruby 1.8 compatibility layer, persistent `config.ini` + crash-safe atomic `.bak1..3` saves, `PocketXP::Autosave` + opt-in SD plugins, native `PocketXP::BottomScreen` + Companion/Watch HUD tab, `pxp-pack` CLI w/ optional `--soundfont` MIDI rendering, `.3dsx` + `.cia` packaging toolchain, and `13/13` host CTest CI passing). See [docs/roadmap/status.md](docs/roadmap/status.md) and [docs/roadmap/v0.1.0-release-notes.md](docs/roadmap/v0.1.0-release-notes.md).
+> **Status:** Milestones **M0–M5 complete** and **M6 release-candidate ready** on branch `dev` (cross-compiled CRuby 3.1.6 for `devkitARM`, native `citro3d` PICA200 graphics w/ 6-stage TEV transitions, Core 2 `ndsp` audio w/ `aptHook` sleep/resume, RGSS1/`mkxp-z`/Ruby 1.8 compatibility layer, persistent `config.ini` + crash-safe atomic `.bak1..3` saves, `PocketXP::Autosave` + opt-in SD plugins, native `PocketXP::BottomScreen` + Companion/Watch HUD tab, `pxp-pack` CLI + zero-terminal desktop GUI & Windows drag-and-drop wrapper, `.3dsx` + `.cia` packaging toolchain, and `14/14` host CTest CI passing). See [docs/roadmap/status.md](docs/roadmap/status.md) and [docs/roadmap/v0.1.0-release-notes.md](docs/roadmap/v0.1.0-release-notes.md).
 
 ## Design Goals
 
@@ -34,7 +34,18 @@ ctest --test-dir build-host --output-on-failure
   --dump-frame out.png --profile
 ```
 
-### Packing & Verifying a `.pxp` Bundle
+### Packing & Verifying a `.pxp` Bundle (GUI, Drag-and-Drop, or CLI)
+
+For a zero-terminal desktop workflow (Python 3 standard library `tkinter`, zero extra dependencies):
+
+```bash
+# Launch the cross-platform desktop GUI (presets, live log, one-click Copy to 3DS SD Card):
+python3 tools/pxp-pack-gui/pxp_pack_gui.py
+```
+
+On **Windows**, you can also drag and drop any RGSS1 game folder or `.rgssad` archive directly onto [`scripts/pack-for-3ds.bat`](scripts/pack-for-3ds.bat) to produce a compact, verified `.pxp` archive right beside it.
+
+Or invoke the `pxp-pack` CLI directly:
 
 ```bash
 # Pack and immediately round-trip verify all TOC hashes, LZ4 blocks, TEX_PICA pages, and AUD_ADPCM streams:

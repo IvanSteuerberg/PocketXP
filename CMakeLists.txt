@@ -166,5 +166,17 @@ else()
         add_test(NAME pocketxp_hud_companion COMMAND pocketxp_hud_companion_test)
         add_test(NAME pocketxp_compat COMMAND pocketxp_compat_test)
         add_test(NAME pocketxp_ruby_rgss_e2e COMMAND pocketxp_ruby_rgss_e2e_test)
+
+        find_package(Python3 COMPONENTS Interpreter QUIET)
+        if(Python3_Interpreter_FOUND)
+            add_test(
+                NAME pocketxp_pxp_pack_gui
+                COMMAND ${Python3_EXECUTABLE}
+                        ${CMAKE_SOURCE_DIR}/tools/pxp-pack-gui/test_packer_controller.py
+            )
+            set_tests_properties(pocketxp_pxp_pack_gui PROPERTIES
+                ENVIRONMENT "PXP_PACK_BIN=$<TARGET_FILE:pxp-pack>"
+            )
+        endif()
     endif()
 endif()
