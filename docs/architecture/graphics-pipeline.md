@@ -1,7 +1,7 @@
 ---
 type: Specification
 title: Graphics Pipeline Specification
-description: Hybrid linear-RAM Bitmap model, LRU texture cache, PICA200 TEV compositor, and >1024 px Tilemap pagination.
+description: Hybrid linear-RAM Bitmap model, bounded LZ4 page streaming, LRU texture cache, PICA200 TEV compositor, 2x turbo frame-skip, and >1024 px Tilemap pagination.
 tags: [graphics, citro3d, pica200, bitmap, tilemap, tev]
 status: active
 generated: { by: "antigravity/pocketxp-architect", at: "2027-01-02T04:30:00Z" }
@@ -22,14 +22,19 @@ Because PICA200 offscreen render targets (`C3D_RenderTarget`) MUST reside inside
 1. **Static Packed Bitmaps (`.pxp` `TEX_PICA`):**
    - Loaded directly into `linearAlloc` as pre-swizzled `C3D_Tex` (`ETC1A4` at 8 bpp, `ETC1` at 4 bpp, or `RGBA5551`/`RGBA4444` at 16 bpp).
    - Zero PNG decode and zero CPU Morton swizzling at load time; on 3DS, large transient decompression buffers (`>= 256 KiB`) use `linearAlloc` to keep the newlib heap unfragmented.
-   - **Post-Upload `packed_pages` Release:** Once a static `TEX_PICA` bitmap uploads its GPU textures, CPU-side `packed_pages` payloads are freed immediately and backed by a `set_packed_page_loader` callback (using `PxpArchiveVfs::read_slice` for uncompressed entries). If a GPU texture is later evicted by LRU (detected via `IGraphicsBackend::texture_alive()`) or a script invokes CPU pixel reads/mutations (`get_pixel`, `set_pixel`, `blt`, `stretch_blt`, `fill_rect`, `draw_text`, `hue_change`), pages stream back on demand and promote **copy-on-write** to a mutable buffer.
+   - **Bounded 64 KiB Sliding-Window LZ4 Streaming:** Compressed `TEX_PICA` entries are decoded on demand through `lz4::WindowReader` (`runtime/src/vfs/lz4_window.hpp`), which keeps one fixed `64 KiB` (`1 << 16`) history window in scratch memory. Because a raw LZ4 match references at most `65535` bytes backwards, arbitrary page ranges can be read in non-decreasing order (including skipping earlier pages of a multi-page texture) while preserving match history across requested boundaries, with `finish()` validating the entire compressed block including the final page.
+   - **Descriptor-Only `>= 256 KiB` Loading (`PackedPageLoader`):** Large `TEX_PICA` entries are registered from their compact descriptor/header metadata alone; page payloads are not materialized into FCRAM up front. `Bitmap::set_packed_page_loader` supplies each page on demand from `PxpArchiveVfs::read_slice` (uncompressed) or the sliding-window LZ4 reader (compressed).
+   - **Post-Upload `packed_pages` Release:** Once a static `TEX_PICA` bitmap uploads its GPU textures, CPU-side `packed_pages` payloads are freed immediately and backed by a `set_packed_page_loader` callback. If a GPU texture is later evicted by LRU (detected via `IGraphicsBackend::texture_alive()`) or a script invokes CPU pixel reads/mutations (`get_pixel`, `set_pixel`, `blt`, `stretch_blt`, `fill_rect`, `draw_text`, `hue_change`), pages stream back on demand and promote **copy-on-write** to a mutable buffer.
+   - **CPU-Visible Linear Texture Reuse (`IGraphicsBackend::packed_texture_data`):** Sampled `C3D_Tex` allocations live in CPU-visible `linearAlloc` FCRAM rather than VRAM render targets, so read-only CPU copies from a live pre-swizzled texture can query `packed_texture_data(handle, size)` and read the already-swizzled linear bytes directly without reloading or re-decoding pages. The hook returns `nullptr` when the texture was evicted, is not pre-swizzled, or the size does not match, cleanly falling back to the packed-page loader.
+   - **Clipped 8×8 Tile `decode_region` / `blt` / `stretch_blt`:** Read-only pixel operations snapshot only the source rectangle they need (`Bitmap::decode_region`), intersecting it with each texture page and decoding in clipped 8×8 PICA200 Morton tile blocks. Large packed tilesets can therefore be blitted or stretched without snapshotting the full bitmap, self-blits are snapshotted safely, and out-of-range or clipped regions preserve exact top-left pixel semantics.
 2. **Mutable / Dynamic Bitmaps:**
    - Maintain a CPU-accessible pixel buffer in FCRAM for immediate `blt`, `stretch_blt`, `fill_rect`, `clear`, `get_pixel`/`set_pixel`, `hue_change` (with `NaN` guard), and FreeType2 `draw_text` (aligning baseline with ascender + descender metrics to prevent bottom glyph clipping) without VRAM exhaustion or GPU readback stalls.
    - Track dirty bounds (`Rect`) and upload/swizzle into a pooled `C3D_Tex` in `linearAlloc` lazily on the next `Graphics.update`.
    - `Bitmap::detach_backend()` cleans up GPU handles deterministically during `EngineRuntime::shutdown()` before VM teardown to eliminate shutdown use-after-free hazards.
 3. **LRU Texture Residency & Safe Deferred Deletion:**
-   - GPU-bound textures occupy a bounded `linearAlloc` pool (`__ctru_linear_heap_size = 16 MiB` tuned on 3DS so CRuby FCRAM stays maximized).[^hardware-3ds]
-   - Destroyed or evicted `C3D_Tex` buffers are queued for deletion after `C3D_FrameSync()` so the PICA200 never samples freed linear memory mid-frame, and mid-frame LRU eviction guards prevent runaway churn.
+   - GPU-bound textures occupy a bounded `linearAlloc` pool backed by `__ctru_linear_heap_size = 22 MiB` on New 3DS, which leaves a `~18.46 MiB` effective GPU texture budget once runtime audio/VFS allocations and the `2 MiB` linear headroom floor (`kLinearHeadroomFloorBytes`) are reserved.[^hardware-3ds]
+   - The texture budget is computed at init as `min(target, linearSpaceFree() - 2 MiB)` (`44 MiB` nominal target on New 3DS, `14 MiB` on Old 3DS) and never spends below the `2 MiB` headroom floor needed for transient decompression, audio, and allocator fragmentation.
+   - Destroyed or evicted `C3D_Tex` buffers are queued for deletion after `C3D_FrameSync()` so the PICA200 never samples freed linear memory mid-frame. **Mid-frame eviction hardening:** eviction prefers textures not touched in the current render epoch, flushes any active quad batch and invalidates cached GPU state that referenced the victim, and on a mid-frame `C3D_TexInit` failure schedules one older-epoch victim for deferred deletion so the next frame recovers linear headroom instead of churning live textures.
 
 # PICA200 Compositor (`Graphics.update`)
 
@@ -52,6 +57,9 @@ All RGSS1 drawable objects (`Tilemap`, `Sprite`, `Plane`, `Window`, `Viewport`) 
   * `Sprite` preserves `src_rect` when reassigned the same `Bitmap` instance and supports `Sprite#pattern` tiled/scrolled/zoomed/stretched overlays (skipping rotated/wave transforms to prevent AABB bleed and enforcing a minimum 4 px tile step).
   * `Window` renders non-stretched tiled frame borders and all 4 cursor border edges alongside 9-slice skin corners and `contents`.
   * `Tilemap` supports `flash_data` 12-bit RGB444 (`0xRGB`) 32-frame pulsing tile overlays on top of paginated ground/priority layers and 48-pattern autotiles.
+* **2x Turbo Frame-Skip Mode (`GraphicsContext::set_turbo_mode`):**
+  * When enabled, `GraphicsContext::update()` still advances game logic, timers, and animations on every VSync, but skips the PICA200 `begin_frame`/render/`end_frame`/present pass on odd frames—rendering every other frame for 2x speed at a 60 Hz VSync cadence.
+  * Frames are **never** skipped while `Graphics.freeze` is active or a `Graphics.transition` is in progress, so freeze captures and transition masks stay complete and pixel-accurate. `rendered_frame_count()` tracks frames that actually rendered, and `turbo_mode()`/`set_turbo_mode()` expose the toggle to the 3DS bottom HUD and autorun config.
 * **Bottom-Screen HUD Canvas:**
   * `GraphicsCitro3DBackend` maintains a bounded `512×256` `RGBA5551` HUD texture updated via `set_bottom_hud_rgba` (synchronized with `C3D_FrameSync`) to render the interactive bottom-screen control deck and live telemetry without touching game VRAM targets.
 
