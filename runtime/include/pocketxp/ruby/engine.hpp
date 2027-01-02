@@ -262,7 +262,19 @@ private:
     bool graphics_inited_ = false;
 
     std::uint32_t track_sample_rates_[4] = {44100, 44100, 44100, 44100};
-    std::string temp_audio_files_[4];
+    // Double-buffered archive temp files for BGM/BGS/ME to reduce the
+    // truncation window across consecutive stream changes while Core 2 opens the new file.
+    std::uint8_t stream_tmp_slot_[3] = {0, 0, 0};
+    std::string temp_audio_files_[3][2];
+    // Bounded LRU (oldest first, capped by count and bytes) of materialized archive SE temp files.
+    struct SeTempEntry {
+        std::string path;
+        std::uint64_t bytes = 0;
+    };
+    std::vector<SeTempEntry> se_temp_lru_;
+    std::uint64_t se_temp_bytes_ = 0;
+    // Evicted SE temp paths deferred by one cycle so a queued worker open can complete.
+    std::vector<std::string> se_temp_deferred_unlinks_;
     std::vector<std::string> warned_keys_;
 };
 

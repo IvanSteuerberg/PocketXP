@@ -688,7 +688,7 @@ void test_headless_audio_state_machine() {
     CHECK(!audio.is_playing(pocketxp::pal::AudioTrackKind::BGM));
 
     // Linear fade ramp to silence and auto-stop.
-    CHECK(audio.play_stream(pocketxp::pal::AudioTrackKind::BGS, "bgs/rain", {100, 100, 0, 0, 0}));
+    CHECK(audio.play_stream(pocketxp::pal::AudioTrackKind::BGS, "bgs/rain", {100, 100, 0, 0, 0, {}}));
     audio.fade(pocketxp::pal::AudioTrackKind::BGS, 1000);
     audio.update(0.5);
     CHECK(audio.is_playing(pocketxp::pal::AudioTrackKind::BGS));
@@ -714,8 +714,8 @@ void test_headless_audio_state_machine() {
     CHECK(audio.se_cache_size() == 0);
 
     // ME fade-out completion resumes ducked BGM.
-    CHECK(audio.play_stream(pocketxp::pal::AudioTrackKind::BGM, "bgm/theme", {100, 100, 0, 0, 0}));
-    CHECK(audio.play_stream(pocketxp::pal::AudioTrackKind::ME, "me/fanfare", {100, 100, 0, 0, 0}));
+    CHECK(audio.play_stream(pocketxp::pal::AudioTrackKind::BGM, "bgm/theme", {100, 100, 0, 0, 0, {}}));
+    CHECK(audio.play_stream(pocketxp::pal::AudioTrackKind::ME, "me/fanfare", {100, 100, 0, 0, 0, {}}));
     CHECK(audio.is_bgm_ducked());
     audio.fade(pocketxp::pal::AudioTrackKind::ME, 1000);
     audio.update(0.6);
@@ -727,7 +727,7 @@ void test_headless_audio_state_machine() {
     audio.stop(pocketxp::pal::AudioTrackKind::BGM);
 
     // Zero-duration fade stops immediately.
-    CHECK(audio.play_stream(pocketxp::pal::AudioTrackKind::BGS, "bgs/rain", {100, 100, 0, 0, 0}));
+    CHECK(audio.play_stream(pocketxp::pal::AudioTrackKind::BGS, "bgs/rain", {100, 100, 0, 0, 0, {}}));
     audio.fade(pocketxp::pal::AudioTrackKind::BGS, 0);
     CHECK(!audio.is_playing(pocketxp::pal::AudioTrackKind::BGS));
     CHECK(!audio.is_playing(pocketxp::pal::AudioTrackKind::BGM));
@@ -990,6 +990,48 @@ void test_touch_to_mouse_and_text() {
     input.shutdown();
 }
 
+void test_adpcm_se_cache_headless() {
+    pocketxp::host::AudioHeadless audio;
+    CHECK(audio.init());
+
+    pocketxp::pal::AdpcmStreamHeader hdr{};
+    hdr.sample_rate = 22050;
+    hdr.channels = 1;
+    hdr.block_size = 64;
+    hdr.total_samples = 112;  // 8 ADPCM frames = 64 bytes
+    const std::vector<std::uint8_t> payload(64, 0);
+
+    pocketxp::pal::AudioPlayParams params{};
+    params.volume = 85;
+    params.pitch = 105;
+    params.cache_key = "audio/se/cursor";
+
+    // Miss before first load.
+    CHECK(!audio.is_se_cached("audio/se/cursor"));
+    CHECK(!audio.play_cached_se("audio/se/cursor", params));
+    CHECK(audio.cached_se_hit_count() == 0);
+
+    // First play caches by key.
+    CHECK(audio.play_adpcm_stream(pocketxp::pal::AudioTrackKind::SE, hdr,
+                                  payload.data(), payload.size(), params));
+    CHECK(audio.is_se_cached("audio/se/cursor"));
+    CHECK(audio.cached_se_hit_count() == 0);
+
+    // Subsequent keyed play hits cache without re-reading payload.
+    CHECK(audio.play_cached_se("audio/se/cursor", params));
+    CHECK(audio.cached_se_hit_count() == 1);
+    CHECK(audio.active_path(pocketxp::pal::AudioTrackKind::SE) == "audio/se/cursor");
+    CHECK(!audio.play_cached_se("audio/se/missing", params));
+    CHECK(audio.cached_se_hit_count() == 1);
+
+    // Clear evicts cached key.
+    audio.clear_se_cache();
+    CHECK(!audio.is_se_cached("audio/se/cursor"));
+    CHECK(!audio.play_cached_se("audio/se/cursor", params));
+
+    audio.shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -997,6 +1039,7 @@ int main() {
     test_ogg_loop_tags();
     test_adpcm_round_trip_and_streaming();
     test_headless_audio_state_machine();
+    test_adpcm_se_cache_headless();
     test_input_mappings_and_cadence();
     test_touch_to_mouse_and_text();
 
