@@ -1,0 +1,84 @@
+{
+  "storeInfo": {
+    "title": "PocketXP Official UniStore",
+    "author": "PocketXP Contributors",
+    "description": "Clean-room MIT RGSS1 runtime for Nintendo 3DS homebrew (New Nintendo 3DS / New 2DS XL recommended).",
+    "url": "https://raw.githubusercontent.com/IvanSteuerberg/PocketXP/main/packaging/3ds/pocketxp.unistore",
+    "file": "pocketxp.unistore",
+    "version": 3,
+    "revision": 1
+  },
+  "storeContent": [
+    {
+      "info": {
+        "title": "PocketXP",
+        "author": "PocketXP Contributors",
+        "description": "Clean-room MIT RGSS1 runtime for Nintendo 3DS with native PICA200 citro3d rendering, Core 2 ndsp audio, dual-screen Companion HUD, and .pxp archive support.",
+        "category": [
+          "Game Engine",
+          "Utility"
+        ],
+        "console": [
+          "3DS"
+        ],
+        "icon_index": -1,
+        "version": "v0.1.0",
+        "license": "MIT",
+        "releasenotes": "Install pocketxp.3dsx for Homebrew Launcher or pocketxp.cia for HOME Menu. Place .pxp archives in sdmc:/3ds/pocketxp/games/ and ensure sdmc:/3ds/dspfirm.cdc is dumped for audio."
+      },
+      "PocketXP (.3dsx)": [
+        {
+          "type": "mkdir",
+          "directory": "sdmc:/3ds/pocketxp"
+        },
+        {
+          "type": "mkdir",
+          "directory": "sdmc:/3ds/pocketxp/games"
+        },
+        {
+          "type": "mkdir",
+          "directory": "sdmc:/3ds/pocketxp/saves"
+        },
+        {
+          "type": "downloadRelease",
+          "repo": "IvanSteuerberg/PocketXP",
+          "file": "pocketxp\\.3dsx$",
+          "output": "sdmc:/3ds/pocketxp/pocketxp.3dsx",
+          "includePrereleases": false,
+          "message": "Downloading PocketXP (.3dsx) from GitHub Releases..."
+        }
+      ],
+      "PocketXP (.cia)": [
+        {
+          "type": "mkdir",
+          "directory": "sdmc:/3ds/pocketxp"
+        },
+        {
+          "type": "mkdir",
+          "directory": "sdmc:/3ds/pocketxp/games"
+        },
+        {
+          "type": "mkdir",
+          "directory": "sdmc:/3ds/pocketxp/saves"
+        },
+        {
+          "type": "downloadRelease",
+          "repo": "IvanSteuerberg/PocketXP",
+          "file": "pocketxp\\.cia$",
+          "output": "sdmc:/pocketxp_install.cia",
+          "includePrereleases": false,
+          "message": "Downloading PocketXP (.cia) from GitHub Releases..."
+        },
+        {
+          "type": "installCia",
+          "file": "sdmc:/pocketxp_install.cia",
+          "message": "Installing PocketXP CIA to HOME Menu..."
+        },
+        {
+          "type": "deleteFile",
+          "file": "sdmc:/pocketxp_install.cia"
+        }
+      ]
+    }
+  ]
+}

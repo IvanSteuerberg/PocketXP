@@ -58,6 +58,7 @@ add_library(pocketxp_core STATIC
     runtime/src/rgss/rect.cpp
     runtime/src/rgss/font.cpp
     runtime/src/config/mkxp_config.cpp
+    runtime/src/net/release_updater.cpp
 )
 target_include_directories(pocketxp_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include")
 target_compile_definitions(pocketxp_core PUBLIC
@@ -141,6 +142,13 @@ else()
         target_link_libraries(pocketxp_hud_companion_test PRIVATE pocketxp_core)
         pocketxp_set_warnings(pocketxp_hud_companion_test)
 
+        add_executable(pocketxp_release_updater_test tests/unit/test_release_updater.cpp)
+        target_link_libraries(pocketxp_release_updater_test PRIVATE pocketxp_core)
+        target_compile_definitions(pocketxp_release_updater_test PRIVATE
+            POCKETXP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        pocketxp_set_warnings(pocketxp_release_updater_test)
+
         add_executable(pocketxp_compat_test tests/unit/test_compat.cpp)
         target_link_libraries(pocketxp_compat_test PRIVATE pocketxp_compat pocketxp_core)
         pocketxp_set_warnings(pocketxp_compat_test)
@@ -164,6 +172,7 @@ else()
         add_test(NAME pocketxp_frame_timing COMMAND pocketxp_frame_timing_test)
         add_test(NAME pocketxp_user_config_atomic_save COMMAND pocketxp_user_config_atomic_save_test)
         add_test(NAME pocketxp_hud_companion COMMAND pocketxp_hud_companion_test)
+        add_test(NAME pocketxp_release_updater COMMAND pocketxp_release_updater_test)
         add_test(NAME pocketxp_compat COMMAND pocketxp_compat_test)
         add_test(NAME pocketxp_ruby_rgss_e2e COMMAND pocketxp_ruby_rgss_e2e_test)
 
