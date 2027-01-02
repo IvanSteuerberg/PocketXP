@@ -136,6 +136,9 @@ public:
     bool vfs_read_bytes(const std::string& path, std::vector<std::uint8_t>& out) const;
     std::vector<vfs::VfsEntry> vfs_list(const std::string& prefix) const;
     std::string save_file_path(const std::string& relative_path) const;
+    bool is_archive_mode() const noexcept {
+        return loose_mounts_.empty() && (!pxp_mounts_.empty() || !rgssad_mounts_.empty());
+    }
 
     // Optional runtime mounting (System.mount).
     bool mount_archive_or_dir(const std::string& path, std::string* out_error = nullptr);

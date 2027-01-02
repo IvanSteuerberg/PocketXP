@@ -994,6 +994,212 @@ RewriteResult Ruby18Rewriter::rewrite(std::string_view source) const {
         }
     }
 
+    // 3b. Ruby 1.8 top-level `proc { return ... }` -> `lambda { return ... }`.
+    // In Ruby 1.8 Kernel#proc behaved like lambda (local return). In Ruby 3.x
+    // a top-level `proc` containing a bare `return` always raises LocalJumpError.
+    // Rewriting only when outside any `def` fixes legacy RGSS1 DSLs without
+    // altering valid Ruby 3.x non-local returns inside methods or arity rules.
+    if (options_.rewrite_toplevel_proc_return) {
+        enum class EndKind : std::uint8_t { Other = 0, Def = 1 };
+        auto is_member_or_sym_prev = [&](int idx) -> bool {
+            const int p = prev_sig[static_cast<std::size_t>(idx)];
+            if (p < 0) return false;
+            const Token& pt = tokens[static_cast<std::size_t>(p)];
+            return pt.kind == TokKind::Punct &&
+                   (pt.text == "." || pt.text == "::" || pt.text == "&.");
+        };
+        auto is_hash_label_next = [&](int idx) -> bool {
+            const int n = next_sig[static_cast<std::size_t>(idx)];
+            if (n < 0) return false;
+            const Token& nt = tokens[static_cast<std::size_t>(n)];
+            return nt.kind == TokKind::Punct && nt.text == ":" &&
+                   nt.pos == tokens[static_cast<std::size_t>(idx)].pos +
+                                 tokens[static_cast<std::size_t>(idx)].text.size();
+        };
+        auto is_block_opener = [&](int idx, EndKind& out_kind) -> bool {
+            const Token& tok = tokens[static_cast<std::size_t>(idx)];
+            if (tok.kind != TokKind::Ident || is_member_or_sym_prev(idx) ||
+                is_hash_label_next(idx)) {
+                return false;
+            }
+            const int p = prev_sig[static_cast<std::size_t>(idx)];
+            const Token* prev = (p >= 0) ? &tokens[static_cast<std::size_t>(p)] : nullptr;
+            if (prev && prev->kind == TokKind::Ident && prev->text == "def") {
+                return false;
+            }
+            if (tok.text == "def") {
+                out_kind = EndKind::Def;
+                return true;
+            }
+            if (tok.text == "class" || tok.text == "module" ||
+                tok.text == "do" || tok.text == "begin" || tok.text == "case") {
+                out_kind = EndKind::Other;
+                return true;
+            }
+            if (tok.text == "if" || tok.text == "unless" ||
+                tok.text == "while" || tok.text == "until" || tok.text == "for") {
+                if (header_start_allowed(prev)) {
+                    out_kind = EndKind::Other;
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        std::vector<EndKind> end_stack;
+        int def_depth = 0;
+        bool in_loop_header = false;
+        int loop_header_depth = 0;
+        auto advance_loop_header = [&](int idx, bool& header_flag, int& header_depth) -> bool {
+            const Token& t = tokens[static_cast<std::size_t>(idx)];
+            if (!header_flag) return false;
+            if (t.kind == TokKind::Space || t.kind == TokKind::Comment) return false;
+            if (t.kind == TokKind::Punct) {
+                if (t.text == "(" || t.text == "[" || t.text == "{") {
+                    ++header_depth;
+                    return false;
+                }
+                if (t.text == ")" || t.text == "]" || t.text == "}") {
+                    if (header_depth > 0) --header_depth;
+                    return false;
+                }
+                if (header_depth == 0 && t.text == ";") {
+                    header_flag = false;
+                    return false;
+                }
+                return false;
+            }
+            if (t.kind == TokKind::Newline) {
+                if (header_depth == 0) {
+                    const int p = prev_sig[static_cast<std::size_t>(idx)];
+                    bool cont = false;
+                    if (p >= 0) {
+                        const Token& pt = tokens[static_cast<std::size_t>(p)];
+                        if (pt.kind == TokKind::Punct &&
+                            (pt.text == "," || pt.text == "&&" ||
+                             pt.text == "||" || pt.text == "\\")) {
+                            cont = true;
+                        }
+                        if (pt.kind == TokKind::Ident &&
+                            (pt.text == "and" || pt.text == "or" || pt.text == "not")) {
+                            cont = true;
+                        }
+                    }
+                    if (!cont) header_flag = false;
+                }
+                return false;
+            }
+            if (header_depth == 0 && t.kind == TokKind::Ident && t.text == "do" &&
+                !is_member_or_sym_prev(idx) && !is_hash_label_next(idx)) {
+                // `while/until/for ... do` shares the single `end` opened by the loop keyword.
+                header_flag = false;
+                return true;
+            }
+            return false;
+        };
+
+        for (int i = 0; i < count; ++i) {
+            const Token& tok = tokens[static_cast<std::size_t>(i)];
+            if (advance_loop_header(i, in_loop_header, loop_header_depth)) {
+                continue;
+            }
+            if (tok.kind == TokKind::Ident && tok.text == "end" &&
+                !is_member_or_sym_prev(i) && !is_hash_label_next(i)) {
+                if (!end_stack.empty()) {
+                    if (end_stack.back() == EndKind::Def && def_depth > 0) {
+                        --def_depth;
+                    }
+                    end_stack.pop_back();
+                }
+                continue;
+            }
+            EndKind opened = EndKind::Other;
+            if (is_block_opener(i, opened)) {
+                end_stack.push_back(opened);
+                if (opened == EndKind::Def) {
+                    ++def_depth;
+                }
+                if (tok.text == "while" || tok.text == "until" || tok.text == "for") {
+                    in_loop_header = true;
+                    loop_header_depth = 0;
+                }
+                continue;
+            }
+            if (def_depth != 0 || tok.kind != TokKind::Ident ||
+                tok.text != "proc" || is_member_or_sym_prev(i) ||
+                is_hash_label_next(i)) {
+                continue;
+            }
+            const int n = next_sig[static_cast<std::size_t>(i)];
+            if (n < 0) continue;
+            const Token& opener = tokens[static_cast<std::size_t>(n)];
+            const bool is_brace = (opener.kind == TokKind::Punct && opener.text == "{");
+            const bool is_do = (opener.kind == TokKind::Ident && opener.text == "do");
+            if (!is_brace && !is_do) continue;
+
+            std::vector<EndKind> inner_stack;
+            int inner_def_depth = 0;
+            int brace_depth = is_brace ? 1 : 0;
+            bool inner_loop_header = false;
+            int inner_loop_depth = 0;
+            if (is_do) inner_stack.push_back(EndKind::Other);
+            bool has_local_return = false;
+
+            for (int j = n + 1; j < count; ++j) {
+                const Token& cur = tokens[static_cast<std::size_t>(j)];
+                if (advance_loop_header(j, inner_loop_header, inner_loop_depth)) {
+                    continue;
+                }
+                if (is_brace) {
+                    if (cur.kind == TokKind::Punct && cur.text == "{") {
+                        ++brace_depth;
+                        continue;
+                    }
+                    if (cur.kind == TokKind::Punct && cur.text == "}") {
+                        --brace_depth;
+                        if (brace_depth == 0) break;
+                        continue;
+                    }
+                }
+                if (cur.kind == TokKind::Ident && cur.text == "end" &&
+                    !is_member_or_sym_prev(j) && !is_hash_label_next(j)) {
+                    if (!inner_stack.empty()) {
+                        if (inner_stack.back() == EndKind::Def && inner_def_depth > 0) {
+                            --inner_def_depth;
+                        }
+                        inner_stack.pop_back();
+                        if (is_do && inner_stack.empty()) break;
+                    }
+                    continue;
+                }
+                EndKind inner_open = EndKind::Other;
+                if (is_block_opener(j, inner_open)) {
+                    inner_stack.push_back(inner_open);
+                    if (inner_open == EndKind::Def) {
+                        ++inner_def_depth;
+                    }
+                    if (cur.text == "while" || cur.text == "until" || cur.text == "for") {
+                        inner_loop_header = true;
+                        inner_loop_depth = 0;
+                    }
+                    continue;
+                }
+                if (inner_def_depth == 0 && cur.kind == TokKind::Ident &&
+                    cur.text == "return" && !is_member_or_sym_prev(j) &&
+                    !is_hash_label_next(j)) {
+                    has_local_return = true;
+                }
+            }
+
+            if (has_local_return) {
+                edits.push_back(Edit{tok.pos, tok.pos + tok.text.size(), "lambda"});
+                ++result.transformations;
+                add_diagnostic(tok.line, RewriteDiagnosticKind::Info,
+                               "rewrote top-level 'proc { ... return ... }' to 'lambda'");
+            }
+        }
+    }
+
     // 3. Diagnostics for legacy String#[] integer comparisons.
     if (options_.warn_legacy_string_index) {
         for (int i = 0; i < count; ++i) {

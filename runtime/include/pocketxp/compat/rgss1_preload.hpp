@@ -145,6 +145,25 @@ module Kernel
   end
 end
 
+# --- Ruby 1.8 top-level method visibility via Kernel.respond_to? -----------
+# In Ruby 3.x, top-level `def foo` defines a private instance method on Object
+# rather than a public Kernel module function, so `Kernel.respond_to?("foo")`
+# returns false. Check Object's own private instance methods as a fallback when
+# probing Kernel directly so legacy feature-detection guards do not overwrite
+# native runtime methods such as Graphics.snap_to_bitmap.
+class << Kernel
+  unless method_defined?(:__pxp_orig_respond_to?)
+    alias_method :__pxp_orig_respond_to?, :respond_to?
+
+    def respond_to?(name, include_all = false)
+      return true if __pxp_orig_respond_to?(name, include_all)
+      return false if name.nil?
+      sym = name.respond_to?(:to_sym) ? name.to_sym : nil
+      sym ? Object.private_instance_methods(false).include?(sym) : false
+    end
+  end
+end
+
 class Object
   unless method_defined?(:type)
     def type

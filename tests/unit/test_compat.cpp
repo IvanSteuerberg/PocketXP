@@ -13,6 +13,7 @@
 #include "pocketxp/compat/rgss1_preload.hpp"
 #include "pocketxp/compat/ruby18_rewriter.hpp"
 #include "pocketxp/compat/win32_shim.hpp"
+#include "pocketxp/host/cli_args.hpp"
 #include "pocketxp/pal/input.hpp"
 
 namespace {
@@ -116,6 +117,7 @@ void test_user32(Win32ShimHost& host, FakeInput& input,
     in.pressed = {0x41};
     in.pointer_state.x = 321;
     in.pointer_state.y = -12;
+    in.pointer_state.in_window = true;
     in.pointer_state.left_down = true;
     in.pointer_state.right_down = false;
 
@@ -148,6 +150,13 @@ void test_user32(Win32ShimHost& host, FakeInput& input,
           "GetCursorPos", "GetCursorPos writes 8 bytes");
     check(read_i32_le(point, 0) == 321 && read_i32_le(point, 4) == -12,
           "GetCursorPos values", "Cursor coordinates encoded as int32 LE");
+
+    in.pointer_state.in_window = false;
+    r = dispatcher.dispatch("user32", "GetCursorPos", {B(&point)});
+    check(r.matched_shim && r.ret_int == 1 &&
+              read_i32_le(point, 0) == -1 && read_i32_le(point, 4) == -1,
+          "GetCursorPos out-of-window", "Reports (-1,-1) when pointer is not in window");
+    in.pointer_state.in_window = true;
 
     std::string client_point = "abcd";
     r = dispatcher.dispatch("user32", "ScreenToClient",
@@ -465,10 +474,78 @@ void test_other_dlls(Win32ShimHost& host, Win32ShimDispatcher& dispatcher) {
 
     r = dispatcher.dispatch("user32", "RegisterHotKey", {I(0), I(1), I(0), I(0x70)});
     check(r.matched_shim && r.ret_int == 1, "RegisterHotKey", "Safe stub returns 1");
-    r = dispatcher.dispatch("shell32", "SHGetKnownFolderPath", {S("guid"), I(0), I(0), B(&path_buf)});
-    check(r.matched_shim && r.ret_int == 0, "SHGetKnownFolderPath", "Safe stub returns S_OK");
-    r = dispatcher.dispatch("ole32", "CoTaskMemFree", {I(0)});
-    check(r.matched_shim && r.ret_int == 0, "CoTaskMemFree", "Safe stub returns 0");
+
+    std::string wide_folder;
+    r = dispatcher.dispatch("SHELL32.DLL", "SHGetFolderPathW",
+                            {I(0), I(0), I(0), I(0), B(&wide_folder)});
+    check(r.matched_shim && r.ret_int == 0 && wide_folder.size() >= 2 &&
+              read_u16_le(wide_folder, wide_folder.size() - 2) == 0,
+          "SHGetFolderPathW", "Writes UTF-16LE NUL-terminated save directory");
+    std::string wide_decoded;
+    r = dispatcher.dispatch("kernel32", "WideCharToMultiByte",
+                            {I(65001), I(0), S(wide_folder), I(-1),
+                             B(&wide_decoded), I(128), I(0), I(0)});
+    check(r.ret_int > 0 &&
+              std::string(wide_decoded.c_str()) == "/sdmc/pocketxp/saves",
+          "SHGetFolderPathW contents", "Decoded UTF-16LE matches save directory");
+
+    // SHGetKnownFolderPath returns a 32-bit synthetic handle readable via RtlMoveMemory.
+    host.save_directory = "/tmp/pxp_caf\xC3\xA9";
+    std::string known_ptr(4, '\0');
+    r = dispatcher.dispatch("shell32", "SHGetKnownFolderPath",
+                            {S("guid"), I(0), I(0), B(&known_ptr)});
+    const std::uint32_t handle = static_cast<std::uint32_t>(read_i32_le(known_ptr, 0));
+    check(r.matched_shim && r.ret_int == 0 && handle != 0,
+          "SHGetKnownFolderPath", "Returns S_OK and non-zero synthetic handle");
+    std::string known_wide;
+    for (std::uint32_t off = 0; off < 256; off += 2) {
+        std::string word(2, '\0');
+        r = dispatcher.dispatch("kernel32", "RtlMoveMemory",
+                                {B(&word), I(static_cast<std::int64_t>(handle + off)), I(2)});
+        check(r.matched_shim, "RtlMoveMemory(known handle)", "Reads synthetic UTF-16LE word");
+        const std::uint16_t unit = read_u16_le(word, 0);
+        if (unit == 0) {
+            known_wide.push_back('\0');
+            known_wide.push_back('\0');
+            break;
+        }
+        known_wide.append(word, 0, 2);
+    }
+    std::string known_utf8;
+    r = dispatcher.dispatch("kernel32", "WideCharToMultiByte",
+                            {I(65001), I(0), S(known_wide), I(-1),
+                             B(&known_utf8), I(128), I(0), I(0)});
+    check(r.ret_int > 0 && std::string(known_utf8.c_str()) == "/tmp/pxp_caf\xC3\xA9",
+          "SHGetKnownFolderPath UTF-8 round-trip", "Decoded path preserves UTF-8 characters");
+
+    r = dispatcher.dispatch("ole32", "CoTaskMemFree", {I(handle)});
+    check(r.matched_shim && r.ret_int == 0, "CoTaskMemFree", "Frees synthetic handle");
+    std::string after_free = "ZZ";
+    r = dispatcher.dispatch("kernel32", "RtlMoveMemory",
+                            {B(&after_free), I(handle), I(2)});
+    check(after_free == "ZZ", "RtlMoveMemory after CoTaskMemFree",
+          "Freed synthetic handle is no longer readable");
+
+    std::string known_ptr64(8, '\x7F');
+    r = dispatcher.dispatch("shell32", "SHGetKnownFolderPath",
+                            {S("guid"), I(0), I(0), B(&known_ptr64)});
+    check(r.ret_int == 0 && read_i32_le(known_ptr64, 0) != 0 &&
+              read_i32_le(known_ptr64, 4) == 0,
+          "SHGetKnownFolderPath 8-byte out ptr", "Upper 32 bits zeroed cleanly");
+    dispatcher.dispatch("ole32", "CoTaskMemFree",
+                        {I(static_cast<std::uint32_t>(read_i32_le(known_ptr64, 0)))});
+
+    host.save_directory.clear();
+    std::string empty_ptr(4, '\x7F');
+    r = dispatcher.dispatch("shell32", "SHGetKnownFolderPath",
+                            {S("guid"), I(0), I(0), B(&empty_ptr)});
+    check(r.matched_shim && r.ret_int != 0 && read_i32_le(empty_ptr, 0) == 0,
+          "SHGetKnownFolderPath empty save_dir", "Returns E_FAIL and zeroes out pointer");
+    r = dispatcher.dispatch("shell32", "SHGetKnownFolderPath",
+                            {S("guid"), I(0), I(0), B(nullptr)});
+    check(r.matched_shim && r.ret_int != 0,
+          "SHGetKnownFolderPath null out ptr", "Returns E_INVALIDARG");
+    host.save_directory = "/sdmc/pocketxp/saves";
 
     std::string buf;
     r = dispatcher.dispatch("msvcrt", "_read", {I(0), B(&buf), I(16)});
@@ -512,6 +589,35 @@ void test_other_dlls(Win32ShimHost& host, Win32ShimDispatcher& dispatcher) {
     r = dispatcher.dispatch("advapi32.dll", "RegCloseKey", {I(0x00030001)});
     check(r.matched_shim && r.ret_int == 0, "RegCloseKey",
           "Returns ERROR_SUCCESS");
+
+    std::string user_buf(64, '\0');
+    std::string user_len(4, '\0');
+    user_len[0] = static_cast<char>(user_buf.size() & 0xFFu);
+    r = dispatcher.dispatch("advapi32.dll", "GetUserNameA",
+                            {B(&user_buf), B(&user_len)});
+    check(r.matched_shim && r.ret_int == 1 &&
+              std::string(user_buf.c_str()) == "Player" &&
+              read_i32_le(user_len, 0) == 7,
+          "GetUserNameA", "Returns synthetic user name and length including NUL");
+    std::string small_user(2, '\0');
+    std::string small_len(4, '\0');
+    small_len[0] = 2;
+    r = dispatcher.dispatch("advapi32.dll", "GetUserNameA",
+                            {B(&small_user), B(&small_len)});
+    check(r.matched_shim && r.ret_int == 0 && read_i32_le(small_len, 0) == 7,
+          "GetUserNameA small buffer", "Fails cleanly and reports required length");
+    std::string wuser_buf(64, '\0');
+    std::string wuser_len(4, '\0');
+    wuser_len[0] = 32;
+    r = dispatcher.dispatch("advapi32.dll", "GetUserNameW",
+                            {B(&wuser_buf), B(&wuser_len)});
+    std::string wuser_utf8;
+    dispatcher.dispatch("kernel32", "WideCharToMultiByte",
+                        {I(65001), I(0), S(wuser_buf), I(-1),
+                         B(&wuser_utf8), I(64), I(0), I(0)});
+    check(r.matched_shim && r.ret_int == 1 &&
+              std::string(wuser_utf8.c_str()) == "Player",
+          "GetUserNameW", "Writes UTF-16LE user name");
 
     check(dispatcher.dispatch("user32", "GetDC", {I(0)}).matched_shim &&
               dispatcher.dispatch("user32", "GetDC", {I(0)}).ret_int != 0,
@@ -657,6 +763,40 @@ void test_rewriter() {
     rewrite_eq("loop do |@x, y|\n  @x\nend\n",
                "loop do |__pxp_iv0, y| @x = __pxp_iv0;\n  @x\nend\n",
                "do block ivar parameters");
+
+    rewrite_eq("cb = proc { return true }\n",
+               "cb = lambda { return true }\n",
+               "top-level proc brace with return rewritten to lambda");
+    rewrite_eq("cb = proc do |x|\n  return x if x > 0\n  0\nend\n",
+               "cb = lambda do |x|\n  return x if x > 0\n  0\nend\n",
+               "top-level proc do with return rewritten to lambda");
+    rewrite_eq("if flag\n  f = proc { return 1 }\nend\n",
+               "if flag\n  f = lambda { return 1 }\nend\n",
+               "proc inside top-level if rewritten to lambda");
+    rewrite_eq("def helper\n  p = proc { return 42 }\n  p.call\nend\n"
+               "after = proc { return 7 }\n",
+               "def helper\n  p = proc { return 42 }\n  p.call\nend\n"
+               "after = lambda { return 7 }\n",
+               "proc inside def preserved while proc after def rewritten");
+    rewrite_eq("def loop_fn(n)\n  while n > 0 do\n    n -= 1\n  end\n  return n\nend\n"
+               "after = proc { return 9 }\n",
+               "def loop_fn(n)\n  while n > 0 do\n    n -= 1\n  end\n  return n\nend\n"
+               "after = lambda { return 9 }\n",
+               "while...do inside def keeps stack balanced for later top-level proc");
+    {
+        const std::string keep_proc =
+            "a = proc { |x| next x }\n"
+            "b = obj.proc { return 1 }\n"
+            "c = proc { def inner; return 1; end; 2 }\n"
+            "d = proc { { return: 1 } }\n"
+            "e = proc do\n  for x in [1, 2] do\n    x\n  end\nend\n"
+            "def f; return 1; end\n";
+        Ruby18Rewriter rewriter;
+        const auto res = rewriter.rewrite(keep_proc);
+        check(res.code == keep_proc && !res.modified,
+              "non-local-jump procs untouched",
+              "Leaves next, receiver.proc, nested def, hash label, and for...do procs intact");
+    }
 
     {
         Ruby18Rewriter rewriter;
@@ -814,6 +954,52 @@ void test_preload_header_sync() {
           "preload content markers", "Preload defines required shims/classes");
 }
 
+void test_host_cli_specs() {
+    using pocketxp::host::PressEvent;
+    using pocketxp::host::TextEvent;
+    using pocketxp::host::parse_press_spec;
+    using pocketxp::host::parse_text_spec;
+
+    PressEvent ev{};
+    check(parse_press_spec("120:DOWN", ev) && ev.valid &&
+              ev.start_frame == 120 && ev.end_frame == 120 &&
+              ev.button == Button::Down,
+          "parse_press_spec single", "Parses single-frame press");
+    check(parse_press_spec("0:cancel", ev) &&
+              ev.start_frame == 0 && ev.end_frame == 0 &&
+              ev.button == Button::B,
+          "parse_press_spec alias", "Parses lowercase button alias");
+    check(parse_press_spec("1200-1240:DOWN", ev) && ev.valid &&
+              ev.start_frame == 1200 && ev.end_frame == 1240 &&
+              ev.button == Button::Down,
+          "parse_press_spec range", "Parses inclusive start-end hold range");
+    check(parse_press_spec("42-42:action", ev) &&
+              ev.start_frame == 42 && ev.end_frame == 42 &&
+              ev.button == Button::C,
+          "parse_press_spec equal range", "Accepts single-frame range");
+
+    for (const char* bad : {"", "abc:DOWN", "-5:DOWN", "10-:DOWN",
+                            "10-5:DOWN", "1-2-3:DOWN", "10:", ":DOWN",
+                            "10:NOPE", "10:DOWN:X", "10-20:NOPE"}) {
+        PressEvent invalid{};
+        check(!parse_press_spec(bad, invalid), bad,
+              "Rejects malformed --press spec");
+    }
+
+    TextEvent tv{};
+    check(parse_text_spec("5:SyntheticHero", tv) && tv.valid &&
+              tv.frame == 5 && tv.text == "SyntheticHero",
+          "parse_text_spec simple", "Parses frame:text spec");
+    check(parse_text_spec("10:a:b:c", tv) &&
+              tv.frame == 10 && tv.text == "a:b:c",
+          "parse_text_spec colons", "Preserves colons in text payload");
+    for (const char* bad : {"", "5:", ":abc", "abc:def", "-1:hi"}) {
+        TextEvent invalid{};
+        check(!parse_text_spec(bad, invalid), bad,
+              "Rejects malformed --text spec");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -830,6 +1016,7 @@ int main() {
     test_unknown_calls(host, dispatcher);
     test_rewriter();
     test_preload_header_sync();
+    test_host_cli_specs();
     dump_rewritten_samples();
 
     if (g_failures != 0) {

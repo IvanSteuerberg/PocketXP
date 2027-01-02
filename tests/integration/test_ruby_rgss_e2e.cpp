@@ -12,6 +12,7 @@
 #include "host/audio_headless.hpp"
 #include "host/graphics_headless.hpp"
 #include "host/input_headless.hpp"
+#include "pocketxp/compat/ruby18_rewriter.hpp"
 #include "pocketxp/ruby/engine.hpp"
 #include "pxp_writer.hpp"
 
@@ -1196,6 +1197,217 @@ int main(int argc, char* argv[]) {
             CHECK(ev.ok, "save-persist session2: load_data restored objects after restart");
             engine2.shutdown();
         }
+    }
+
+    // 2g. Verify save_dir auto-creation, System/MKXP.data_directory, Win32
+    // SHGetKnownFolderPath/SHGetFolderPathA/W round-trip, File.open save/load,
+    // and queued Input.gets text delivery.
+    {
+        const fs::path nested_save_dir = temp_root / "nested_save" / "slot_a";
+        fs::remove_all(temp_root / "nested_save", ec);
+        CHECK(!fs::exists(nested_save_dir), "save-dir-win32: dir initially absent");
+
+        pocketxp::platform::host::GraphicsHeadlessBackend gfx;
+        pocketxp::host::AudioHeadless audio;
+        pocketxp::host::InputHeadless input;
+        pocketxp::ruby::EngineOptions opts;
+        opts.save_dir = nested_save_dir.string() + "/";
+        opts.max_frames = 5;
+        pocketxp::ruby::EngineRuntime engine(gfx, audio, input, std::move(opts));
+        std::string init_err;
+        CHECK(engine.init(vm, &init_err), "save-dir-win32: engine.init");
+        CHECK(fs::is_directory(nested_save_dir), "save-dir-win32: init created nested save_dir");
+        engine.push_text_input("QueuedHero");
+
+        const auto ev = engine.eval(R"RUBY(
+          expected = System.data_directory
+          raise "trailing slash not normalized: #{expected}" if expected.end_with?('/')
+          raise 'MKXP.data_directory mismatch' unless MKXP.data_directory == expected
+          raise 'File.directory?(System.data_directory) false' unless File.directory?(expected)
+
+          # Win32 SHGetFolderPathA
+          buf_a = "\0" * 260
+          sh_get_a = Win32API.new('shell32.dll', 'SHGetFolderPathA', 'llllp', 'i')
+          raise 'SHGetFolderPathA failed' unless sh_get_a.call(0, 0, 0, 0, buf_a) == 0
+          got_a = buf_a.split("\0", 2)[0]
+          raise "SHGetFolderPathA mismatch: #{got_a.inspect}" unless got_a == expected
+
+          # Win32 SHGetFolderPathW
+          buf_w = "\0" * 520
+          sh_get_w = Win32API.new('shell32.dll', 'SHGetFolderPathW', 'llllp', 'i')
+          raise 'SHGetFolderPathW failed' unless sh_get_w.call(0, 0, 0, 0, buf_w) == 0
+          got_w = buf_w.unpack('v*').take_while { |u| u != 0 }.pack('U*')
+          raise "SHGetFolderPathW mismatch: #{got_w.inspect}" unless got_w == expected
+
+          # Win32 SHGetKnownFolderPath + RtlMoveMemory + CoTaskMemFree
+          sh_known = Win32API.new('shell32.dll', 'SHGetKnownFolderPath', 'pllp', 'i')
+          rtl_move = Win32API.new('kernel32', 'RtlMoveMemory', 'pii', 'i')
+          co_free = Win32API.new('ole32.dll', 'CoTaskMemFree', 'i', '')
+          guid = [0x4c5c32ff, 0xbb9d, 0x43b0, 0xb5, 0xb4, 0x2d, 0x72, 0xe5, 0x4e, 0xaa, 0xa4].pack('VvvC*')
+          ptr_buf = "\0" * 4
+          raise 'SHGetKnownFolderPath failed' unless sh_known.call(guid, 0, 0, ptr_buf) == 0
+          addr = ptr_buf.unpack('V')[0]
+          raise 'SHGetKnownFolderPath returned null handle' if addr == 0
+          units = []
+          off = 0
+          loop do
+            word = "\0\0"
+            rtl_move.call(word, addr + off, 2)
+            cp = word.unpack('v')[0]
+            break if cp == 0
+            units << cp
+            off += 2
+            raise 'unterminated wide string' if off > 2048
+          end
+          co_free.call(addr)
+          got_known = units.pack('U*')
+          raise "SHGetKnownFolderPath mismatch: #{got_known.inspect} != #{expected.inspect}" unless got_known == expected
+
+          # Real File.open round-trip into resolved save directory
+          slot_path = File.join(got_known, 'slot.rxdata')
+          File.open(slot_path, 'wb') { |f| Marshal.dump({ 'ok' => true, 'steps' => 7 }, f) }
+          loaded = nil
+          File.open(slot_path, 'rb') { |f| loaded = Marshal.load(f) }
+          raise 'File.open round-trip mismatch' unless loaded == { 'ok' => true, 'steps' => 7 }
+
+          # Input.gets receives pushed text queue entry
+          raise 'Input.gets mismatch' unless Input.gets == 'QueuedHero'
+
+          # save_data / load_data round-trip inside save_dir
+          save_data({ 'flag' => 99 }, 'save_api.rxdata')
+          raise 'save_api.rxdata missing in save_dir' unless File.file?(File.join(expected, 'save_api.rxdata'))
+          raise 'load_data mismatch' unless load_data('save_api.rxdata') == { 'flag' => 99 }
+          true
+        )RUBY", "(save_dir_win32)", 1);
+        if (!ev.ok) {
+            std::fprintf(stderr, "FAIL (save-dir-win32): %s: %s\n",
+                         ev.error_class.c_str(), ev.error_message.c_str());
+        }
+        CHECK(ev.ok, "save-dir-win32: save_dir resolution and Win32 known-folder round-trip passed");
+        CHECK(fs::is_regular_file(nested_save_dir / "slot.rxdata"),
+              "save-dir-win32: slot.rxdata created inside save_dir");
+        CHECK(fs::is_regular_file(nested_save_dir / "save_api.rxdata"),
+              "save-dir-win32: save_api.rxdata created inside save_dir");
+        engine.shutdown();
+    }
+
+    // 2h. Verify archive-mode relative save overlay (Dir.mkdir, File.open, File.exist?,
+    // File.rename, File.delete), VfsReadStream#each_byte/readbyte/each_line/readline/readlines,
+    // Kernel.respond_to? for top-level defs, top-level proc { return }, and Sprite#bitmap= src_rect.
+    {
+        const fs::path overlay_save_dir = temp_root / "archive_overlay_save";
+        fs::remove_all(overlay_save_dir, ec);
+        pocketxp::platform::host::GraphicsHeadlessBackend gfx;
+        pocketxp::host::AudioHeadless audio;
+        pocketxp::host::InputHeadless input;
+        pocketxp::ruby::EngineOptions opts;
+        opts.game_path = pxp_path.string();
+        opts.save_dir = overlay_save_dir.string();
+        opts.max_frames = 5;
+        pocketxp::ruby::EngineRuntime engine(gfx, audio, input, std::move(opts));
+        std::string init_err;
+        CHECK(engine.init(vm, &init_err), "archive-overlay: engine.init");
+        const auto ev = engine.eval(R"RUBY(
+          raise 'expected archive_mode?' unless PocketXP::Vfs.archive_mode?
+          raise 'Dir.exist? VFS Data false' unless Dir.exist?('Data')
+          raise 'Dir.exist? missing VFS dir true' if Dir.exist?('NoSuchVirtualDir')
+          raise 'overlay accepted NUL' unless PocketXP::Vfs.save_overlay_path("a\0b").nil?
+          raise 'overlay accepted traversal' unless PocketXP::Vfs.save_overlay_path('../escape.txt').nil?
+          Dir.mkdir('Data/Savestates')
+          raise 'Dir.exist? overlay false' unless Dir.exist?('Data/Savestates')
+          raise 'FileTest.exist? overlay false' unless FileTest.exist?('Data/Savestates')
+          File.open('Data/Savestates/s1.rxdata', 'wb') { |f| Marshal.dump([1, 2, 3], f) }
+          raise 'File.exist? written file false' unless File.exist?('Data/Savestates/s1.rxdata')
+          data = File.open('Data/Savestates/s1.rxdata', 'rb') { |f| Marshal.load(f) }
+          raise 'overlay read mismatch' unless data == [1, 2, 3]
+          File.rename('Data/Savestates/s1.rxdata', 'Data/Savestates/s2.rxdata')
+          raise 'renamed file missing' unless File.exist?('Data/Savestates/s2.rxdata')
+          raise 'old file still exists' if File.exist?('Data/Savestates/s1.rxdata')
+          File.delete('Data/Savestates/s2.rxdata')
+          raise 'deleted file still exists' if File.exist?('Data/Savestates/s2.rxdata')
+          File.open('Data/Savestates/s3.rxdata', 'wb') { |f| f.write('ok') }
+          File.unlink('Data/Savestates/s3.rxdata')
+          raise 'unlinked file still exists' if File.exist?('Data/Savestates/s3.rxdata')
+
+          # VfsReadStream enumeration & line helpers
+          PocketXP::VfsReadStream.open('Data/gets_test.txt', 'rb') do |io|
+            bytes = io.each_byte.to_a
+            raise 'each_byte empty' if bytes.empty?
+            io.rewind
+            b0 = io.readbyte
+            raise 'readbyte mismatch' unless b0 == bytes[0]
+            io.rewind
+            all_lines = io.readlines
+            io.rewind
+            iter_lines = []
+            io.each_line { |l| iter_lines << l }
+            raise 'each_line mismatch' unless iter_lines == all_lines && !all_lines.empty?
+            io.rewind
+            first = io.readline
+            raise 'readline mismatch' unless first == all_lines[0]
+          end
+
+          # Kernel.respond_to? sees top-level def (Ruby 1.8 compatibility)
+          def __pxp_test_toplevel_helper; 123; end
+          raise 'Kernel.respond_to? missed top-level def' unless Kernel.respond_to?('__pxp_test_toplevel_helper')
+          raise 'Kernel.respond_to? false positive' if Kernel.respond_to?('__pxp_definitely_missing_xyz')
+
+          # Reassigning the same Bitmap preserves Sprite#src_rect
+          b1 = Bitmap.new(64, 64)
+          b2 = Bitmap.new(32, 32)
+          sp = Sprite.new
+          sp.bitmap = b1
+          sp.src_rect = Rect.new(0, 0, 16, 16)
+          sp.bitmap = b1
+          raise 'same bitmap reset src_rect' unless sp.src_rect.width == 16 && sp.src_rect.height == 16
+          sp.bitmap = b2
+          raise 'different bitmap kept old src_rect' unless sp.src_rect.width == 32 && sp.src_rect.height == 32
+          sp.dispose
+          b1.dispose
+          b2.dispose
+          true
+        )RUBY", "(archive_overlay)", 1);
+        if (!ev.ok) {
+            std::fprintf(stderr, "FAIL (archive-overlay): %s: %s\n",
+                         ev.error_class.c_str(), ev.error_message.c_str());
+        }
+        CHECK(ev.ok, "archive-overlay: overlay I/O, VfsReadStream#each_byte/lines, Kernel.respond_to?, Sprite#bitmap= passed");
+        CHECK(fs::is_directory(overlay_save_dir / "Data" / "Savestates"),
+              "archive-overlay: directory created inside save_dir");
+        CHECK(!fs::exists("Data/Savestates"),
+              "archive-overlay: did not pollute process cwd");
+        engine.shutdown();
+    }
+
+    // 2i. Verify EngineRuntime::boot_and_run_scripts pre-pass rewrites top-level proc { return }.
+    {
+        pocketxp::platform::host::GraphicsHeadlessBackend gfx;
+        pocketxp::host::AudioHeadless audio;
+        pocketxp::host::InputHeadless input;
+        pocketxp::ruby::EngineOptions opts;
+        opts.save_dir = (temp_root / "proc_return_save").string();
+        opts.max_frames = 5;
+        pocketxp::ruby::EngineRuntime engine(gfx, audio, input, std::move(opts));
+        std::string init_err;
+        CHECK(engine.init(vm, &init_err), "proc-return: engine.init");
+        pocketxp::compat::RewriteOptions r_opts;
+        r_opts.rewrite_header_colons = false;
+        r_opts.rewrite_block_ivars = false;
+        r_opts.warn_legacy_string_index = false;
+        r_opts.rewrite_toplevel_proc_return = true;
+        pocketxp::compat::Ruby18Rewriter rw(r_opts);
+        const auto rewritten = rw.rewrite(
+            "if true\n  $pxp_proc_res = proc { return 77 }.call\nend\n");
+        CHECK(rewritten.modified, "proc-return: rewriter modified top-level proc { return }");
+        const auto ev = engine.eval(
+            rewritten.code + "raise 'unexpected result' unless $pxp_proc_res == 77\ntrue",
+            "(proc_return)", 1);
+        if (!ev.ok) {
+            std::fprintf(stderr, "FAIL (proc-return): %s: %s\n",
+                         ev.error_class.c_str(), ev.error_message.c_str());
+        }
+        CHECK(ev.ok, "proc-return: rewritten top-level proc { return } returned cleanly");
+        engine.shutdown();
     }
 
     vm.shutdown();
