@@ -1211,6 +1211,14 @@ void GraphicsContext::update() {
     for (auto* d : drawables_) {
         if (d && !d->disposed()) d->update();
     }
+    ++frame_count_;
+
+    // Turbo mode advances game logic every VSync (2x speed at 60 Hz) while
+    // rendering only even frames. Never skip while frozen or mid-transition
+    // so screen captures and transitions stay complete.
+    if (turbo_mode_ && !frozen_ && !transitioning_ && ((frame_count_ & 1ULL) == 1ULL)) {
+        return;
+    }
 
     backend_.begin_frame();
     if (transitioning_) {
@@ -1237,7 +1245,7 @@ void GraphicsContext::update() {
     }
     backend_.end_frame();
     backend_.present();
-    ++frame_count_;
+    ++rendered_frame_count_;
 }
 
 }  // namespace pocketxp::rgss
