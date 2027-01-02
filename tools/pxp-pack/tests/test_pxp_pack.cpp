@@ -14,6 +14,10 @@
 #include <unordered_map>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <sys/wait.h>
+#endif
+
 #include <png.h>
 
 #include "audio_packer.hpp"
@@ -1984,6 +1988,252 @@ void test_etc1a4_lz4_inspect_cli(const fs::path& tmp_root) {
 #endif
 }
 
+// Builds a minimal valid Standard MIDI File (Type 0, 1 track, one short note
+// followed by End-of-Track, 35 bytes total) with zero external data.
+std::vector<std::uint8_t> make_synthetic_midi() {
+    std::vector<std::uint8_t> midi;
+    auto push_be16 = [&](std::uint16_t v) {
+        midi.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+        midi.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+    };
+    auto push_be32 = [&](std::uint32_t v) {
+        midi.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFFu));
+        midi.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFFu));
+        midi.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+        midi.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+    };
+    // MThd: format 0, 1 track, 480 ticks per quarter note.
+    const char thd[] = "MThd";
+    midi.insert(midi.end(), thd, thd + 4);
+    push_be32(6);
+    push_be16(0);
+    push_be16(1);
+    push_be16(480);
+    // MTrk events:
+    //   delta 0:   Note On  channel 0 note 60 velocity 100
+    //   delta 480: Note Off channel 0 note 60 velocity 0  (VLQ 0x83 0x60)
+    //   delta 0:   End of Track (0xFF 0x2F 0x00)
+    const std::vector<std::uint8_t> track = {
+        0x00, 0x90, 0x3C, 0x64,
+        0x83, 0x60, 0x80, 0x3C, 0x00,
+        0x00, 0xFF, 0x2F, 0x00,
+    };
+    const char trk[] = "MTrk";
+    midi.insert(midi.end(), trk, trk + 4);
+    push_be32(static_cast<std::uint32_t>(track.size()));
+    midi.insert(midi.end(), track.begin(), track.end());
+    return midi;
+}
+
+std::size_t count_temp_files_with_prefix(const std::string& prefix) {
+    std::size_t count = 0;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(fs::temp_directory_path(), ec)) {
+        const std::string name = entry.path().filename().string();
+        if (name.compare(0, prefix.size(), prefix) == 0) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+void test_midi_render_failure(const fs::path& tmp_root) {
+    const auto midi = make_synthetic_midi();
+    CHECK(midi.size() == 35);
+
+    const std::string prefix = "pxp_pack_midi_";
+    const std::size_t temps_before = count_temp_files_with_prefix(prefix);
+
+    std::vector<std::uint8_t> wav;
+    std::string err;
+    CHECK(!pxp_pack::render_midi_to_wav_fluidsynth(
+        midi.data(), midi.size(), "", 44100, wav, &err));
+    CHECK(wav.empty());
+    CHECK(!err.empty());
+    CHECK(err.find("SoundFont") != std::string::npos);
+
+    err.clear();
+    const fs::path missing_sf = tmp_root / "missing_soundfont.sf2";
+    CHECK(!pxp_pack::render_midi_to_wav_fluidsynth(
+        midi.data(), midi.size(), missing_sf.string(), 44100, wav, &err));
+    CHECK(wav.empty());
+    CHECK(!err.empty());
+    CHECK(err.find("not found") != std::string::npos);
+
+    err.clear();
+    CHECK(!pxp_pack::render_midi_to_wav_fluidsynth(
+        nullptr, 0, missing_sf.string(), 44100, wav, &err));
+    CHECK(!err.empty());
+
+    // An existing but invalid .sf2 reaches the fluidsynth invocation and must
+    // still fail cleanly with no leftover temporary files.
+    const fs::path dummy_sf = tmp_root / "dummy_soundfont.sf2";
+    write_binary_file(dummy_sf, {'R', 'I', 'F', 'F', 0, 0, 0, 0});
+    err.clear();
+    CHECK(!pxp_pack::render_midi_to_wav_fluidsynth(
+        midi.data(), midi.size(), dummy_sf.string(), 44100, wav, &err));
+    CHECK(wav.empty());
+    CHECK(!err.empty());
+
+    CHECK(count_temp_files_with_prefix(prefix) == temps_before);
+}
+
+void test_midi_pack_without_soundfont(const fs::path& tmp_root) {
+    const fs::path proj = tmp_root / "proj_midi_nosf";
+    fs::remove_all(proj);
+    fs::create_directories(proj);
+    const auto midi = make_synthetic_midi();
+    write_binary_file(proj / "Audio" / "BGM" / "synth.mid", midi);
+
+    const fs::path out_hybrid = tmp_root / "midi_nosf_hybrid.pxp";
+    const fs::path report = tmp_root / "midi_nosf_report.json";
+    pxp_pack::PackOptions opts;
+    opts.input_path = proj.string();
+    opts.output_path = out_hybrid.string();
+    opts.threads = 2;
+    opts.audio_mode = pxp_pack::AudioModeOption::Hybrid;
+    opts.report_json_path = report.string();
+
+    pxp_pack::PackStats stats{};
+    std::string err;
+    CHECK(pxp_pack::pack_to_pxp(opts, stats, &err));
+    if (!err.empty()) std::cerr << "midi nosf pack error: " << err << "\n";
+    CHECK(stats.files_packed == 1);
+    CHECK(stats.aud_adpcm_count == 0);
+    CHECK(stats.aud_midi_rendered_count == 0);
+    CHECK(stats.aud_raw_fallback_count == 1);
+    CHECK(stats.warning_count >= 1);
+    CHECK(stats.warnings_summary.find("decoder") != std::string::npos);
+    CHECK(stats.warnings_summary.find("soundfont") != std::string::npos);
+
+    pxp_pack::PxpHeaderInfo hdr{};
+    std::vector<pxp_pack::PxpIndexEntryInfo> entries;
+    CHECK(pxp_pack::read_pxp_directory(out_hybrid.string(), hdr, entries, &err));
+    CHECK(entries.size() == 1);
+    if (entries.size() == 1) {
+        CHECK(entries[0].logical_path == "audio/bgm/synth.mid");
+        CHECK(entries[0].asset_type == pxp_pack::AssetType::Raw);
+        std::vector<std::uint8_t> payload;
+        CHECK(pxp_pack::read_pxp_entry_payload(out_hybrid.string(), entries[0], payload, &err));
+        CHECK(payload == midi);
+    }
+
+    // Explicit ADPCM mode falls back the same way (keeps raw .mid + warning).
+    pxp_pack::PackOptions adpcm_opts = opts;
+    adpcm_opts.audio_mode = pxp_pack::AudioModeOption::Adpcm;
+    adpcm_opts.output_path = (tmp_root / "midi_nosf_adpcm.pxp").string();
+    adpcm_opts.report_json_path.clear();
+    pxp_pack::PackStats stats_adpcm{};
+    CHECK(pxp_pack::pack_to_pxp(adpcm_opts, stats_adpcm, &err));
+    CHECK(stats_adpcm.aud_midi_rendered_count == 0);
+    CHECK(stats_adpcm.aud_adpcm_count == 0);
+    CHECK(stats_adpcm.aud_raw_fallback_count == 1);
+    CHECK(stats_adpcm.warning_count >= 1);
+    CHECK(stats_adpcm.warnings_summary.find("soundfont") != std::string::npos);
+
+    const auto report_bytes = read_binary_file(report);
+    const std::string report_text(report_bytes.begin(), report_bytes.end());
+    CHECK(report_text.find("\"aud_midi_rendered_count\": 0") != std::string::npos);
+}
+
+void test_midi_mkxp_soundfont_autodetect(const fs::path& tmp_root) {
+    const auto midi = make_synthetic_midi();
+
+    // 1. mkxp.json references a nonexistent SoundFont -> pack still succeeds gracefully.
+    const fs::path proj_missing = tmp_root / "proj_midi_mkxp_missing";
+    fs::remove_all(proj_missing);
+    fs::create_directories(proj_missing);
+    write_binary_file(proj_missing / "Audio" / "BGM" / "synth.mid", midi);
+    write_text_file(proj_missing / "mkxp.json",
+                    "// synthetic config with comments\n"
+                    "{\n"
+                    "  // \"midiSoundFont\": \"commented_out.sf2\",\n"
+                    "  \"midiSoundFont\": \"missing.sf2\",\n"
+                    "  \"rgssVersion\": 1\n"
+                    "}\n");
+
+    const fs::path out_missing = tmp_root / "midi_mkxp_missing.pxp";
+    pxp_pack::PackOptions opts;
+    opts.input_path = proj_missing.string();
+    opts.output_path = out_missing.string();
+    opts.threads = 2;
+    pxp_pack::PackStats stats{};
+    std::string err;
+    CHECK(pxp_pack::pack_to_pxp(opts, stats, &err));
+    if (!err.empty()) std::cerr << "midi mkxp missing pack error: " << err << "\n";
+    CHECK(stats.files_packed == 2);
+    CHECK(stats.aud_midi_rendered_count == 0);
+    CHECK(stats.aud_adpcm_count == 0);
+    CHECK(stats.warning_count >= 1);
+
+    // 2. mkxp.json references an existing (synthetic, invalid) .sf2 -> auto-detected
+    //    for rendering, but the .sf2 itself is never bundled into the archive.
+    const fs::path proj_existing = tmp_root / "proj_midi_mkxp_existing";
+    fs::remove_all(proj_existing);
+    fs::create_directories(proj_existing);
+    write_binary_file(proj_existing / "Audio" / "BGM" / "synth.mid", midi);
+    write_binary_file(proj_existing / "fonts" / "dummy.sf2",
+                      {'R', 'I', 'F', 'F', 0, 0, 0, 0, 's', 'f', 'b', 'k'});
+    write_text_file(proj_existing / "mkxp.json",
+                    "/* block comment */\n"
+                    "{\n"
+                    "  \"midiSoundFont\": \"fonts/dummy.sf2\",\n"
+                    "  \"rgssVersion\": 1\n"
+                    "}\n");
+
+    const fs::path out_existing = tmp_root / "midi_mkxp_existing.pxp";
+    opts.input_path = proj_existing.string();
+    opts.output_path = out_existing.string();
+    pxp_pack::PackStats stats_existing{};
+    CHECK(pxp_pack::pack_to_pxp(opts, stats_existing, &err));
+    if (!err.empty()) std::cerr << "midi mkxp existing pack error: " << err << "\n";
+    CHECK(stats_existing.aud_midi_rendered_count == 0);
+    CHECK(stats_existing.files_skipped_junk == 1);
+    CHECK(stats_existing.files_packed == 2);
+    pxp_pack::PxpHeaderInfo hdr{};
+    std::vector<pxp_pack::PxpIndexEntryInfo> entries;
+    CHECK(pxp_pack::read_pxp_directory(out_existing.string(), hdr, entries, &err));
+    CHECK(entries.size() == 2);
+    for (const auto& e : entries) {
+        CHECK(e.logical_path.find(".sf2") == std::string::npos);
+    }
+}
+
+#ifdef PXP_PACK_BIN_PATH
+void test_midi_cli_options(const fs::path& tmp_root) {
+    const fs::path help_log = tmp_root / "midi_help.txt";
+    const std::string help_cmd = std::string("\"") + PXP_PACK_BIN_PATH + "\" --help > \"" +
+                                 help_log.string() + "\" 2>&1";
+    CHECK(std::system(help_cmd.c_str()) == 0);
+    const auto help_bytes = read_binary_file(help_log);
+    const std::string help_text(help_bytes.begin(), help_bytes.end());
+    CHECK(help_text.find("--soundfont") != std::string::npos);
+
+    // --soundfont with a missing path is rejected with exit code 2 before packing.
+    const fs::path proj = tmp_root / "proj_midi_cli";
+    fs::remove_all(proj);
+    fs::create_directories(proj);
+    write_binary_file(proj / "Audio" / "BGM" / "synth.mid", make_synthetic_midi());
+    const fs::path never_out = tmp_root / "midi_cli_never.pxp";
+    fs::remove(never_out);
+    const fs::path err_log = tmp_root / "midi_cli_err.txt";
+    const std::string bad_cmd = std::string("\"") + PXP_PACK_BIN_PATH + "\" \"" +
+                                proj.string() + "\" -o \"" + never_out.string() +
+                                "\" --soundfont \"" + (tmp_root / "absent.sf2").string() +
+                                "\" > \"" + err_log.string() + "\" 2>&1";
+    const int rc = std::system(bad_cmd.c_str());
+#if defined(_WIN32)
+    CHECK(rc == 2);
+#else
+    CHECK(rc != -1 && WIFEXITED(rc) && WEXITSTATUS(rc) == 2);
+#endif
+    CHECK(!fs::exists(never_out));
+    const auto err_bytes = read_binary_file(err_log);
+    const std::string err_text(err_bytes.begin(), err_bytes.end());
+    CHECK(err_text.find("--soundfont") != std::string::npos);
+}
+#endif
+
 void benchmark_throughput(const fs::path& tmp_root) {
     const fs::path bench_dir = tmp_root / "bench";
     fs::create_directories(bench_dir / "Graphics" / "Sprites");
@@ -2038,6 +2288,12 @@ int main() {
     test_rgssad_inputs(tmp_root);
     test_tex_lz4_compression(tmp_root);
     test_audio_hybrid_and_downsample(tmp_root);
+    test_midi_render_failure(tmp_root);
+    test_midi_pack_without_soundfont(tmp_root);
+    test_midi_mkxp_soundfont_autodetect(tmp_root);
+#ifdef PXP_PACK_BIN_PATH
+    test_midi_cli_options(tmp_root);
+#endif
     test_inspect_and_verify(tmp_root);
     test_etc1a4_lz4_inspect_cli(tmp_root);
     benchmark_throughput(tmp_root);

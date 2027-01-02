@@ -21,6 +21,7 @@ void print_usage(std::ostream& os) {
        << "  --tex-format <fmt>         auto|rgba5551|rgba4444|rgba8888|etc1a4 (default: auto)\n"
        << "  --audio-mode <mode>        adpcm|hybrid|raw (default: hybrid)\n"
        << "  --audio-max-rate <Hz>      Downsample ADPCM audio above this rate (default: 0 = keep)\n"
+       << "  --soundfont <path.sf2>     Offline MIDI SoundFont rendered via fluidsynth (optional)\n"
        << "  --compress-raw <codec>     lz4|none (default: lz4)\n"
        << "  --compress-tex <codec>     lz4|none (default: lz4)\n"
        << "  --rewrite-ruby18           Emit SCRIPT_PATCH overlays for Ruby 1.8 syntax\n"
@@ -119,6 +120,12 @@ int main(int argc, char** argv) {
                 std::cerr << "error: invalid value for --audio-max-rate\n";
                 return 2;
             }
+        } else if (arg == "--soundfont") {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                std::cerr << "error: missing value for --soundfont\n";
+                return 2;
+            }
+            opts.soundfont_path = argv[++i];
         } else if (arg == "--compress-raw") {
             if (i + 1 >= argc || !parse_compress_raw(argv[++i], opts.compress_raw)) {
                 std::cerr << "error: invalid value for --compress-raw\n";
@@ -207,6 +214,14 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    if (!opts.soundfont_path.empty()) {
+        std::error_code sf_ec;
+        if (!std::filesystem::is_regular_file(std::filesystem::path(opts.soundfont_path), sf_ec)) {
+            std::cerr << "error: --soundfont file not found: " << opts.soundfont_path << "\n";
+            return 2;
+        }
+    }
+
     pxp_pack::PackStats stats;
     std::string error;
     if (!pxp_pack::pack_to_pxp(opts, stats, &error)) {
@@ -234,8 +249,12 @@ int main(int argc, char** argv) {
                   << stats.tex_uncompressed_bytes << " uncompressed bytes\n"
                   << "  audio:    " << stats.aud_adpcm_count << " ADPCM ("
                   << stats.aud_output_bytes << " bytes), " << stats.aud_raw_fallback_count
-                  << " raw fallback\n"
-                  << "  raw:      " << stats.raw_count << " (" << stats.raw_compressed_count
+                  << " raw fallback\n";
+        if (stats.aud_midi_rendered_count > 0) {
+            std::cout << "  midi:     " << stats.aud_midi_rendered_count
+                      << " MIDI rendered to AUD_ADPCM via SoundFont\n";
+        }
+        std::cout << "  raw:      " << stats.raw_count << " (" << stats.raw_compressed_count
                   << " LZ4, " << stats.raw_output_bytes << " bytes)"
                   << " | script patches: " << stats.script_patch_count << "\n"
                   << "  warnings: " << stats.warning_count << "\n";

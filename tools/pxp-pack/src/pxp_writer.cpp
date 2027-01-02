@@ -25,6 +25,8 @@ namespace {
 
 namespace fs = std::filesystem;
 
+bool read_disk_file(const fs::path& path, std::vector<std::uint8_t>& out, std::string* err);
+
 struct SourceItem {
     std::string norm_path;
     std::string ext;
@@ -54,6 +56,7 @@ struct WorkOutput {
     pocketxp::pal::PixelFormat tex_fmt = pocketxp::pal::PixelFormat::RGBA8888;
     bool aud_converted = false;
     bool aud_raw_fallback = false;
+    bool aud_midi_rendered = false;
     bool raw_compressed = false;
     bool script_patched = false;
     bool tex_compressed = false;
@@ -69,6 +72,165 @@ bool is_se_audio_path(std::string_view norm) noexcept {
 
 bool is_long_music_path(std::string_view norm) noexcept {
     return has_path_prefix(norm, "audio/bgm/") || has_path_prefix(norm, "audio/bgs/");
+}
+
+// SoundFont files are pack-time build inputs only; never bundle them into the archive.
+bool is_soundfont_file(std::string_view norm) noexcept {
+    return path_extension_lower(norm) == ".sf2";
+}
+
+// Removes // and /* */ comments from mkxp.json-style JSON while preserving
+// string literals (so URLs or "//" inside quoted values stay intact).
+std::string strip_json_comments(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    bool in_string = false;
+    bool escaped = false;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
+        if (in_string) {
+            out.push_back(c);
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_string = true;
+            out.push_back(c);
+            continue;
+        }
+        if (c == '/' && i + 1 < text.size() && text[i + 1] == '/') {
+            i += 2;
+            while (i < text.size() && text[i] != '\n') {
+                ++i;
+            }
+            if (i < text.size()) {
+                out.push_back('\n');
+            }
+            continue;
+        }
+        if (c == '/' && i + 1 < text.size() && text[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < text.size() && !(text[i] == '*' && text[i + 1] == '/')) {
+                ++i;
+            }
+            if (i + 1 < text.size()) {
+                ++i;  // Land on '/', consumed by the loop increment.
+            }
+            out.push_back(' ');
+            continue;
+        }
+        out.push_back(c);
+    }
+    return out;
+}
+
+// Parses a JSON string literal starting at text[pos] == '"' and advances pos
+// past the closing quote. Returns the decoded contents.
+std::string parse_json_string_at(std::string_view text, std::size_t& pos) {
+    if (pos >= text.size() || text[pos] != '"') {
+        return {};
+    }
+    ++pos;
+    std::string out;
+    while (pos < text.size()) {
+        const char c = text[pos];
+        if (c == '"') {
+            ++pos;
+            return out;
+        }
+        if (c == '\\' && pos + 1 < text.size()) {
+            const char e = text[pos + 1];
+            pos += 2;
+            switch (e) {
+                case '"': out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/': out.push_back('/'); break;
+                case 'b': out.push_back('\b'); break;
+                case 'f': out.push_back('\f'); break;
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                default: out.push_back(e); break;
+            }
+            continue;
+        }
+        out.push_back(c);
+        ++pos;
+    }
+    return out;
+}
+
+// Lightweight lookup of a `"key": "string value"` pair in comment-stripped JSON.
+std::string find_json_string_value(std::string_view text, std::string_view key) {
+    auto skip_ws = [&](std::size_t& p) {
+        while (p < text.size() && (text[p] == ' ' || text[p] == '\t' || text[p] == '\r' ||
+                                   text[p] == '\n')) {
+            ++p;
+        }
+    };
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        if (text[pos] != '"') {
+            ++pos;
+            continue;
+        }
+        const std::string token = parse_json_string_at(text, pos);
+        if (token != key) {
+            continue;
+        }
+        std::size_t p = pos;
+        skip_ws(p);
+        if (p >= text.size() || text[p] != ':') {
+            continue;
+        }
+        ++p;
+        skip_ws(p);
+        if (p >= text.size() || text[p] != '"') {
+            return {};
+        }
+        return parse_json_string_at(text, p);
+    }
+    return {};
+}
+
+// Resolves mkxp.json "midiSoundFont" relative to input_dir when the file exists.
+bool resolve_mkxp_soundfont(const fs::path& input_dir, std::string& out_path) {
+    const fs::path cfg_path = input_dir / "mkxp.json";
+    std::error_code ec;
+    if (!fs::is_regular_file(cfg_path, ec)) {
+        return false;
+    }
+    std::vector<std::uint8_t> bytes;
+    if (!read_disk_file(cfg_path, bytes, nullptr) || bytes.empty() ||
+        bytes.size() > 4u * 1024u * 1024u) {
+        return false;
+    }
+    std::string_view view(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    if (view.size() >= 3 && static_cast<unsigned char>(view[0]) == 0xEFu &&
+        static_cast<unsigned char>(view[1]) == 0xBBu &&
+        static_cast<unsigned char>(view[2]) == 0xBFu) {
+        view.remove_prefix(3);
+    }
+    const std::string cleaned = strip_json_comments(view);
+    const std::string configured = find_json_string_value(cleaned, "midiSoundFont");
+    if (configured.empty()) {
+        return false;
+    }
+    fs::path sf_path(configured);
+    if (sf_path.is_relative()) {
+        sf_path = input_dir / sf_path;
+    }
+    if (!fs::is_regular_file(sf_path, ec)) {
+        return false;
+    }
+    out_path = sf_path.lexically_normal().string();
+    return true;
 }
 
 // Hybrid audio policy: short SFX (audio/se/, audio/me/, or small non-music files)
@@ -220,7 +382,7 @@ WorkOutput process_item(const SourceItem& item, const PackOptions& opts) {
         AudioPackResult apr;
         std::string aud_err;
         if (pack_audio_asset(raw_ptr, raw_size, item.ext, effective_mode, apr, &aud_err,
-                             opts.audio_max_rate)) {
+                             opts.audio_max_rate, opts.soundfont_path)) {
             if (apr.converted_to_adpcm) {
                 res.asset_type = AssetType::AudAdpcm;
                 res.preferred_key = strip_extension(item.norm_path);
@@ -229,6 +391,7 @@ WorkOutput process_item(const SourceItem& item, const PackOptions& opts) {
                 res.uncompressed_size = static_cast<std::uint32_t>(apr.payload.size());
                 res.stored_payload = std::move(apr.payload);
                 res.aud_converted = true;
+                res.aud_midi_rendered = apr.midi_rendered;
                 res.warning = transcode_warning;
                 res.ok = true;
                 return res;
@@ -515,6 +678,7 @@ std::string format_pack_report_json(const PackOptions& options, const PackStats&
         << "  \"tex_compressed_count\": " << stats.tex_compressed_count << ",\n"
         << "  \"aud_adpcm_count\": " << stats.aud_adpcm_count << ",\n"
         << "  \"aud_raw_fallback_count\": " << stats.aud_raw_fallback_count << ",\n"
+        << "  \"aud_midi_rendered_count\": " << stats.aud_midi_rendered_count << ",\n"
         << "  \"aud_output_bytes\": " << stats.aud_output_bytes << ",\n"
         << "  \"raw_output_bytes\": " << stats.raw_output_bytes << ",\n"
         << "  \"script_patch_count\": " << stats.script_patch_count << ",\n"
@@ -571,7 +735,7 @@ bool pack_to_pxp(const PackOptions& options, PackStats& out_stats, std::string* 
                 continue;
             }
             ++out_stats.files_scanned;
-            if (is_desktop_junk_path(norm)) {
+            if (is_desktop_junk_path(norm) || is_soundfont_file(norm)) {
                 ++out_stats.files_skipped_junk;
                 continue;
             }
@@ -594,7 +758,7 @@ bool pack_to_pxp(const PackOptions& options, PackStats& out_stats, std::string* 
                 continue;
             }
             ++out_stats.files_scanned;
-            if (is_desktop_junk_path(norm)) {
+            if (is_desktop_junk_path(norm) || is_soundfont_file(norm)) {
                 ++out_stats.files_skipped_junk;
                 continue;
             }
@@ -617,6 +781,17 @@ bool pack_to_pxp(const PackOptions& options, PackStats& out_stats, std::string* 
         return a.norm_path < b.norm_path;
     });
 
+    // Resolve an optional SoundFont for offline MIDI rendering: explicit CLI
+    // --soundfont wins, otherwise fall back to mkxp.json "midiSoundFont" for
+    // loose directory inputs when the referenced .sf2 exists on disk.
+    PackOptions effective_options = options;
+    if (effective_options.soundfont_path.empty() && fs::is_directory(in_path, ec)) {
+        std::string autodetected;
+        if (resolve_mkxp_soundfont(in_path, autodetected)) {
+            effective_options.soundfont_path = autodetected;
+        }
+    }
+
     std::vector<WorkOutput> results(items.size());
     std::size_t thread_count = options.threads;
     if (thread_count == 0) {
@@ -632,7 +807,7 @@ bool pack_to_pxp(const PackOptions& options, PackStats& out_stats, std::string* 
             if (idx >= items.size()) {
                 break;
             }
-            results[idx] = process_item(items[idx], options);
+            results[idx] = process_item(items[idx], effective_options);
         }
     };
 
@@ -661,6 +836,9 @@ bool pack_to_pxp(const PackOptions& options, PackStats& out_stats, std::string* 
             warnings.push_back(r.warning);
         }
         out_stats.input_bytes += r.input_bytes;
+        if (r.aud_midi_rendered) {
+            ++out_stats.aud_midi_rendered_count;
+        }
     }
 
     // Deterministic logical-key collision resolution (e.g. hero.png + hero.bmp).
