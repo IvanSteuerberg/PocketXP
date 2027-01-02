@@ -556,6 +556,13 @@ std::size_t Bitmap::resident_packed_bytes() const noexcept {
 const std::uint8_t* Bitmap::packed_page_bytes(std::size_t index, PackedPageData& scratch) const {
     const auto& page = pages_[index];
     if (!page.raw_bytes.empty()) return page.raw_bytes.data();
+    if (page.handle && bound_backend_) {
+        // Borrow only for this immediate CPU read. Never retain a pointer
+        // across backend calls, which can evict the texture.
+        if (const auto* bytes = bound_backend_->packed_texture_data(page.handle, page.payload_bytes)) {
+            return bytes;
+        }
+    }
     if (!packed_page_loader_) return nullptr;
     try {
         scratch = packed_page_loader_(index);

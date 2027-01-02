@@ -371,6 +371,49 @@ void test_bitmap_ops_and_text() {
     CHECK(text_bmp.disposed());
 }
 
+// Single-slot CPU-visible texture memory. A replacement invalidates the
+// previous handle, as in a full LRU cache.
+class SharedTextureBackend final : public pal::IGraphicsBackend {
+public:
+    bool init(std::uint32_t, std::uint32_t) override { return true; }
+    void shutdown() override {}
+    void begin_frame() override {}
+    void end_frame() override {}
+    void present() override {}
+    pal::TextureHandle create_texture(const pal::BitmapDesc& desc, const void* src,
+                                      std::size_t n) override {
+        if (!desc.pre_swizzled || !src || !n) return {};
+        const auto* bytes = static_cast<const std::uint8_t*>(src);
+        memory_.assign(bytes, bytes + n);
+        return pal::TextureHandle{++id_};
+    }
+    bool update_texture_region(pal::TextureHandle, const pal::ViewportRect&, const void*,
+                               std::size_t, std::uint32_t) override { return false; }
+    void destroy_texture(pal::TextureHandle h) override {
+        if (texture_alive(h)) memory_.clear();
+    }
+    bool texture_alive(pal::TextureHandle h) const override {
+        return h.id == id_ && !memory_.empty();
+    }
+    const std::uint8_t* packed_texture_data(pal::TextureHandle h, std::size_t n) const override {
+        return texture_alive(h) && n == memory_.size() ? memory_.data() : nullptr;
+    }
+    void draw_quad(const pal::SpriteDrawCmd&) override {}
+    void set_viewport(const pal::ViewportRect&) override {}
+    void set_scissor(bool, const pal::ViewportRect&) override {}
+    void freeze_screen() override {}
+    void draw_transition(pal::TextureHandle, float, std::uint32_t) override {}
+    bool snap_to_rgba(std::vector<std::uint8_t>&, std::uint32_t&, std::uint32_t&) override {
+        return false;
+    }
+    pal::GraphicsMetrics metrics() const override { return {}; }
+    void set_virtual_resolution(std::uint32_t, std::uint32_t) override {}
+
+private:
+    std::vector<std::uint8_t> memory_;
+    std::uint64_t id_ = 0;
+};
+
 void test_2d_paged_mega_and_cow() {
     platform::host::GraphicsHeadlessBackend backend;
     CHECK(backend.init(128, 128));
@@ -469,6 +512,21 @@ void test_2d_paged_mega_and_cow() {
     backend.destroy_texture(moved.pages()[0].handle);
     moved.sync_to_backend(backend, &left);
     CHECK(backend.texture_alive(moved.pages()[0].handle));
+
+    SharedTextureBackend shared;
+    auto visible = Bitmap::from_tex_pica(hdr, descs, {}, &shared, loader);
+    CHECK(visible != nullptr);
+    if (!visible) return;
+    reads = 0;
+    visible->sync_to_backend(shared, &left);
+    CHECK(visible->get_pixel(7, 7).red() > 200 && reads == 1);
+    const Rect right(8, 0, 8, 8);
+    visible->sync_to_backend(shared, &right);
+    CHECK(visible->get_pixel(15, 7).green() > 200 && reads == 2);
+    CHECK(visible->get_pixel(0, 0).red() > 200 && reads == 3);
+    visible->set_pixel(0, 0, Color(1, 2, 3, 255));
+    CHECK(reads == 4 && !visible->is_static_packed());
+    CHECK(visible->get_pixel(15, 7).green() > 200);
 
     descs[0].byte_size -= 1;
     CHECK(!Bitmap::from_tex_pica(hdr, descs, {}, &backend, loader));

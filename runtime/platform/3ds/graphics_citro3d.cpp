@@ -369,6 +369,7 @@ pal::TextureHandle GraphicsCitro3DBackend::create_texture(const pal::BitmapDesc&
     entry.pot_h = h_pot;
     entry.format = desc.format;
     entry.byte_size = tex_bytes;
+    entry.packed = desc.pre_swizzled && initial_data && data_size == tex_bytes;
     entry.last_used_frame = render_epoch_;
 
     // C3D_TexInit allocates in linearAlloc FCRAM (never depleting the 6 MB VRAM pool).
@@ -485,6 +486,17 @@ void GraphicsCitro3DBackend::destroy_texture(pal::TextureHandle handle) {
 
 bool GraphicsCitro3DBackend::texture_alive(pal::TextureHandle handle) const {
     return handle.valid() && textures_.find(handle.id) != textures_.end();
+}
+
+const std::uint8_t* GraphicsCitro3DBackend::packed_texture_data(
+    pal::TextureHandle handle, std::size_t size) const {
+    const auto it = textures_.find(handle.id);
+    if (it == textures_.end() || !it->second.packed || it->second.byte_size != size) {
+        return nullptr;
+    }
+    // Sampled textures are allocated in CPU-visible linear RAM. They are
+    // never GPU render targets, so there is no framebuffer readback here.
+    return static_cast<const std::uint8_t*>(it->second.tex.data);
 }
 
 void GraphicsCitro3DBackend::begin_frame() {
@@ -1041,6 +1053,10 @@ bool GraphicsCitro3DBackend::update_texture_region(pal::TextureHandle,
 }
 void GraphicsCitro3DBackend::destroy_texture(pal::TextureHandle) {}
 bool GraphicsCitro3DBackend::texture_alive(pal::TextureHandle) const { return false; }
+const std::uint8_t* GraphicsCitro3DBackend::packed_texture_data(pal::TextureHandle,
+                                                               std::size_t) const {
+    return nullptr;
+}
 void GraphicsCitro3DBackend::draw_quad(const pal::SpriteDrawCmd&) {}
 void GraphicsCitro3DBackend::set_viewport(const pal::ViewportRect&) {}
 void GraphicsCitro3DBackend::set_scissor(bool, const pal::ViewportRect&) {}
