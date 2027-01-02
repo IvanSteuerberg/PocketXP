@@ -14,6 +14,7 @@
 #include <list>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "pocketxp/audio/adpcm_stream.hpp"
@@ -66,6 +67,8 @@ void set_adpcm_coefs_from_i16(int ch, const std::array<std::int16_t, 16>& src) {
     ndspChnSetAdpcmCoefs(ch, dst);
 }
 
+// Unified SE cache entry: either PCM16 (WAV/OGG) or mono DSP-ADPCM data, both
+// stored in linearAlloc memory under the shared SE cache budget.
 struct CachedSeEntry {
     std::string path;
     bool is_adpcm = false;
@@ -74,7 +77,10 @@ struct CachedSeEntry {
     std::uint32_t total_samples = 0;
     std::size_t byte_size = 0;
     void* linear_buf = nullptr;
-    pal::AdpcmStreamHeader adpcm_header{};
+    std::array<std::int16_t, 16> adpcm_coefs{};
+    std::uint16_t initial_predictor_scale = 0;
+    std::int16_t initial_hist1 = 0;
+    std::int16_t initial_hist2 = 0;
 };
 
 enum class StreamFormat : std::uint8_t {
@@ -136,6 +142,7 @@ enum class CmdType : std::uint8_t {
     ResumeAll = 8,
     LoadSeCache = 9,
     ClearSeCache = 10,
+    PlayCachedSe = 11,
 };
 
 struct AudioCommand {
@@ -168,6 +175,7 @@ struct AudioNdsp::Impl {
     std::atomic<bool> any_se_playing{false};
     std::atomic<std::size_t> atomic_se_cache_used{0};
     std::atomic<std::uint32_t> atomic_active_se_voices{0};
+    std::atomic<std::uint64_t> atomic_cached_se_misses{0};
     std::atomic<bool> atomic_any_stream_playing{false};
     std::uint64_t last_tick_ms = 0;
     std::uint64_t se_birth_counter = 0;
@@ -183,6 +191,26 @@ struct AudioNdsp::Impl {
     std::list<CachedSeEntry> se_lru;
     std::unordered_map<std::string, std::list<CachedSeEntry>::iterator> se_map;
     std::vector<DeferredLinearFree> deferred_se_frees;
+
+    // Mirror of se_map keys for lock-free (guarded) lookup from Core 0 via
+    // play_cached_se before a command is enqueued to the worker thread.
+    LightLock cached_se_lock{};
+    std::unordered_set<std::string> cached_se_keys;
+
+    void mark_se_key_cached(const std::string& key) {
+        LightLock_Lock(&cached_se_lock);
+        cached_se_keys.insert(key);
+        LightLock_Unlock(&cached_se_lock);
+    }
+
+    void unmark_se_key_cached(const std::string& key) {
+        LightLock_Lock(&cached_se_lock);
+        const auto it = cached_se_keys.find(key);
+        if (it != cached_se_keys.end()) {
+            cached_se_keys.erase(it);
+        }
+        LightLock_Unlock(&cached_se_lock);
+    }
 
     void drain_deferred_se_frees(bool force) {
         if (deferred_se_frees.empty()) {
@@ -544,24 +572,31 @@ struct AudioNdsp::Impl {
         return stopped;
     }
 
+    void remove_se_cache_entry(std::list<CachedSeEntry>::iterator it) {
+        CachedSeEntry& entry = *it;
+        if (entry.linear_buf != nullptr) {
+            // Stop any active DSP voice referencing this cache buffer; defer
+            // linearFree by 15 ms (~3 DSP frames) if a voice was actively reading it.
+            if (stop_voices_borrowing(entry.linear_buf)) {
+                deferred_se_frees.push_back({entry.linear_buf, osGetTime() + 15ULL});
+            } else {
+                linearFree(entry.linear_buf);
+            }
+        }
+        se_cache_used =
+            (entry.byte_size <= se_cache_used) ? (se_cache_used - entry.byte_size) : 0;
+        unmark_se_key_cached(entry.path);
+        se_map.erase(entry.path);
+        se_lru.erase(it);
+        atomic_se_cache_used.store(se_cache_used, std::memory_order_release);
+    }
+
     void evict_se_cache_for(std::size_t needed_bytes) {
         drain_deferred_se_frees(false);
         while (!se_lru.empty() &&
                (se_cache_used + needed_bytes > se_cache_budget ||
                 static_cast<std::size_t>(linearSpaceFree()) < needed_bytes + kLinearAudioFloorBytes)) {
-            auto& back = se_lru.back();
-            if (back.linear_buf != nullptr) {
-                // Stop any active DSP voice referencing this cache buffer; defer
-                // linearFree by 15 ms (~3 DSP frames) if a voice was actively reading it.
-                if (stop_voices_borrowing(back.linear_buf)) {
-                    deferred_se_frees.push_back({back.linear_buf, osGetTime() + 15ULL});
-                } else {
-                    linearFree(back.linear_buf);
-                }
-            }
-            se_cache_used = (back.byte_size <= se_cache_used) ? (se_cache_used - back.byte_size) : 0;
-            se_map.erase(back.path);
-            se_lru.pop_back();
+            remove_se_cache_entry(std::prev(se_lru.end()));
         }
         atomic_se_cache_used.store(se_cache_used, std::memory_order_release);
     }
@@ -578,6 +613,11 @@ struct AudioNdsp::Impl {
         }
         se_lru.clear();
         se_map.clear();
+        {
+            LightLock_Lock(&cached_se_lock);
+            cached_se_keys.clear();
+            LightLock_Unlock(&cached_se_lock);
+        }
         se_cache_used = 0;
         atomic_se_cache_used.store(0, std::memory_order_release);
     }
@@ -659,6 +699,7 @@ struct AudioNdsp::Impl {
         se_map[path] = se_lru.begin();
         se_cache_used += se_lru.front().byte_size;
         atomic_se_cache_used.store(se_cache_used, std::memory_order_release);
+        mark_se_key_cached(path);
         return &se_lru.front();
     }
 
@@ -700,41 +741,75 @@ struct AudioNdsp::Impl {
         std::memset(&v.wave_buf, 0, sizeof(v.wave_buf));
     }
 
-    void play_se_file(const std::string& path, const pal::AudioPlayParams& params) {
-        CachedSeEntry* cached = load_or_get_se_cache(path);
-        if (cached == nullptr) {
-            return;
-        }
+    void play_se_cached_entry(CachedSeEntry& cached, const pal::AudioPlayParams& params) {
         const int idx = alloc_se_voice_index();
         stop_se_voice(idx);
         SeVoiceSlot& v = se_voices[idx];
-        v.borrowed_linear_buf = cached->linear_buf;
+        v.borrowed_linear_buf = cached.linear_buf;
         v.active = true;
         v.paused = global_paused;
         v.fading = false;
         v.volume = audio::clamp_audio_volume(params.volume);
         v.pitch = audio::clamp_audio_pitch(params.pitch);
         v.fade_gain = 1.0f;
-        v.sample_rate = cached->sample_rate;
+        v.sample_rate = cached.sample_rate;
         v.started_tick = ++se_birth_counter;
 
         ndspChnReset(v.ch);
         ndspChnInitParams(v.ch);
         ndspChnSetInterp(v.ch, NDSP_INTERP_LINEAR);
-        ndspChnSetFormat(v.ch, (cached->channels == 2) ? NDSP_FORMAT_STEREO_PCM16
-                                                       : NDSP_FORMAT_MONO_PCM16);
+        if (cached.is_adpcm) {
+            ndspChnSetFormat(v.ch, NDSP_FORMAT_MONO_ADPCM);
+            set_adpcm_coefs_from_i16(v.ch, cached.adpcm_coefs);
+        } else {
+            ndspChnSetFormat(v.ch, (cached.channels == 2) ? NDSP_FORMAT_STEREO_PCM16
+                                                          : NDSP_FORMAT_MONO_PCM16);
+        }
         ndspChnSetRate(v.ch, static_cast<float>(v.sample_rate) *
                                  (static_cast<float>(v.pitch) / 100.0f));
         const float gain = v.paused ? 0.0f : audio::volume_to_gain(v.volume);
         set_channel_stereo_mix(v.ch, gain, gain);
         ndspChnSetPaused(v.ch, v.paused);
 
-        v.wave_buf.data_pcm16 = static_cast<s16*>(cached->linear_buf);
-        v.wave_buf.nsamples = static_cast<u32>(cached->total_samples);
+        if (cached.is_adpcm) {
+            v.adpcm_state.index = cached.initial_predictor_scale;
+            v.adpcm_state.history0 = cached.initial_hist1;
+            v.adpcm_state.history1 = cached.initial_hist2;
+            v.wave_buf.data_adpcm = static_cast<u8*>(cached.linear_buf);
+            v.wave_buf.nsamples = static_cast<u32>(cached.total_samples);
+            v.wave_buf.adpcm_data = &v.adpcm_state;
+        } else {
+            v.wave_buf.data_pcm16 = static_cast<s16*>(cached.linear_buf);
+            v.wave_buf.nsamples = static_cast<u32>(cached.total_samples);
+        }
         v.wave_buf.looping = false;
         v.wave_buf.status = NDSP_WBUF_FREE;
         ndspChnWaveBufAdd(v.ch, &v.wave_buf);
         any_se_playing.store(true, std::memory_order_release);
+    }
+
+    void play_se_file(const std::string& path, const pal::AudioPlayParams& params) {
+        CachedSeEntry* cached = load_or_get_se_cache(path);
+        if (cached == nullptr) {
+            return;
+        }
+        play_se_cached_entry(*cached, params);
+    }
+
+    void play_se_cached_key(const std::string& key, const pal::AudioPlayParams& params) {
+        auto it = se_map.find(key);
+        if (it == se_map.end()) {
+            // Entry was evicted between Core 0 key check and worker dequeue.
+            // Try path-based file reload if key is a file path; otherwise count the miss.
+            if (CachedSeEntry* reloaded = load_or_get_se_cache(key)) {
+                play_se_cached_entry(*reloaded, params);
+            } else {
+                atomic_cached_se_misses.fetch_add(1, std::memory_order_relaxed);
+            }
+            return;
+        }
+        se_lru.splice(se_lru.begin(), se_lru, it->second);
+        play_se_cached_entry(*it->second, params);
     }
 
     void play_se_adpcm(const pal::AdpcmStreamHeader& hdr,
@@ -743,8 +818,23 @@ struct AudioNdsp::Impl {
         if (!audio::validate_adpcm_payload(hdr, payload.size(), nullptr)) {
             return;
         }
+        const bool want_cache = !params.cache_key.empty();
+        if (want_cache) {
+            auto it = se_map.find(params.cache_key);
+            if (it != se_map.end()) {
+                se_lru.splice(se_lru.begin(), se_lru, it->second);
+                play_se_cached_entry(*it->second, params);
+                return;
+            }
+        }
         const std::size_t ch0_bytes = audio::adpcm_bytes_for_samples(hdr.total_samples);
-        drain_deferred_se_frees(false);
+        const std::size_t max_cache_bytes = std::min(se_cache_budget, kMaxSingleSeBytes);
+        const bool cache_entry = want_cache && ch0_bytes > 0 && ch0_bytes <= max_cache_bytes;
+        if (cache_entry) {
+            evict_se_cache_for(ch0_bytes);
+        } else {
+            drain_deferred_se_frees(false);
+        }
         if (ch0_bytes == 0 || ch0_bytes > kMaxSingleSeBytes ||
             static_cast<std::size_t>(linearSpaceFree()) < ch0_bytes + kLinearAudioFloorBytes) {
             return;
@@ -774,6 +864,28 @@ struct AudioNdsp::Impl {
             ++block_idx;
         }
         DSP_FlushDataCache(linear, static_cast<u32>(ch0_bytes));
+
+        if (cache_entry) {
+            CachedSeEntry entry{};
+            entry.path = params.cache_key;
+            entry.is_adpcm = true;
+            entry.sample_rate = hdr.sample_rate;
+            entry.channels = 1;
+            entry.total_samples = hdr.total_samples;
+            entry.byte_size = ch0_bytes;
+            entry.linear_buf = linear;
+            entry.adpcm_coefs = hdr.channel_coefs[0].coefs;
+            entry.initial_predictor_scale = hdr.channel_coefs[0].initial_predictor_scale;
+            entry.initial_hist1 = hdr.channel_coefs[0].initial_hist1;
+            entry.initial_hist2 = hdr.channel_coefs[0].initial_hist2;
+            se_lru.push_front(std::move(entry));
+            se_map[params.cache_key] = se_lru.begin();
+            se_cache_used += ch0_bytes;
+            atomic_se_cache_used.store(se_cache_used, std::memory_order_release);
+            mark_se_key_cached(params.cache_key);
+            play_se_cached_entry(se_lru.front(), params);
+            return;
+        }
 
         const int idx = alloc_se_voice_index();
         stop_se_voice(idx);
@@ -944,6 +1056,9 @@ struct AudioNdsp::Impl {
                 case CmdType::ClearSeCache:
                     clear_se_cache_internal();
                     break;
+                case CmdType::PlayCachedSe:
+                    play_se_cached_key(cmd.path, cmd.params);
+                    break;
             }
         }
     }
@@ -1067,6 +1182,7 @@ bool AudioNdsp::init() {
     }
     impl_->initialized = true;
     LightLock_Init(&impl_->cmd_lock);
+    LightLock_Init(&impl_->cached_se_lock);
     LightEvent_Init(&impl_->wake_event, RESET_ONESHOT);
 
     const Result res = ndspInit();
@@ -1312,6 +1428,27 @@ void AudioNdsp::clear_se_cache() {
     impl_->enqueue(std::move(cmd));
 }
 
+bool AudioNdsp::play_cached_se(const std::string& cache_key,
+                               const pal::AudioPlayParams& params) {
+    if (!impl_->hw_ready || cache_key.empty()) {
+        return false;
+    }
+    bool found = false;
+    LightLock_Lock(&impl_->cached_se_lock);
+    found = (impl_->cached_se_keys.find(cache_key) != impl_->cached_se_keys.end());
+    LightLock_Unlock(&impl_->cached_se_lock);
+    if (!found) {
+        return false;
+    }
+    AudioCommand cmd{};
+    cmd.type = CmdType::PlayCachedSe;
+    cmd.track = pal::AudioTrackKind::SE;
+    cmd.path = cache_key;
+    cmd.params = params;
+    impl_->enqueue(std::move(cmd));
+    return true;
+}
+
 bool AudioNdsp::is_hardware_ready() const noexcept {
     return impl_ != nullptr && impl_->hw_ready;
 }
@@ -1330,6 +1467,10 @@ std::size_t AudioNdsp::se_cache_budget_bytes() const noexcept {
 
 std::uint32_t AudioNdsp::active_se_voices() const noexcept {
     return (impl_ != nullptr) ? impl_->atomic_active_se_voices.load(std::memory_order_acquire) : 0;
+}
+
+std::uint64_t AudioNdsp::cached_se_miss_count() const noexcept {
+    return (impl_ != nullptr) ? impl_->atomic_cached_se_misses.load(std::memory_order_relaxed) : 0;
 }
 
 bool AudioNdsp::any_stream_playing() const noexcept {

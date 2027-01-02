@@ -30,6 +30,10 @@
 namespace pocketxp::ruby {
 namespace {
 
+// Upper bounds on materialized archive-backed SE temp files kept on disk.
+constexpr std::size_t kMaxArchiveSeTempFiles = 24;
+constexpr std::uint64_t kMaxArchiveSeTempBytes = 8ULL * 1024ULL * 1024ULL;
+
 std::uint64_t monotonic_ns() noexcept {
     const auto now = std::chrono::steady_clock::now().time_since_epoch();
     return static_cast<std::uint64_t>(
@@ -1651,11 +1655,13 @@ void EngineRuntime::shutdown() {
         vm_ = nullptr;
     }
     gfx_ctx_.reset();
-    clear_temp_audio_files();
     if (audio_inited_) {
         audio_.shutdown();
         audio_inited_ = false;
     }
+    // Remove temp files only after the audio backend worker has stopped so it
+    // never reads an unlinked file or races with cleanup on shutdown.
+    clear_temp_audio_files();
     if (input_inited_) {
         input_.shutdown();
         input_inited_ = false;
@@ -2578,6 +2584,10 @@ bool EngineRuntime::play_audio(pal::AudioTrackKind track,
     vfs::VfsEntry st{};
     if (vfs_.stat(resolved, st) == vfs::VfsError::Ok &&
         st.asset_type == vfs::VfsAssetType::AudAdpcm) {
+        if (track == pal::AudioTrackKind::SE && audio_.play_cached_se(resolved, params)) {
+            // Fast path: cache hit with zero VFS reads and zero allocations.
+            return true;
+        }
         std::vector<std::uint8_t> payload;
         if (vfs_.read_file(resolved, payload) == vfs::VfsError::Ok) {
             pal::AdpcmStreamHeader hdr{};
@@ -2587,6 +2597,9 @@ bool EngineRuntime::play_audio(pal::AudioTrackKind track,
                 set_track_sample_rate(track, hdr.sample_rate);
                 if (pos_ms > 0) {
                     params.start_pos_samples = static_cast<std::uint64_t>(pos_ms) * hdr.sample_rate / 1000ULL;
+                }
+                if (track == pal::AudioTrackKind::SE) {
+                    params.cache_key = resolved;
                 }
                 return audio_.play_adpcm_stream(track, hdr, payload.data() + data_off,
                                                 payload.size() - data_off, params);
@@ -2606,48 +2619,125 @@ bool EngineRuntime::play_audio(pal::AudioTrackKind track,
     const auto pxp = packed_source(resolved, pe);
     std::string real_path = pxp ? std::string{} : resolve_loose_real_path(resolved);
     if (real_path.empty()) {
-        // Materialize archive-backed raw .wav/.ogg to a per-track temp file for streaming decoders.
+        // Materialize archive-backed raw .wav/.ogg to a temp file for streaming decoders.
         // Use a small chunked buffer via PxpArchiveVfs::read_slice for raw entries
         // so multi-MiB audio files never spike newlib's main heap.
-        const std::size_t ti = static_cast<std::size_t>(track);
-        const std::string tmp = join_path(save_directory_,
-                                          ".pxp_audio_tmp_" + std::to_string(ti) + ext);
-        ensure_parent_dirs(tmp);
-        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-        if (!ofs) {
-            return false;
-        }
-        if (pxp && pe.compression == vfs::VfsCompression::None) {
-            std::uint8_t chunk[32768];
-            std::uint64_t off = 0;
-            while (off < pe.size && ofs) {
-                std::size_t got = 0;
-                if (pxp->read_slice(resolved, off, chunk, sizeof(chunk), got) != vfs::VfsError::Ok ||
-                    got == 0) {
-                    ofs.setstate(std::ios::failbit);
-                    break;
-                }
-                ofs.write(reinterpret_cast<const char*>(chunk), static_cast<std::streamsize>(got));
-                off += got;
+        const bool is_se = (track == pal::AudioTrackKind::SE);
+        std::size_t stream_slot = 0;
+        std::string tmp;
+        bool reuse_existing = false;
+        std::uint64_t materialized_bytes = pe.size;
+        if (is_se) {
+            // Deterministic per-(VFS-path, size) name so the backend's path-keyed SE cache
+            // never collides between distinct archive SE assets or stale rebuilt archives.
+            std::string norm_resolved;
+            if (!vfs::normalize_vfs_path(resolved, norm_resolved)) {
+                norm_resolved = resolved;
+            }
+            const std::string key_with_size =
+                norm_resolved + "#" + std::to_string(static_cast<unsigned long long>(pe.size));
+            char hex[17];
+            std::snprintf(hex, sizeof(hex), "%016llx",
+                          static_cast<unsigned long long>(vfs::fnv1a_64(key_with_size)));
+            tmp = join_path(save_directory_, ".pxp_se_" + std::string(hex) + ext);
+            struct stat stbuf{};
+            if (::stat(tmp.c_str(), &stbuf) == 0 && S_ISREG(stbuf.st_mode) && stbuf.st_size > 0 &&
+                (pe.size == 0 || static_cast<std::uint64_t>(stbuf.st_size) == pe.size)) {
+                reuse_existing = true;
+                materialized_bytes = static_cast<std::uint64_t>(stbuf.st_size);
             }
         } else {
-            std::vector<std::uint8_t> bytes;
-            if (vfs_.read_file(resolved, bytes) != vfs::VfsError::Ok || bytes.empty()) {
-                ofs.setstate(std::ios::failbit);
-            } else {
-                ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            const std::size_t ti = std::min<std::size_t>(static_cast<std::size_t>(track), 2);
+            stream_tmp_slot_[ti] ^= 1u;
+            stream_slot = stream_tmp_slot_[ti];
+            // Alternate between two temp slots per track to reduce the truncation
+            // window across consecutive stream transitions while Core 2 opens the file.
+            tmp = join_path(save_directory_, ".pxp_audio_tmp_" + std::to_string(ti) + "_" +
+                                                  std::to_string(stream_slot) + ext);
+        }
+
+        auto touch_se_temp_lru = [this](const std::string& path, std::uint64_t bytes) {
+            // Drain paths deferred from an earlier eviction cycle now that prior
+            // queued worker commands have had time to open them.
+            if (!se_temp_deferred_unlinks_.empty()) {
+                for (const auto& stale : se_temp_deferred_unlinks_) {
+                    if (stale != path) {
+                        std::remove(stale.c_str());
+                    }
+                }
+                se_temp_deferred_unlinks_.clear();
             }
+            for (auto it = se_temp_lru_.begin(); it != se_temp_lru_.end(); ++it) {
+                if (it->path == path) {
+                    se_temp_bytes_ = (it->bytes <= se_temp_bytes_) ? (se_temp_bytes_ - it->bytes) : 0;
+                    se_temp_lru_.erase(it);
+                    break;
+                }
+            }
+            se_temp_lru_.push_back(SeTempEntry{path, bytes});
+            se_temp_bytes_ += bytes;
+            while (se_temp_lru_.size() > 1 &&
+                   (se_temp_lru_.size() > kMaxArchiveSeTempFiles ||
+                    se_temp_bytes_ > kMaxArchiveSeTempBytes)) {
+                const SeTempEntry oldest = se_temp_lru_.front();
+                se_temp_lru_.erase(se_temp_lru_.begin());
+                se_temp_bytes_ =
+                    (oldest.bytes <= se_temp_bytes_) ? (se_temp_bytes_ - oldest.bytes) : 0;
+                if (oldest.path != path) {
+                    se_temp_deferred_unlinks_.push_back(oldest.path);
+                }
+            }
+        };
+
+        if (reuse_existing) {
+            touch_se_temp_lru(tmp, materialized_bytes);
+            real_path = tmp;
+        } else {
+            ensure_parent_dirs(tmp);
+            std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+            if (!ofs) {
+                return false;
+            }
+            if (pxp && pe.compression == vfs::VfsCompression::None) {
+                std::uint8_t chunk[32768];
+                std::uint64_t off = 0;
+                while (off < pe.size && ofs) {
+                    std::size_t got = 0;
+                    if (pxp->read_slice(resolved, off, chunk, sizeof(chunk), got) != vfs::VfsError::Ok ||
+                        got == 0) {
+                        ofs.setstate(std::ios::failbit);
+                        break;
+                    }
+                    ofs.write(reinterpret_cast<const char*>(chunk), static_cast<std::streamsize>(got));
+                    off += got;
+                }
+                materialized_bytes = off;
+            } else {
+                std::vector<std::uint8_t> bytes;
+                if (vfs_.read_file(resolved, bytes) != vfs::VfsError::Ok || bytes.empty()) {
+                    ofs.setstate(std::ios::failbit);
+                } else {
+                    ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+                    materialized_bytes = bytes.size();
+                }
+            }
+            ofs.close();
+            if (!ofs) {
+                std::remove(tmp.c_str());
+                return false;
+            }
+            if (is_se) {
+                touch_se_temp_lru(tmp, materialized_bytes);
+            } else {
+                const std::size_t ti = std::min<std::size_t>(static_cast<std::size_t>(track), 2);
+                std::string& slot_path = temp_audio_files_[ti][stream_slot];
+                if (!slot_path.empty() && slot_path != tmp) {
+                    std::remove(slot_path.c_str());
+                }
+                slot_path = tmp;
+            }
+            real_path = tmp;
         }
-        ofs.close();
-        if (!ofs) {
-            std::remove(tmp.c_str());
-            return false;
-        }
-        if (!temp_audio_files_[ti].empty() && temp_audio_files_[ti] != tmp) {
-            std::remove(temp_audio_files_[ti].c_str());
-        }
-        temp_audio_files_[ti] = tmp;
-        real_path = tmp;
     }
 
     return audio_.play_stream(track, real_path, params);
@@ -2685,11 +2775,29 @@ void EngineRuntime::set_track_sample_rate(pal::AudioTrackKind track, std::uint32
 }
 
 void EngineRuntime::clear_temp_audio_files() {
-    for (auto& tmp : temp_audio_files_) {
-        if (!tmp.empty()) {
-            std::remove(tmp.c_str());
-            tmp.clear();
+    for (auto& row : temp_audio_files_) {
+        for (auto& tmp : row) {
+            if (!tmp.empty()) {
+                std::remove(tmp.c_str());
+                tmp.clear();
+            }
         }
+    }
+    for (auto& entry : se_temp_lru_) {
+        if (!entry.path.empty()) {
+            std::remove(entry.path.c_str());
+        }
+    }
+    se_temp_lru_.clear();
+    se_temp_bytes_ = 0;
+    for (auto& stale : se_temp_deferred_unlinks_) {
+        if (!stale.empty()) {
+            std::remove(stale.c_str());
+        }
+    }
+    se_temp_deferred_unlinks_.clear();
+    for (auto& slot : stream_tmp_slot_) {
+        slot = 0;
     }
 }
 

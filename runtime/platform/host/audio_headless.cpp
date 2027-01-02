@@ -170,6 +170,9 @@ bool AudioHeadless::play_adpcm_stream(pal::AudioTrackKind track,
     info.total_samples = header.total_samples;
     info.loop_start = header.loop_start;
     info.loop_length = header.loop_length;
+    if (track == pal::AudioTrackKind::SE && !params.cache_key.empty()) {
+        se_cache_[params.cache_key] = info;
+    }
     start_track_internal(track, "<adpcm-stream>", info, params);
     return true;
 }
@@ -360,6 +363,20 @@ bool AudioHeadless::load_se_cache(const std::string& path) {
 
 void AudioHeadless::clear_se_cache() {
     se_cache_.clear();
+}
+
+bool AudioHeadless::play_cached_se(const std::string& cache_key,
+                                   const pal::AudioPlayParams& params) {
+    if (!initialized_ || cache_key.empty()) {
+        return false;
+    }
+    const auto it = se_cache_.find(cache_key);
+    if (it == se_cache_.end()) {
+        return false;
+    }
+    ++cached_se_hit_count_;
+    start_track_internal(pal::AudioTrackKind::SE, cache_key, it->second, params);
+    return true;
 }
 
 std::string AudioHeadless::active_path(pal::AudioTrackKind track) const {

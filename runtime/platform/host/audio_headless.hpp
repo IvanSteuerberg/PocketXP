@@ -47,6 +47,8 @@ public:
 
     bool load_se_cache(const std::string& path) override;
     void clear_se_cache() override;
+    bool play_cached_se(const std::string& cache_key,
+                        const pal::AudioPlayParams& params) override;
 
     // Test / inspection helpers.
     void register_virtual_stream(const std::string& path,
@@ -64,6 +66,7 @@ public:
     std::size_t se_voice_count() const noexcept { return se_voices_.size(); }
     bool is_se_cached(const std::string& path) const;
     std::size_t se_cache_size() const noexcept { return se_cache_.size(); }
+    std::size_t cached_se_hit_count() const noexcept { return cached_se_hit_count_; }
 
 private:
     struct VirtualStreamInfo {
@@ -97,6 +100,7 @@ private:
     std::vector<SeVoice> se_voices_;
     std::unordered_map<std::string, VirtualStreamInfo> virtual_streams_;
     std::unordered_map<std::string, VirtualStreamInfo> se_cache_;
+    std::size_t cached_se_hit_count_ = 0;
 };
 
 }  // namespace pocketxp::host

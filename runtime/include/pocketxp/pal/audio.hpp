@@ -42,6 +42,8 @@ struct AudioPlayParams {
     std::uint32_t loop_start = 0;
     std::uint32_t loop_length = 0;
     std::uint64_t start_pos_samples = 0;
+    // Optional stable key for cached SE playback (e.g. resolved VFS path).
+    std::string cache_key;
 };
 
 class IAudioBackend {
@@ -75,6 +77,15 @@ public:
 
     virtual bool load_se_cache(const std::string& path) = 0;
     virtual void clear_se_cache() = 0;
+
+    // Plays a previously cached SE identified by `cache_key`. Backends that do
+    // not implement keyed SE caching return false so callers can load and play.
+    virtual bool play_cached_se(const std::string& cache_key,
+                                const AudioPlayParams& params) {
+        (void)cache_key;
+        (void)params;
+        return false;
+    }
 };
 
 }  // namespace pocketxp::pal

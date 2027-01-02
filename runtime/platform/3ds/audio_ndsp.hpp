@@ -52,12 +52,15 @@ public:
 
     bool load_se_cache(const std::string& path) override;
     void clear_se_cache() override;
+    bool play_cached_se(const std::string& cache_key,
+                        const pal::AudioPlayParams& params) override;
 
     bool is_hardware_ready() const noexcept;
     int worker_core_id() const noexcept;
     std::size_t se_cache_bytes_used() const noexcept;
     std::size_t se_cache_budget_bytes() const noexcept;
     std::uint32_t active_se_voices() const noexcept;
+    std::uint64_t cached_se_miss_count() const noexcept;
     bool any_stream_playing() const noexcept;
 
 private:
