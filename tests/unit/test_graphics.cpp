@@ -532,6 +532,83 @@ void test_2d_paged_mega_and_cow() {
     CHECK(!Bitmap::from_tex_pica(hdr, descs, {}, &backend, loader));
 }
 
+void test_packed_blit_regions() {
+    // Uneven logical pages, each with a padded 16x16 PICA surface. The page
+    // seams deliberately do not line up with the global 8x8 tile boundaries.
+    const pal::TexPicaHeader hdr{23, 21, 4, 2, 2, 13, 11, pal::PixelFormat::RGBA8888, 0};
+    std::vector<pal::TexPageDesc> descs;
+    std::vector<std::vector<std::uint8_t>> payloads;
+    Bitmap reference(23, 21);
+    for (int i = 0; i < 4; ++i) {
+        const int ox = (i % 2) * 13, oy = (i / 2) * 11;
+        const std::uint16_t w = ox ? 10 : 13, h = oy ? 10 : 11;
+        descs.push_back({16, 16, w, h, 1024});
+        std::vector<std::uint8_t> rgba(w * h * 4);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                auto* pixel = rgba.data() + (y * w + x) * 4;
+                pixel[0] = static_cast<std::uint8_t>((ox + x) * 10);
+                pixel[1] = static_cast<std::uint8_t>((oy + y) * 11);
+                pixel[2] = static_cast<std::uint8_t>(i * 60);
+                pixel[3] = 255;
+                reference.set_pixel(ox + x, oy + y, Color(pixel[0], pixel[1], pixel[2], 255));
+            }
+        }
+        payloads.emplace_back(1024);
+        CHECK(pica::swizzle_rgba_region_to_pica(rgba.data(), w * 4, 0, 0, w, h,
+                                                payloads.back().data(), 16, 16, hdr.pixel_format));
+    }
+    std::vector<std::size_t> reads;
+    int fail = -1;
+    auto packed = Bitmap::from_tex_pica(hdr, descs, {}, nullptr,
+        [&](std::size_t index) -> Bitmap::PackedPageData {
+            reads.push_back(index);
+            if (static_cast<int>(index) == fail) return {};
+            auto bytes = std::make_shared<std::vector<std::uint8_t>>(payloads.at(index));
+            return {std::shared_ptr<const std::uint8_t>(bytes, bytes->data()), bytes->size()};
+        });
+    CHECK(packed != nullptr);
+    if (!packed) return;
+    CHECK(packed->raw_data() == reference.raw_data());
+    Bitmap actual(10, 9), expected(10, 9);
+    reads.clear();
+    CHECK(actual.blt(-13, -11, *packed, packed->rect()));
+    CHECK(expected.blt(-13, -11, reference, reference.rect()));
+    CHECK(actual.raw_data() == expected.raw_data());
+    CHECK(reads.size() == 1 && reads.front() == 3);
+
+    reads.clear();
+    const Rect seam(7, 6, 10, 9);
+    CHECK(actual.blt(0, 0, *packed, seam, 150));
+    CHECK(expected.blt(0, 0, reference, seam, 150));
+    CHECK(actual.raw_data() == expected.raw_data() && reads.size() == 4);
+
+    reads.clear();
+    const Rect scaled(-26, -22, 46, 42);
+    CHECK(actual.stretch_blt(scaled, *packed, packed->rect(), 215));
+    CHECK(expected.stretch_blt(scaled, reference, reference.rect(), 215));
+    CHECK(actual.raw_data() == expected.raw_data());
+    CHECK(reads.size() == 1 && reads.front() == 3);
+    const Rect reduced(-1, 0, 11, 9);
+    CHECK(actual.stretch_blt(reduced, *packed, Rect(-3, 0, 26, 22)));
+    CHECK(expected.stretch_blt(reduced, reference, Rect(-3, 0, 26, 22)));
+    CHECK(actual.raw_data() == expected.raw_data());
+
+    // A failed second page must leave the entire destination untouched.
+    fail = 1;
+    const auto before = actual.raw_data();
+    CHECK(!actual.blt(0, 0, *packed, seam));
+    CHECK(actual.raw_data() == before && packed->is_static_packed());
+
+    // Overlapping copies read the original pixels even while writing.
+    Bitmap snapshot(10, 9);
+    CHECK(snapshot.set_raw_data(before.data(), before.size()));
+    const Rect source(1, 1, 6, 6), target(2, 2, 8, 7);
+    CHECK(actual.stretch_blt(target, actual, source));
+    CHECK(expected.stretch_blt(target, snapshot, source));
+    CHECK(actual.raw_data() == expected.raw_data());
+}
+
 void test_scene_graph_pixels() {
     platform::host::GraphicsHeadlessBackend backend;
     CHECK(backend.init(160, 128));
@@ -791,6 +868,7 @@ int main() {
     test_image_decoders();
     test_bitmap_ops_and_text();
     test_2d_paged_mega_and_cow();
+    test_packed_blit_regions();
     test_scene_graph_pixels();
     test_lru_eviction();
 

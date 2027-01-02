@@ -244,6 +244,7 @@ private:
     void init_mutable_grid(std::int32_t width, std::int32_t height);
     bool ensure_mutable();
     std::vector<std::uint8_t> decode_all_to_rgba() const;
+    std::vector<std::uint8_t> decode_region(const Rect& region) const;
     bool upload_page(BitmapPage& page, pal::IGraphicsBackend& backend);
     const std::uint8_t* packed_page_bytes(std::size_t index, PackedPageData& scratch) const;
     static void union_rect(Rect& dst, const Rect& add) noexcept;

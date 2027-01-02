@@ -111,6 +111,16 @@ inline Rect clip_rect(const Rect& r, std::int32_t max_w, std::int32_t max_h) noe
     return Rect(x0, y0, x1 - x0, y1 - y0);
 }
 
+// A PICA tile is independently decodable, including all four ETC sub-blocks.
+// Coordinates are relative to the logical page, with padding in the row stride.
+bool decode_packed_tile(const BitmapPage& page, const std::uint8_t* bytes,
+                        std::uint32_t x, std::uint32_t y, std::uint8_t* rgba) {
+    const std::size_t tile = (y / 8U) * (page.pot_w / 8U) + x / 8U;
+    const auto size = pica::calc_texture_bytes(8, 8, page.format);
+    return tile < page.payload_bytes / size &&
+           pica::unswizzle_pica_to_rgba(bytes + tile * size, size, 8, 8, 8, 8, page.format, rgba);
+}
+
 void rgb_to_hsv(double r, double g, double b, double& h, double& s, double& v) noexcept {
     const double mx = std::max({r, g, b});
     const double mn = std::min({r, g, b});
@@ -766,26 +776,79 @@ std::vector<std::uint8_t> Bitmap::decode_all_to_rgba() const {
     if (!static_packed_) {
         return pixels_;
     }
-    const auto max_pixels = std::numeric_limits<std::size_t>::max() / 4U;
-    if (static_cast<std::size_t>(width_) > max_pixels / static_cast<std::size_t>(height_)) {
+    return decode_region(rect());
+}
+
+// Snapshot only the source pixels needed by a blit. A packed tileset can be
+// much larger than the available heap, even when copying a single sprite.
+std::vector<std::uint8_t> Bitmap::decode_region(const Rect& region) const {
+    if (region.is_empty() || region.x < 0 || region.y < 0 ||
+        region.width > width_ - region.x || region.height > height_ - region.y) {
         return {};
     }
-    std::vector<std::uint8_t> rgba(
-        static_cast<std::size_t>(width_) * static_cast<std::size_t>(height_) * 4U, 0);
+    const auto stride = static_cast<std::size_t>(region.width);
+    const auto rows = static_cast<std::size_t>(region.height);
+    if (stride > std::numeric_limits<std::size_t>::max() / 4U / rows) return {};
+    std::vector<std::uint8_t> rgba;
+    if (stride * rows * 4U > rgba.max_size()) return {};
+    try {
+        rgba.resize(stride * rows * 4U);
+    } catch (const std::bad_alloc&) {
+        return {};
+    }
+    if (!static_packed_) {
+        // Self-blits need a snapshot even when the bitmap is already mutable.
+        for (std::size_t y = 0; y < rows; ++y) {
+            const auto src = ((region.y + y) * width_ + region.x) * 4U;
+            std::memcpy(rgba.data() + y * stride * 4U, pixels_.data() + src, stride * 4U);
+        }
+        return rgba;
+    }
+
+    const auto left = static_cast<std::uint32_t>(region.x);
+    const auto top = static_cast<std::uint32_t>(region.y);
+    const auto right = static_cast<std::uint32_t>(region.x + region.width);
+    const auto bottom = static_cast<std::uint32_t>(region.y + region.height);
     for (std::size_t i = 0; i < pages_.size(); ++i) {
-        const BitmapPage& page = pages_[i];
+        const auto& page = pages_[i];
+        const auto end_x = page.src_x + page.logical_w;
+        const auto end_y = page.src_y + page.logical_h;
+        if (end_x > static_cast<std::uint32_t>(width_) ||
+            end_y > static_cast<std::uint32_t>(height_)) return {};
+        if (end_x <= left || page.src_x >= right || end_y <= top || page.src_y >= bottom) continue;
+
         PackedPageData scratch;
         const auto* bytes = packed_page_bytes(i, scratch);
-        if (!bytes || page.src_x + page.logical_w > static_cast<std::uint32_t>(width_) ||
-            page.src_y + page.logical_h > static_cast<std::uint32_t>(height_)) {
-            return {};
+        if (!bytes) return {};
+        const auto x0 = std::max(left, page.src_x);
+        const auto y0 = std::max(top, page.src_y);
+        const auto x1 = std::min(right, end_x);
+        const auto y1 = std::min(bottom, end_y);
+        if (x0 == page.src_x && y0 == page.src_y && x1 == end_x && y1 == end_y) {
+            const auto offset = ((y0 - top) * stride + (x0 - left)) * 4U;
+            if (!pica::unswizzle_pica_to_rgba(bytes, page.payload_bytes, page.pot_w, page.pot_h,
+                                               page.logical_w, page.logical_h, page.format,
+                                               rgba.data() + offset, region.width)) return {};
+            continue;
         }
-        // Decode into the final RGBA buffer without a second page-sized allocation.
-        const auto offset = (static_cast<std::size_t>(page.src_y) * width_ + page.src_x) * 4U;
-        if (!pica::unswizzle_pica_to_rgba(bytes, page.payload_bytes, page.pot_w, page.pot_h,
-                                           page.logical_w, page.logical_h, page.format,
-                                           rgba.data() + offset, static_cast<std::uint32_t>(width_))) {
-            return {};
+
+        // Decode one 8x8 tile at a time at the edges of the requested region.
+        std::uint8_t tile[8 * 8 * 4];
+        const auto first_x = x0 - (x0 - page.src_x) % 8U;
+        const auto first_y = y0 - (y0 - page.src_y) % 8U;
+        for (auto ty = first_y; ty < y1; ty += 8U) {
+            for (auto tx = first_x; tx < x1; tx += 8U) {
+                if (!decode_packed_tile(page, bytes, tx - page.src_x, ty - page.src_y, tile)) {
+                    return {};
+                }
+                const auto x = std::max(x0, tx);
+                const auto n = (std::min(x1, tx + 8U) - x) * 4U;
+                for (auto y = std::max(y0, ty); y < std::min(y1, ty + 8U); ++y) {
+                    const auto src = ((y - ty) * 8U + (x - tx)) * 4U;
+                    const auto dst = ((y - top) * stride + (x - left)) * 4U;
+                    std::memcpy(rgba.data() + dst, tile + src, n);
+                }
+            }
         }
     }
     return rgba;
@@ -1029,21 +1092,23 @@ bool Bitmap::blt(std::int32_t x,
 
     if (!ensure_mutable()) return false;
 
-    const std::int32_t copy_sx = sc.x + (dc.x - adj_dx);
-    const std::int32_t copy_sy = sc.y + (dc.y - adj_dy);
-
+    std::int32_t copy_sx = sc.x + (dc.x - adj_dx);
+    std::int32_t copy_sy = sc.y + (dc.y - adj_dy);
+    std::int32_t pitch = src.width_;
     std::vector<std::uint8_t> src_temp;
     const std::uint8_t* src_buf = src.pixels_.data();
     if (src.static_packed_ || this == &src) {
-        src_temp = src.decode_all_to_rgba();
+        src_temp = src.decode_region(Rect(copy_sx, copy_sy, dc.width, dc.height));
         if (src_temp.empty()) return false;
         src_buf = src_temp.data();
+        pitch = dc.width;
+        copy_sx = copy_sy = 0;
     }
 
     const std::uint8_t op = static_cast<std::uint8_t>(std::clamp<std::int32_t>(opacity, 0, 255));
     for (std::int32_t row = 0; row < dc.height; ++row) {
         const std::uint8_t* srow =
-            src_buf + (static_cast<std::size_t>(copy_sy + row) * src.width_ + copy_sx) * 4U;
+            src_buf + (static_cast<std::size_t>(copy_sy + row) * pitch + copy_sx) * 4U;
         std::uint8_t* drow =
             pixels_.data() + (static_cast<std::size_t>(dc.y + row) * width_ + dc.x) * 4U;
         for (std::int32_t col = 0; col < dc.width; ++col) {
@@ -1070,29 +1135,40 @@ bool Bitmap::stretch_blt(const Rect& dest_rect,
 
     if (!ensure_mutable()) return false;
 
+    const double scale_x = static_cast<double>(src_rect.width) / dest_rect.width;
+    const double scale_y = static_cast<double>(src_rect.height) / dest_rect.height;
+    const auto sample_x = [&](std::int32_t dx) {
+        return std::clamp(
+            static_cast<std::int32_t>(std::floor(src_rect.x + (dx - dest_rect.x + 0.5) * scale_x)),
+            sc.x, sc.x + sc.width - 1);
+    };
+    const auto sample_y = [&](std::int32_t dy) {
+        return std::clamp(
+            static_cast<std::int32_t>(std::floor(src_rect.y + (dy - dest_rect.y + 0.5) * scale_y)),
+            sc.y, sc.y + sc.height - 1);
+    };
+    Rect window = src.rect();
     std::vector<std::uint8_t> src_temp;
     const std::uint8_t* src_buf = src.pixels_.data();
     if (src.static_packed_ || this == &src) {
-        src_temp = src.decode_all_to_rgba();
+        // Nearest-neighbor sampling is monotone. Compute the bounds after
+        // clipping without changing the original transform or rounding.
+        const auto x0 = sample_x(dc.x);
+        const auto y0 = sample_y(dc.y);
+        window = Rect(x0, y0, sample_x(dc.x + dc.width - 1) - x0 + 1,
+                      sample_y(dc.y + dc.height - 1) - y0 + 1);
+        src_temp = src.decode_region(window);
         if (src_temp.empty()) return false;
         src_buf = src_temp.data();
     }
 
     const std::uint8_t op = static_cast<std::uint8_t>(std::clamp<std::int32_t>(opacity, 0, 255));
-    const double scale_x = static_cast<double>(src_rect.width) / dest_rect.width;
-    const double scale_y = static_cast<double>(src_rect.height) / dest_rect.height;
-
     for (std::int32_t dy = dc.y; dy < dc.y + dc.height; ++dy) {
-        const std::int32_t sy = std::clamp(
-            static_cast<std::int32_t>(std::floor(src_rect.y + (dy - dest_rect.y + 0.5) * scale_y)),
-            sc.y, sc.y + sc.height - 1);
+        const auto sy = static_cast<std::size_t>(sample_y(dy) - window.y);
         std::uint8_t* drow = pixels_.data() + static_cast<std::size_t>(dy) * width_ * 4U;
-        const std::uint8_t* srow = src_buf + static_cast<std::size_t>(sy) * src.width_ * 4U;
+        const std::uint8_t* srow = src_buf + sy * window.width * 4U;
         for (std::int32_t dx = dc.x; dx < dc.x + dc.width; ++dx) {
-            const std::int32_t sx = std::clamp(
-                static_cast<std::int32_t>(std::floor(src_rect.x + (dx - dest_rect.x + 0.5) * scale_x)),
-                sc.x, sc.x + sc.width - 1);
-            const std::size_t soff = static_cast<std::size_t>(sx) * 4U;
+            const std::size_t soff = static_cast<std::size_t>(sample_x(dx) - window.x) * 4U;
             const std::size_t doff = static_cast<std::size_t>(dx) * 4U;
             const std::uint8_t sa = static_cast<std::uint8_t>((srow[soff + 3] * op + 127) / 255);
             alpha_over(drow + doff, srow[soff], srow[soff + 1], srow[soff + 2], sa);
@@ -1187,12 +1263,8 @@ Color Bitmap::get_pixel(std::int32_t x, std::int32_t y) const {
                 // All PICA formats consist of independently decodable 8x8 tiles.
                 const std::uint32_t px = static_cast<std::uint32_t>(x) - page.src_x;
                 const std::uint32_t py = static_cast<std::uint32_t>(y) - page.src_y;
-                const std::size_t tile = (py / 8U) * (page.pot_w / 8U) + px / 8U;
-                const auto tile_size = pica::calc_texture_bytes(8, 8, page.format);
                 std::uint8_t rgba[8 * 8 * 4];
-                if (tile >= page.payload_bytes / tile_size ||
-                    !pica::unswizzle_pica_to_rgba(bytes + tile * tile_size, tile_size, 8, 8,
-                                                  8, 8, page.format, rgba)) {
+                if (!decode_packed_tile(page, bytes, px, py, rgba)) {
                     return Color(0, 0, 0, 0);
                 }
                 const auto off = ((py % 8U) * 8U + px % 8U) * 4U;

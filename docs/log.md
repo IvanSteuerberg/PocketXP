@@ -1,7 +1,7 @@
 # PocketXP Documentation Update Log
 
 ## 2027-01-02
-* Updated the [implementation handoff](roadmap/status.md) with the New 3DS allocation failure, bounded reads of compressed texture pages and the pending 450-frame check.
+* Updated the [implementation handoff](roadmap/status.md) with the New 3DS allocation failure, bounded reads of compressed texture pages, clipped bitmap copies and the pending 450-frame check.
 
 ## 2027-01-01
 * **Creation**: Added [Implementation Status and Agent Handoff](roadmap/status.md) recording verified M0–M5 builds, Azahar New 3DS CRuby 3.1.6 metrics, and next tasks.

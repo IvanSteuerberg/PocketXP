@@ -20,6 +20,8 @@ The previous emulator run reached frame 90, then terminated during a packed text
 
 The candidate uses 2 MiB of stack and a 16 MiB linear heap. For packed textures of at least 256 KiB, the bitmap retains descriptors and reloads from the mounted archive. A single-page texture uploads from the initial scratch buffer. CPU reads, copy-on-write and evicted GPU handles can reload the payload. On 3DS, CPU reads first try the live texture's linear memory. For compressed grids the metadata scan validates the full block using a 64 KiB history window and an 8 KiB input buffer. Loading one page then replays the compressed prefix through that page. This bounds scratch space but repeated cache misses on later pages may still be costly.
 
+Blits from a packed bitmap now snapshot the clipped source bounds before writing. A partial page only converts the overlapping 8x8 tiles to RGBA. A large downscale can still span most of the source, and mutating a packed bitmap still needs the full RGBA image. Check clipped copies, page seams and self-overlap in the host graphics suite.
+
 Before integration, rebuild the host and run CTest, then build both 3DS configurations. Use the full Ruby-enabled binary for the 450-frame autorun. Check for `POCKETXP_3DS_LIVE_DONE ok=1 frames=450`, inspect the captured frame for missing textures, and compare heap, linear memory and eviction counts at frames 90, 120 and 420. The candidate has not yet passed this gate.
 
 # Current Milestone Status
