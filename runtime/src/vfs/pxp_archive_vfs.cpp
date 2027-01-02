@@ -51,7 +51,7 @@ using detail::read_at;
 
 // Release the file lock between refills so the audio thread can also seek.
 struct BufferedInput {
-    static constexpr std::size_t kChunk = 8192;
+    static constexpr std::size_t kChunk = 16384;
     std::FILE* file;
     std::mutex& mutex;
     std::uint64_t offset;
@@ -631,6 +631,184 @@ VfsError PxpArchiveVfs::read_tex_pica_page(const std::string& path, const TexPic
                        [&](auto& reader) {
         return reader.read_at(static_cast<std::size_t>(page.payload_offset), dst, page.byte_size);
     });
+}
+
+VfsError PxpArchiveVfs::read_tex_pica_pages(const std::string& path,
+                                            const TexPicaPageRequest* requests,
+                                            std::size_t request_count) const {
+    if (request_count == 0) {
+        return VfsError::Ok;
+    }
+    if (!requests) {
+        return VfsError::Unsupported;
+    }
+    const Record* rec = nullptr;
+    const auto err = resolve(path, rec);
+    if (err != VfsError::Ok || !rec) return err == VfsError::Ok ? VfsError::NotFound : err;
+    if (rec->asset_type != static_cast<std::uint8_t>(VfsAssetType::TexPica)) {
+        return VfsError::Unsupported;
+    }
+
+    std::vector<std::size_t> order(request_count);
+    for (std::size_t i = 0; i < request_count; ++i) {
+        order[i] = i;
+        const auto& req = requests[i];
+        if (!req.page || !req.dst || !req.page->byte_size || req.page->byte_size > req.capacity) {
+            return VfsError::Unsupported;
+        }
+        if (req.page->payload_offset > rec->uncompressed_size ||
+            req.page->byte_size > rec->uncompressed_size - req.page->payload_offset) {
+            return VfsError::CorruptArchive;
+        }
+    }
+
+    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        return requests[a].page->payload_offset < requests[b].page->payload_offset;
+    });
+
+    if (rec->compression == static_cast<std::uint8_t>(VfsCompression::None)) {
+        for (std::size_t idx : order) {
+            const auto& req = requests[idx];
+            std::lock_guard<std::mutex> lock(io_mutex_);
+            if (!read_at(file_, rec->data_offset + req.page->payload_offset,
+                         req.dst, req.page->byte_size)) {
+                return VfsError::IoError;
+            }
+        }
+        return VfsError::Ok;
+    }
+
+    // Verify requests do not overlap (required by strictly monotonic WindowReader).
+    for (std::size_t k = 1; k < order.size(); ++k) {
+        const auto& prev = *requests[order[k - 1]].page;
+        const auto& cur = *requests[order[k]].page;
+        if (prev.payload_offset == cur.payload_offset && prev.byte_size == cur.byte_size) {
+            continue;
+        }
+        if (prev.payload_offset + prev.byte_size > cur.payload_offset) {
+            return VfsError::Unsupported;
+        }
+    }
+
+    return with_window(file_, io_mutex_, rec->data_offset, rec->stored_size, rec->uncompressed_size,
+                       [&](auto& reader) {
+        for (std::size_t k = 0; k < order.size(); ++k) {
+            const auto& req = requests[order[k]];
+            if (k > 0) {
+                const auto& prev_req = requests[order[k - 1]];
+                if (prev_req.page->payload_offset == req.page->payload_offset &&
+                    prev_req.page->byte_size == req.page->byte_size) {
+                    std::memcpy(req.dst, prev_req.dst, req.page->byte_size);
+                    continue;
+                }
+            }
+            if (!reader.read_at(static_cast<std::size_t>(req.page->payload_offset),
+                                req.dst, req.page->byte_size)) {
+                return false;
+            }
+        }
+        return true;
+    });
+}
+
+VfsError PxpArchiveVfs::visit_tex_pica_pages(
+    const std::string& path,
+    const TexPicaPage* const* pages,
+    std::size_t page_count,
+    const std::function<bool(std::size_t request_index,
+                             const std::uint8_t* data,
+                             std::size_t size)>& visitor) const {
+    if (page_count == 0) {
+        return VfsError::Ok;
+    }
+    if (!pages || !visitor) {
+        return VfsError::Unsupported;
+    }
+    const Record* rec = nullptr;
+    const auto err = resolve(path, rec);
+    if (err != VfsError::Ok || !rec) return err == VfsError::Ok ? VfsError::NotFound : err;
+    if (rec->asset_type != static_cast<std::uint8_t>(VfsAssetType::TexPica)) {
+        return VfsError::Unsupported;
+    }
+
+    std::vector<std::size_t> order(page_count);
+    std::size_t max_page_bytes = 0;
+    for (std::size_t i = 0; i < page_count; ++i) {
+        order[i] = i;
+        const TexPicaPage* p = pages[i];
+        if (!p || !p->byte_size) {
+            return VfsError::Unsupported;
+        }
+        if (p->payload_offset > rec->uncompressed_size ||
+            p->byte_size > rec->uncompressed_size - p->payload_offset) {
+            return VfsError::CorruptArchive;
+        }
+        if (p->byte_size > max_page_bytes) {
+            max_page_bytes = p->byte_size;
+        }
+    }
+
+    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        return pages[a]->payload_offset < pages[b]->payload_offset;
+    });
+
+    std::unique_ptr<std::uint8_t[]> scratch(new (std::nothrow) std::uint8_t[max_page_bytes]);
+    if (!scratch) {
+        return VfsError::IoError;
+    }
+
+    if (rec->compression == static_cast<std::uint8_t>(VfsCompression::None)) {
+        for (std::size_t idx : order) {
+            const TexPicaPage* p = pages[idx];
+            {
+                std::lock_guard<std::mutex> lock(io_mutex_);
+                if (!read_at(file_, rec->data_offset + p->payload_offset,
+                             scratch.get(), p->byte_size)) {
+                    return VfsError::IoError;
+                }
+            }
+            if (!visitor(idx, scratch.get(), p->byte_size)) {
+                return VfsError::IoError;
+            }
+        }
+        return VfsError::Ok;
+    }
+
+    for (std::size_t k = 1; k < order.size(); ++k) {
+        const TexPicaPage* prev = pages[order[k - 1]];
+        const TexPicaPage* cur = pages[order[k]];
+        if (prev->payload_offset == cur->payload_offset && prev->byte_size == cur->byte_size) {
+            continue;
+        }
+        if (prev->payload_offset + prev->byte_size > cur->payload_offset) {
+            return VfsError::Unsupported;
+        }
+    }
+
+    bool visitor_aborted = false;
+    const VfsError res = with_window(
+        file_, io_mutex_, rec->data_offset, rec->stored_size, rec->uncompressed_size,
+        [&](auto& reader) {
+            for (std::size_t k = 0; k < order.size(); ++k) {
+                const std::size_t idx = order[k];
+                const TexPicaPage* p = pages[idx];
+                const bool same_as_prev =
+                    k > 0 &&
+                    pages[order[k - 1]]->payload_offset == p->payload_offset &&
+                    pages[order[k - 1]]->byte_size == p->byte_size;
+                if (!same_as_prev &&
+                    !reader.read_at(static_cast<std::size_t>(p->payload_offset),
+                                    scratch.get(), p->byte_size)) {
+                    return false;
+                }
+                if (!visitor(idx, scratch.get(), p->byte_size)) {
+                    visitor_aborted = true;
+                    return false;
+                }
+            }
+            return true;
+        });
+    return visitor_aborted ? VfsError::IoError : res;
 }
 
 VfsError PxpArchiveVfs::read_aud_adpcm_meta(const std::string& path, AudAdpcmMeta& out) const {

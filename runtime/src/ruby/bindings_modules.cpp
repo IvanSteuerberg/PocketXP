@@ -193,16 +193,25 @@ VALUE gfx_transition(int argc, VALUE* argv, VALUE) {
     sync_screen_size_from_ruby(*eng);
     std::uint32_t duration = 8;
     std::string filename;
+    rgss::Bitmap* direct_mask = nullptr;
     std::uint32_t vague = 40;
     if (argc >= 1 && !NIL_P(argv[0])) duration = static_cast<std::uint32_t>(std::max<std::int32_t>(0, rb_to_i32(argv[0])));
-    if (argc >= 2 && !NIL_P(argv[1])) filename = rb_value_to_utf8_string(argv[1]);
-    if (argc >= 3 && !NIL_P(argv[2])) vague = static_cast<std::uint32_t>(std::max<std::int32_t>(1, rb_to_i32(argv[2])));
+    if (argc >= 2 && !NIL_P(argv[1])) {
+        if (rb_obj_is_kind_of(argv[1], classes().cBitmap)) {
+            direct_mask = check_bitmap_not_disposed(argv[1]);
+        } else {
+            filename = rb_value_to_utf8_string(argv[1]);
+        }
+    }
+    if (argc >= 3 && !NIL_P(argv[2])) vague = static_cast<std::uint32_t>(std::clamp<std::int32_t>(rb_to_i32(argv[2]), 1, 255));
 
     g_transition_mask.reset();
-    if (!filename.empty()) {
+    rgss::Bitmap* active_mask = direct_mask;
+    if (!active_mask && !filename.empty()) {
         g_transition_mask = eng->resolve_bitmap(filename);
+        active_mask = g_transition_mask.get();
     }
-    eng->graphics_context().transition(duration, g_transition_mask.get(), vague);
+    eng->graphics_context().transition(duration, active_mask, vague);
     for (std::uint32_t i = 0; i < duration; ++i) {
         if (!eng->advance_frame()) {
             g_transition_mask.reset();

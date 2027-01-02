@@ -54,12 +54,6 @@ inline std::array<float, 4> combine_tones(const std::array<float, 4>& a,
     };
 }
 
-inline std::int32_t pos_mod(std::int32_t a, std::int32_t b) noexcept {
-    if (b <= 0) return 0;
-    const std::int32_t m = a % b;
-    return m < 0 ? (m + b) : m;
-}
-
 inline float pos_mod_f(float a, float b) noexcept {
     if (b <= 0.0f) return 0.0f;
     const float m = std::fmod(a, b);
@@ -143,7 +137,7 @@ constexpr std::array<std::array<std::uint8_t, 4>, 48> kAutotileQuads = {{
     {st(0, 6), st(5, 0), st(0, 7), st(1, 7)},
     // 42..45: dead-end caps (T, R, B, L)
     {st(0, 2), st(5, 2), st(0, 3), st(5, 3)},
-    {st(2, 2), st(5, 2), st(2, 7), st(5, 7)},
+    {st(4, 2), st(5, 2), st(4, 7), st(5, 7)},
     {st(0, 6), st(5, 6), st(0, 7), st(5, 7)},
     {st(0, 2), st(1, 2), st(0, 7), st(1, 7)},
     // 46..47: isolated single tile
@@ -366,7 +360,8 @@ void Sprite::set_pattern_opacity(std::int32_t o) noexcept { pattern_opacity_ = c
 void Sprite::update() {
     flash_.step();
     if (wave_amp_ != 0.0f) {
-        wave_phase_ += wave_speed_ / 60.0f;
+        wave_phase_ = std::fmod(wave_phase_ + wave_speed_ / 60.0f, 360.0f);
+        if (wave_phase_ < 0.0f) wave_phase_ += 360.0f;
     }
 }
 
@@ -417,14 +412,20 @@ void Sprite::collect_draw_commands(GraphicsContext& ctx,
     if (wave_amp_ != 0.0f && wave_length_ > 0.0f) {
         const std::int32_t strip_h = std::max<std::int32_t>(2, src_rect_.height / 48);
         const float phase_rad = wave_phase_ * static_cast<float>(kPi / 180.0);
-        for (std::int32_t sy = 0; sy < src_rect_.height; sy += strip_h) {
-            const std::int32_t h = std::min(strip_h, src_rect_.height - sy);
+        std::int32_t sy = 0;
+        while (sy < src_rect_.height) {
+            std::int32_t h = std::min(strip_h, src_rect_.height - sy);
+            // Split cleanly at the bush_depth seam so bush opacity never bleeds above top_h.
+            if (bush > 0 && sy < top_h && sy + h > top_h) {
+                h = top_h - sy;
+            }
             const float mid_y = static_cast<float>(sy) + h * 0.5f;
             const float wave_dx =
                 wave_amp_ * std::sin(2.0f * static_cast<float>(kPi) * mid_y / wave_length_ + phase_rad);
             const std::uint8_t op = (sy >= top_h) ? bush_op : opacity_;
             emit_strip(Rect(src_rect_.x, src_rect_.y + sy, src_rect_.width, h),
                        static_cast<float>(sy), wave_dx, op);
+            sy += h;
         }
     } else if (bush > 0) {
         if (top_h > 0) {
@@ -553,24 +554,28 @@ void Plane::collect_draw_commands(GraphicsContext& ctx,
         zoom_x_ <= 0.0f || zoom_y_ <= 0.0f) {
         return;
     }
-    const float tile_w = bitmap_->width() * zoom_x_;
-    const float tile_h = bitmap_->height() * zoom_y_;
+    const float tile_w = static_cast<float>(bitmap_->width()) * zoom_x_;
+    const float tile_h = static_cast<float>(bitmap_->height()) * zoom_y_;
     if (tile_w <= 0.5f || tile_h <= 0.5f) return;
 
-    const std::int32_t period_x = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(tile_w)));
-    const std::int32_t period_y = std::max<std::int32_t>(1, static_cast<std::int32_t>(std::lround(tile_h)));
-    const std::int32_t start_x = clip_rect.x - pos_mod(ox_ + vp_ox, period_x);
-    const std::int32_t start_y = clip_rect.y - pos_mod(oy_ + vp_oy, period_y);
+    // Screen-space origin of tile (0,0) is (-(vp_ox + ox_), -(vp_oy + oy_)) since
+    // vp_ox already includes `-viewport.rect.x`. Align the first tile <= clip_rect.
+    const float start_x = static_cast<float>(clip_rect.x) -
+                          pos_mod_f(static_cast<float>(clip_rect.x + ox_ + vp_ox), tile_w);
+    const float start_y = static_cast<float>(clip_rect.y) -
+                          pos_mod_f(static_cast<float>(clip_rect.y + oy_ + vp_oy), tile_h);
+    const float clip_right = static_cast<float>(clip_rect.x + clip_rect.width);
+    const float clip_bottom = static_cast<float>(clip_rect.y + clip_rect.height);
 
     const std::array<float, 4> combined_color = combine_colors(color_to_norm(color_), vp_color);
     const std::array<float, 4> combined_tone = combine_tones(tone_to_norm(tone_), vp_tone);
     const Rect full_src = bitmap_->rect();
 
     auto& cmds = ctx.quad_scratch();
-    for (std::int32_t dy = start_y; dy < clip_rect.y + clip_rect.height; dy += period_y) {
-        for (std::int32_t dx = start_x; dx < clip_rect.x + clip_rect.width; dx += period_x) {
+    for (float dy = start_y; dy < clip_bottom; dy += tile_h) {
+        for (float dx = start_x; dx < clip_right; dx += tile_w) {
             cmds.clear();
-            bitmap_->emit_paged_quads(full_src, static_cast<float>(dx), static_cast<float>(dy),
+            bitmap_->emit_paged_quads(full_src, dx, dy,
                                       0.0f, 0.0f, zoom_x_, zoom_y_, 0.0f, false, opacity_,
                                       blend_type_, combined_color, combined_tone, z_, ctx.backend(),
                                       cmds);
@@ -598,7 +603,9 @@ void Tilemap::update() {
     ++anim_ticks_;
     if (anim_ticks_ >= 16U) {
         anim_ticks_ = 0;
-        autotile_frame_ = (autotile_frame_ + 1U) & 3U;
+        // LCM(1, 2, 3, 4) = 12 so 2-, 3-, and 4-frame autotile sheets all loop
+        // without double-frame stutter at wraparound.
+        autotile_frame_ = (autotile_frame_ + 1U) % 12U;
     }
     flash_frame_ = (flash_frame_ + 1U) & 31U;
 }
@@ -717,7 +724,6 @@ void Tilemap::collect_draw_commands(GraphicsContext& ctx,
         const std::uint32_t phase = flash_frame_ & 31U;
         const std::uint32_t dist = (phase <= 16U) ? (16U - phase) : (phase - 16U);
         const std::uint8_t flash_alpha = static_cast<std::uint8_t>(32U + (dist * 96U) / 16U);
-        const std::array<float, 4> zero_tone = {0.0f, 0.0f, 0.0f, 0.0f};
 
         const std::int32_t f_first_col =
             std::max<std::int32_t>(0, (total_ox + clip_rect.x) / kTileSize - 1);
@@ -745,9 +751,24 @@ void Tilemap::collect_draw_commands(GraphicsContext& ctx,
                     static_cast<std::uint16_t>(flash_data_->get(col, row, 0)) & 0x0FFFu;
                 if (fv == 0) continue;
 
-                const float r = static_cast<float>(((fv >> 8U) & 0xFU) * 17U) / 255.0f;
-                const float g = static_cast<float>(((fv >> 4U) & 0xFU) * 17U) / 255.0f;
-                const float b = static_cast<float>((fv & 0xFU) * 17U) / 255.0f;
+                float r = static_cast<float>(((fv >> 8U) & 0xFU) * 17U) / 255.0f;
+                float g = static_cast<float>(((fv >> 4U) & 0xFU) * 17U) / 255.0f;
+                float b = static_cast<float>((fv & 0xFU) * 17U) / 255.0f;
+                if (vp_tone[3] > 0.0f) {
+                    const float gray = 0.299f * r + 0.587f * g + 0.114f * b;
+                    r += (gray - r) * vp_tone[3];
+                    g += (gray - g) * vp_tone[3];
+                    b += (gray - b) * vp_tone[3];
+                }
+                r = std::clamp(r + vp_tone[0], 0.0f, 1.0f);
+                g = std::clamp(g + vp_tone[1], 0.0f, 1.0f);
+                b = std::clamp(b + vp_tone[2], 0.0f, 1.0f);
+                if (vp_color[3] > 0.0f) {
+                    const float ca = vp_color[3];
+                    r += (vp_color[0] - r) * ca;
+                    g += (vp_color[1] - g) * ca;
+                    b += (vp_color[2] - b) * ca;
+                }
 
                 RenderItem item;
                 // Ground tile Z-layer, pushed after tile layers 0..2 so stable_sort draws
@@ -770,7 +791,7 @@ void Tilemap::collect_draw_commands(GraphicsContext& ctx,
                 item.cmd.opacity = flash_alpha;
                 item.cmd.blend_type = pal::BlendType::Normal;
                 item.cmd.color = {r, g, b, 1.0f};
-                item.cmd.tone = zero_tone;
+                item.cmd.tone = {0.0f, 0.0f, 0.0f, 0.0f};
                 item.cmd.z = 0;
                 out.push_back(item);
             }
@@ -1167,18 +1188,22 @@ void GraphicsContext::freeze() {
 void GraphicsContext::transition(std::uint32_t duration,
                                  Bitmap* mask_bitmap,
                                  std::uint32_t vague) {
-    if (!frozen_) {
-        freeze();
-    }
     if (duration == 0) {
         frozen_ = false;
         transitioning_ = false;
         trans_mask_ = nullptr;
+        backend_.begin_frame();
+        render_scene();
+        backend_.end_frame();
+        backend_.present();
         return;
+    }
+    if (!frozen_) {
+        freeze();
     }
     trans_duration_ = duration;
     trans_elapsed_ = 0;
-    trans_vague_ = std::max<std::uint32_t>(1U, vague);
+    trans_vague_ = std::clamp<std::uint32_t>(vague, 1U, 255U);
     trans_mask_ = (mask_bitmap && !mask_bitmap->disposed()) ? mask_bitmap : nullptr;
     transitioning_ = true;
 }

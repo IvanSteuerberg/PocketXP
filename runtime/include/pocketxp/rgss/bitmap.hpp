@@ -110,6 +110,14 @@ public:
         std::size_t size = 0;
     };
     using PackedPageLoader = std::function<PackedPageData(std::size_t)>;
+    // Optional single-pass batch streamer for multi-page compressed TEX_PICA
+    // reloads (avoids O(N^2) LZ4 rescanning while keeping peak RAM to 1 page).
+    using PackedPageCallback =
+        std::function<bool(std::size_t page_index, const std::uint8_t* data, std::size_t size)>;
+    using PackedPageBatchVisitor =
+        std::function<bool(const std::size_t* page_indices,
+                           std::size_t count,
+                           const PackedPageCallback& on_page)>;
 
     // Creates a lazy static packed bitmap backed by PXP v1 TEX_PICA pre-swizzled pages.
     // Supports arbitrary 2D grids (e.g., 48k px wide strips or 24k px tall tilesets).
@@ -118,7 +126,8 @@ public:
         const std::vector<pal::TexPageDesc>& page_descs,
         std::vector<std::vector<std::uint8_t>> page_payloads,
         pal::IGraphicsBackend* backend = nullptr,
-        PackedPageLoader loader = nullptr);
+        PackedPageLoader loader = nullptr,
+        PackedPageBatchVisitor batch_visitor = nullptr);
 
     void attach_backend(pal::IGraphicsBackend* backend);
     void detach_backend() noexcept;
@@ -259,6 +268,7 @@ private:
     bool disposed_ = true;
     Font font_{};
     PackedPageLoader packed_page_loader_;
+    PackedPageBatchVisitor packed_page_batch_visitor_;
     std::vector<std::uint8_t> pixels_;  // Tightly packed RGBA8 (width_ * height_ * 4).
     std::vector<BitmapPage> pages_;
     pal::IGraphicsBackend* bound_backend_ = nullptr;

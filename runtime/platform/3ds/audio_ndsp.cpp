@@ -440,11 +440,18 @@ struct AudioNdsp::Impl {
 
     void start_stream_file(int idx, const std::string& path, const pal::AudioPlayParams& params) {
         stop_stream_slot(idx, false);
+        auto resume_bgm_if_me_failed = [&]() {
+            if (idx == 2 && streams[0].state.active && streams[0].state.ducked_by_me) {
+                streams[0].state.ducked_by_me = false;
+                apply_stream_pause_and_mix(0);
+            }
+        };
         StreamSlot& slot = streams[idx];
         const std::string ext = lower_extension(path);
 
         if (ext == ".wav") {
             if (!slot.wav.open_file(path)) {
+                resume_bgm_if_me_failed();
                 return;
             }
             if (params.loop_length > 0) {
@@ -465,6 +472,7 @@ struct AudioNdsp::Impl {
                                                              : NDSP_FORMAT_MONO_PCM16);
         } else if (ext == ".ogg") {
             if (!slot.ogg.open_file(path)) {
+                resume_bgm_if_me_failed();
                 return;
             }
             if (params.loop_length > 0) {
@@ -484,6 +492,7 @@ struct AudioNdsp::Impl {
                              (slot.ogg.info().channels == 2) ? NDSP_FORMAT_STEREO_PCM16
                                                              : NDSP_FORMAT_MONO_PCM16);
         } else {
+            resume_bgm_if_me_failed();
             return;
         }
 
@@ -514,6 +523,10 @@ struct AudioNdsp::Impl {
         stop_stream_slot(idx, false);
         StreamSlot& slot = streams[idx];
         if (!slot.adpcm.open_split(hdr, payload.data(), payload.size())) {
+            if (idx == 2 && streams[0].state.active && streams[0].state.ducked_by_me) {
+                streams[0].state.ducked_by_me = false;
+                apply_stream_pause_and_mix(0);
+            }
             return;
         }
         if (params.loop_length > 0) {

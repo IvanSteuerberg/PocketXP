@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace pocketxp::vfs::lz4 {
 
@@ -15,13 +16,13 @@ inline constexpr std::size_t kWindowSize = 1u << 16;
 template<class Source>
 class WindowReader {
 public:
-    constexpr WindowReader(Source& source, std::size_t stored_size, std::size_t decoded_size,
-                           std::uint8_t* window) noexcept
+    WindowReader(Source& source, std::size_t stored_size, std::size_t decoded_size,
+                 std::uint8_t* window) noexcept
         : source_(source), stored_left_(stored_size), decoded_size_(decoded_size), window_(window) {}
 
     // Read a non-decreasing sequence of ranges. Omitted bytes still enter
     // the history, including matches that overlap a requested boundary.
-    constexpr bool read_at(std::size_t offset, std::uint8_t* dst, std::size_t size) {
+    bool read_at(std::size_t offset, std::uint8_t* dst, std::size_t size) {
         if (!window_ || offset < pos_ || offset > decoded_size_ ||
             size > decoded_size_ - offset || (size && !dst)) {
             return false;
@@ -30,7 +31,7 @@ public:
     }
 
     // Metadata checks must validate the entire block, including the last page.
-    constexpr bool finish() {
+    bool finish() {
         if (!window_ || !advance(nullptr, decoded_size_ - pos_) || run_left_) return false;
         if (!stored_left_) return true;
         // A final empty literal run can follow a match (including an empty block).
@@ -39,13 +40,13 @@ public:
     }
 
 private:
-    constexpr bool take(std::uint8_t* dst, std::size_t n) {
+    bool take(std::uint8_t* dst, std::size_t n) {
         if (n > stored_left_ || !source_.read(dst, n)) return false;
         stored_left_ -= n;
         return true;
     }
 
-    constexpr bool length(std::size_t nibble, std::size_t base) {
+    bool length(std::size_t nibble, std::size_t base) {
         const auto limit = decoded_size_ - pos_;
         run_left_ = base + nibble;
         if (run_left_ > limit) return false;
@@ -59,7 +60,7 @@ private:
         return true;
     }
 
-    constexpr bool next_run() {
+    bool next_run() {
         if (need_offset_) {
             std::uint8_t pair[2]{};
             if (!take(pair, 2)) return false;
@@ -73,26 +74,36 @@ private:
         return length(token_ >> 4, 0) && run_left_ <= stored_left_;
     }
 
-    constexpr bool advance(std::uint8_t* dst, std::size_t remaining) {
+    bool advance(std::uint8_t* dst, std::size_t remaining) {
         constexpr std::size_t mask = kWindowSize - 1;
         while (remaining) {
             if (!run_left_) {
                 if (!next_run()) return false;
                 continue;
             }
-            const auto start = pos_ & mask;
-            auto n = remaining < run_left_ ? remaining : run_left_;
+            const std::size_t start = pos_ & mask;
+            std::size_t n = remaining < run_left_ ? remaining : run_left_;
             if (n > kWindowSize - start) n = kWindowSize - start;
             if (distance_) {
-                // Forward copies intentionally allow overlap even across a wrap.
-                for (std::size_t i = 0; i < n; ++i) {
-                    window_[start + i] = window_[(pos_ - distance_ + i) & mask];
+                const std::size_t src_start = (pos_ - distance_) & mask;
+                if (distance_ == 1) {
+                    // Common RLE pattern (solid tiles / transparent padding).
+                    std::memset(window_ + start, window_[src_start], n);
+                } else if (src_start + n <= kWindowSize &&
+                           (src_start + n <= start || start + n <= src_start)) {
+                    // Strictly disjoint, non-wrapping range inside the ring buffer.
+                    std::memcpy(window_ + start, window_ + src_start, n);
+                } else {
+                    // Forward copies intentionally allow overlap or ring-buffer wrap.
+                    for (std::size_t i = 0; i < n; ++i) {
+                        window_[start + i] = window_[(src_start + i) & mask];
+                    }
                 }
             } else if (!take(window_ + start, n)) {
                 return false;
             }
             if (dst) {
-                for (std::size_t i = 0; i < n; ++i) dst[i] = window_[start + i];
+                std::memcpy(dst, window_ + start, n);
                 dst += n;
             }
             pos_ += n;

@@ -516,6 +516,7 @@ Bitmap::Bitmap(Bitmap&& other) noexcept
       disposed_(other.disposed_),
       font_(std::move(other.font_)),
       packed_page_loader_(std::move(other.packed_page_loader_)),
+      packed_page_batch_visitor_(std::move(other.packed_page_batch_visitor_)),
       pixels_(std::move(other.pixels_)),
       pages_(std::move(other.pages_)),
       bound_backend_(other.bound_backend_) {
@@ -525,6 +526,7 @@ Bitmap::Bitmap(Bitmap&& other) noexcept
     other.page_rows_ = 0;
     other.disposed_ = true;
     other.packed_page_loader_ = nullptr;
+    other.packed_page_batch_visitor_ = nullptr;
     other.bound_backend_ = nullptr;
 }
 
@@ -541,6 +543,7 @@ Bitmap& Bitmap::operator=(Bitmap&& other) noexcept {
         disposed_ = other.disposed_;
         font_ = std::move(other.font_);
         packed_page_loader_ = std::move(other.packed_page_loader_);
+        packed_page_batch_visitor_ = std::move(other.packed_page_batch_visitor_);
         pixels_ = std::move(other.pixels_);
         pages_ = std::move(other.pages_);
         bound_backend_ = other.bound_backend_;
@@ -550,6 +553,7 @@ Bitmap& Bitmap::operator=(Bitmap&& other) noexcept {
         other.page_rows_ = 0;
         other.disposed_ = true;
         other.packed_page_loader_ = nullptr;
+        other.packed_page_batch_visitor_ = nullptr;
         other.bound_backend_ = nullptr;
     }
     return *this;
@@ -664,7 +668,8 @@ std::unique_ptr<Bitmap> Bitmap::from_tex_pica(
     const std::vector<pal::TexPageDesc>& page_descs,
     std::vector<std::vector<std::uint8_t>> page_payloads,
     pal::IGraphicsBackend* backend,
-    PackedPageLoader loader) {
+    PackedPageLoader loader,
+    PackedPageBatchVisitor batch_visitor) {
     const std::size_t expected =
         static_cast<std::size_t>(header.page_cols) * static_cast<std::size_t>(header.page_rows);
     if (header.orig_width == 0 || header.orig_height == 0 || header.page_cols == 0 ||
@@ -686,6 +691,7 @@ std::unique_ptr<Bitmap> Bitmap::from_tex_pica(
     bmp->disposed_ = false;
     bmp->bound_backend_ = backend;
     bmp->packed_page_loader_ = std::move(loader);
+    bmp->packed_page_batch_visitor_ = std::move(batch_visitor);
     bmp->pages_.reserve(expected);
 
     for (std::uint16_t r = 0; r < header.page_rows; ++r) {
@@ -734,6 +740,7 @@ void Bitmap::detach_backend() noexcept {
     release_gpu_textures();
     bound_backend_ = nullptr;
     packed_page_loader_ = nullptr;
+    packed_page_batch_visitor_ = nullptr;
 }
 
 void Bitmap::release_gpu_textures() noexcept {
@@ -750,6 +757,7 @@ void Bitmap::release_gpu_textures() noexcept {
 void Bitmap::dispose() noexcept {
     release_gpu_textures();
     packed_page_loader_ = {};
+    packed_page_batch_visitor_ = {};
     pixels_.clear();
     pixels_.shrink_to_fit();
     pages_.clear();
@@ -811,27 +819,20 @@ std::vector<std::uint8_t> Bitmap::decode_region(const Rect& region) const {
     const auto top = static_cast<std::uint32_t>(region.y);
     const auto right = static_cast<std::uint32_t>(region.x + region.width);
     const auto bottom = static_cast<std::uint32_t>(region.y + region.height);
-    for (std::size_t i = 0; i < pages_.size(); ++i) {
-        const auto& page = pages_[i];
+
+    auto decode_one_page = [&](std::size_t idx, const std::uint8_t* bytes) -> bool {
+        const auto& page = pages_[idx];
         const auto end_x = page.src_x + page.logical_w;
         const auto end_y = page.src_y + page.logical_h;
-        if (end_x > static_cast<std::uint32_t>(width_) ||
-            end_y > static_cast<std::uint32_t>(height_)) return {};
-        if (end_x <= left || page.src_x >= right || end_y <= top || page.src_y >= bottom) continue;
-
-        PackedPageData scratch;
-        const auto* bytes = packed_page_bytes(i, scratch);
-        if (!bytes) return {};
         const auto x0 = std::max(left, page.src_x);
         const auto y0 = std::max(top, page.src_y);
         const auto x1 = std::min(right, end_x);
         const auto y1 = std::min(bottom, end_y);
         if (x0 == page.src_x && y0 == page.src_y && x1 == end_x && y1 == end_y) {
             const auto offset = ((y0 - top) * stride + (x0 - left)) * 4U;
-            if (!pica::unswizzle_pica_to_rgba(bytes, page.payload_bytes, page.pot_w, page.pot_h,
-                                               page.logical_w, page.logical_h, page.format,
-                                               rgba.data() + offset, region.width)) return {};
-            continue;
+            return pica::unswizzle_pica_to_rgba(bytes, page.payload_bytes, page.pot_w, page.pot_h,
+                                                page.logical_w, page.logical_h, page.format,
+                                                rgba.data() + offset, region.width);
         }
 
         // Decode one 8x8 tile at a time at the edges of the requested region.
@@ -841,7 +842,7 @@ std::vector<std::uint8_t> Bitmap::decode_region(const Rect& region) const {
         for (auto ty = first_y; ty < y1; ty += 8U) {
             for (auto tx = first_x; tx < x1; tx += 8U) {
                 if (!decode_packed_tile(page, bytes, tx - page.src_x, ty - page.src_y, tile)) {
-                    return {};
+                    return false;
                 }
                 const auto x = std::max(x0, tx);
                 const auto n = (std::min(x1, tx + 8U) - x) * 4U;
@@ -852,6 +853,52 @@ std::vector<std::uint8_t> Bitmap::decode_region(const Rect& region) const {
                 }
             }
         }
+        return true;
+    };
+
+    std::vector<std::size_t> cold_pages;
+    for (std::size_t i = 0; i < pages_.size(); ++i) {
+        const auto& page = pages_[i];
+        const auto end_x = page.src_x + page.logical_w;
+        const auto end_y = page.src_y + page.logical_h;
+        if (end_x > static_cast<std::uint32_t>(width_) ||
+            end_y > static_cast<std::uint32_t>(height_)) return {};
+        if (end_x <= left || page.src_x >= right || end_y <= top || page.src_y >= bottom) continue;
+
+        const std::uint8_t* resident = nullptr;
+        if (!page.raw_bytes.empty()) {
+            resident = page.raw_bytes.data();
+        } else if (page.handle && bound_backend_) {
+            resident = bound_backend_->packed_texture_data(page.handle, page.payload_bytes);
+        }
+        if (resident) {
+            if (!decode_one_page(i, resident)) return {};
+        } else if (packed_page_batch_visitor_) {
+            cold_pages.push_back(i);
+        } else {
+            PackedPageData scratch;
+            const auto* bytes = packed_page_bytes(i, scratch);
+            if (!bytes || !decode_one_page(i, bytes)) return {};
+        }
+    }
+
+    if (cold_pages.size() == 1) {
+        PackedPageData scratch;
+        const auto* bytes = packed_page_bytes(cold_pages[0], scratch);
+        if (!bytes || !decode_one_page(cold_pages[0], bytes)) return {};
+    } else if (cold_pages.size() > 1) {
+        std::size_t visited = 0;
+        const bool ok = packed_page_batch_visitor_(
+            cold_pages.data(), cold_pages.size(),
+            [&](std::size_t page_index, const std::uint8_t* data, std::size_t size) -> bool {
+                if (!data || page_index >= pages_.size() ||
+                    size != pages_[page_index].payload_bytes) {
+                    return false;
+                }
+                ++visited;
+                return decode_one_page(page_index, data);
+            });
+        if (!ok || visited != cold_pages.size()) return {};
     }
     return rgba;
 }
@@ -867,6 +914,7 @@ bool Bitmap::ensure_mutable() {
     std::vector<std::uint8_t> decoded = decode_all_to_rgba();
     if (decoded.empty()) return false;
     packed_page_loader_ = {};
+    packed_page_batch_visitor_ = {};
     release_gpu_textures();
     pixels_ = std::move(decoded);
     static_packed_ = false;
@@ -997,6 +1045,55 @@ bool Bitmap::upload_page(BitmapPage& page, pal::IGraphicsBackend& backend) {
 
 void Bitmap::sync_to_backend(pal::IGraphicsBackend& backend, const Rect* region) {
     if (disposed_) return;
+    if (bound_backend_ != &backend) {
+        attach_backend(&backend);
+    }
+
+    if (static_packed_ && packed_page_batch_visitor_) {
+        std::vector<std::size_t> missing_pages;
+        for (std::size_t i = 0; i < pages_.size(); ++i) {
+            auto& page = pages_[i];
+            if (region) {
+                const std::int32_t px0 = static_cast<std::int32_t>(page.src_x);
+                const std::int32_t py0 = static_cast<std::int32_t>(page.src_y);
+                const bool overlaps =
+                    region->x < px0 + page.logical_w && region->x + region->width > px0 &&
+                    region->y < py0 + page.logical_h && region->y + region->height > py0;
+                if (!overlaps) continue;
+            }
+            if (page.handle && !backend.texture_alive(page.handle)) {
+                page.handle = {};
+            }
+            if (!page.handle && page.raw_bytes.empty()) {
+                missing_pages.push_back(i);
+            } else {
+                upload_page(page, backend);
+            }
+        }
+        if (missing_pages.size() == 1) {
+            upload_page(pages_[missing_pages[0]], backend);
+        } else if (missing_pages.size() > 1) {
+            packed_page_batch_visitor_(
+                missing_pages.data(), missing_pages.size(),
+                [&](std::size_t page_index, const std::uint8_t* data, std::size_t size) -> bool {
+                    if (!data || page_index >= pages_.size()) return false;
+                    auto& page = pages_[page_index];
+                    if (size != page.payload_bytes) return false;
+                    pal::BitmapDesc desc;
+                    desc.width = page.logical_w;
+                    desc.height = page.logical_h;
+                    desc.format = page.format;
+                    desc.pre_swizzled = true;
+                    desc.mutable_cpu = false;
+                    page.handle = backend.create_texture(desc, data, page.payload_bytes);
+                    page.dirty = false;
+                    page.dirty_rect.empty();
+                    return page.handle.valid();
+                });
+        }
+        return;
+    }
+
     for (auto& page : pages_) {
         if (region) {
             const std::int32_t px0 = static_cast<std::int32_t>(page.src_x);

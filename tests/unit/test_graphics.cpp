@@ -18,6 +18,7 @@
 #include "pocketxp/rgss/bitmap.hpp"
 #include "pocketxp/rgss/pica_swizzle.hpp"
 #include "pocketxp/rgss/scene.hpp"
+#include "pocketxp/rgss/transition_tev.hpp"
 
 using namespace pocketxp;
 using namespace pocketxp::rgss;
@@ -1402,6 +1403,285 @@ void test_turbo_mode_frame_skip() {
     tm.dispose();
 }
 
+void test_rgss1_wave_plane_viewport_transition_and_batch() {
+    platform::host::GraphicsHeadlessBackend backend;
+    CHECK(backend.init(160, 128));
+    backend.set_clear_color(0, 0, 0, 255);
+    GraphicsContext gfx(backend, 160, 128);
+
+    // 1. Sprite#wave_* horizontal sine displacement, phase wrap, negative amp, and bush split.
+    {
+        Bitmap bar(16, 32, &backend);
+        bar.fill_rect(0, 0, 16, 32, Color(240, 80, 40, 255));
+        Sprite w(&gfx);
+        w.set_bitmap(&bar);
+        w.set_x(50);
+        w.set_y(16);
+        w.set_wave_amp(12.0f);
+        w.set_wave_length(32.0f);   // 1 full sine wave across 32px height
+        w.set_wave_speed(360.0f);   // 6 deg/frame
+        w.set_wave_phase(0.0f);
+        w.set_bush_depth(5);        // top_h = 27 (non-even split to test exact seam)
+        w.set_bush_opacity(128);
+
+        backend.begin_frame();
+        gfx.render_scene();
+        backend.end_frame();
+        auto s0 = gfx.snap_to_bitmap();
+        // At sy=8 (quarter wavelength -> sin(pi/2)=+1): bar shifted right by +12px -> [62..78).
+        CHECK(s0->get_pixel(70, 16 + 8).red() > 220);
+        CHECK(s0->get_pixel(52, 16 + 8).red() < 20);
+        // At sy=24 (three-quarter wavelength -> sin(3pi/2)=-1): shifted left by -12px -> [38..54).
+        CHECK(s0->get_pixel(44, 16 + 24).red() > 220);
+        CHECK(s0->get_pixel(64, 16 + 24).red() < 20);
+        // Exact bush_depth=5 seam: sy=26 (above seam) is full brightness, sy=28 (in bush) is dimmed!
+        CHECK(s0->get_pixel(46, 16 + 26).red() > 210);
+        CHECK(s0->get_pixel(50, 16 + 28).red() > 80 && s0->get_pixel(50, 16 + 28).red() < 150);
+
+        // Phase advances and wraps cleanly mod 360 across 70 updates.
+        for (int i = 0; i < 70; ++i) {
+            gfx.update();
+        }
+        CHECK(w.wave_phase() >= 0.0f && w.wave_phase() < 360.0f);
+        // 70 * 6 = 420 -> wraps to 60 deg.
+        CHECK(std::fabs(w.wave_phase() - 60.0f) < 0.05f);
+        w.dispose();
+    }
+
+    // 2. Plane scroll wrapping: non-zero-origin Viewport + vp.ox/oy + fractional zoom + negative ox.
+    {
+        Bitmap p_tex(10, 10, &backend);
+        p_tex.fill_rect(0, 0, 5, 10, Color(255, 0, 0, 255));    // left 5px red
+        p_tex.fill_rect(5, 0, 5, 10, Color(0, 0, 255, 255));    // right 5px blue
+
+        // Viewport placed at (37, 23) — NOT a multiple of tile period 10!
+        Viewport vp(&gfx, 37, 23, 50, 30);
+        vp.set_ox(0);
+        vp.set_oy(0);
+        Plane pl(&gfx, &vp);
+        pl.set_bitmap(&p_tex);
+        pl.set_ox(0);
+        pl.set_oy(0);
+        gfx.update();
+        auto sp0 = gfx.snap_to_bitmap();
+        // Texture (0,0) MUST align to viewport top-left (37,23): [37..41] red, [42..46] blue!
+        CHECK(near_color(sp0->get_pixel(38, 25), 255, 0, 0, 255, 2));
+        CHECK(near_color(sp0->get_pixel(43, 25), 0, 0, 255, 255, 2));
+        CHECK(near_color(sp0->get_pixel(48, 25), 255, 0, 0, 255, 2));
+        // Outside viewport stays black.
+        CHECK(near_color(sp0->get_pixel(35, 25), 0, 0, 0, 255, 0));
+
+        // Shift ox + vp.ox = 5 + 10 = 15 (mod 10 == 5) -> swaps red & blue!
+        pl.set_ox(5);
+        vp.set_ox(10);
+        gfx.update();
+        auto sp1 = gfx.snap_to_bitmap();
+        CHECK(near_color(sp1->get_pixel(38, 25), 0, 0, 255, 255, 2));
+        CHECK(near_color(sp1->get_pixel(43, 25), 255, 0, 0, 255, 2));
+
+        // Large negative ox + fractional 1.5x zoom (tile_w = 15.0px -> 7.5px red / 7.5px blue).
+        pl.set_ox(-1500);
+        vp.set_ox(0);
+        pl.set_zoom_x(1.5f);
+        pl.set_zoom_y(1.5f);
+        gfx.update();
+        auto sp2 = gfx.snap_to_bitmap();
+        CHECK(near_color(sp2->get_pixel(39, 25), 255, 0, 0, 255, 2));
+        CHECK(near_color(sp2->get_pixel(46, 25), 0, 0, 255, 255, 2));
+        CHECK(near_color(sp2->get_pixel(54, 25), 255, 0, 0, 255, 2));
+
+        pl.dispose();
+        vp.dispose();
+    }
+
+    // 3. Viewport#tone + Viewport#color + Viewport#flash(color & nil) + Tilemap#flash_data tone.
+    {
+        Viewport vp(&gfx, 0, 0, 64, 64);
+        Bitmap white_bmp(64, 64, &backend);
+        white_bmp.fill_rect(0, 0, 64, 64, Color(200, 100, 50, 255));
+        Sprite s(&gfx, &vp);
+        s.set_bitmap(&white_bmp);
+
+        // Viewport flash(nil, 2) hides the entire viewport for 2 frames then restores it.
+        vp.flash(nullptr, 2);
+        backend.begin_frame();
+        gfx.render_scene();
+        backend.end_frame();
+        CHECK(near_color(gfx.snap_to_bitmap()->get_pixel(10, 10), 0, 0, 0, 255, 0));
+        gfx.update();  // elapsed=1 (still hidden)
+        CHECK(near_color(gfx.snap_to_bitmap()->get_pixel(10, 10), 0, 0, 0, 255, 0));
+        gfx.update();  // elapsed=2 -> cleared -> visible again
+        CHECK(near_color(gfx.snap_to_bitmap()->get_pixel(10, 10), 200, 100, 50, 255, 2));
+
+        // Viewport flash(Color, 4) decays over 4 frames on top of Viewport#tone.
+        vp.set_tone(Tone(-100, 0, 0, 0));
+        vp.flash(Color(0, 0, 255, 200), 4);
+        backend.begin_frame();
+        gfx.render_scene();
+        backend.end_frame();
+        const Color c_flash0 = gfx.snap_to_bitmap()->get_pixel(10, 10);
+        CHECK(c_flash0.blue() > 200);
+        for (int i = 0; i < 4; ++i) gfx.update();
+        const Color c_after = gfx.snap_to_bitmap()->get_pixel(10, 10);
+        CHECK(near_color(c_after, 100, 100, 50, 255, 3));
+
+        // Tilemap#flash_data inside a viewport darkened to black by Viewport#tone(-255,-255,-255,0).
+        s.dispose();
+        Table flash_tbl(2, 2);
+        flash_tbl.set(0, 0, 0x0FFF);
+        Tilemap tm(&gfx, &vp);
+        tm.set_flash_data(&flash_tbl);
+        vp.set_tone(Tone(-255, -255, -255, 0));
+        backend.begin_frame();
+        gfx.render_scene();
+        backend.end_frame();
+        CHECK(near_color(gfx.snap_to_bitmap()->get_pixel(16, 16), 0, 0, 0, 255, 2));
+        tm.dispose();
+        vp.dispose();
+    }
+
+    // 4. Tilemap 3-frame autotile smoothness (no double-frame stutter) + pattern 43 symmetry.
+    {
+        Bitmap at3(288, 128, &backend);  // 3 frames x 96x128
+        at3.fill_rect(0, 0, 96, 128, Color(255, 0, 0, 255));
+        at3.fill_rect(96, 0, 96, 128, Color(0, 255, 0, 255));
+        at3.fill_rect(192, 0, 96, 128, Color(0, 0, 255, 255));
+        Table md(2, 1, 1);
+        md.set(0, 0, 0, 48);      // pattern 0
+        md.set(1, 0, 0, 48 + 43); // pattern 43 (right dead-end cap)
+        Tilemap tm(&gfx);
+        tm.set_autotile(0, &at3);
+        tm.set_map_data(&md);
+
+        // Observe 6 full animation frames (0,1,2,0,1,2): colors must cycle R,G,B,R,G,B!
+        const int expect_rgb[6][3] = {
+            {255, 0, 0}, {0, 255, 0}, {0, 0, 255},
+            {255, 0, 0}, {0, 255, 0}, {0, 0, 255},
+        };
+        for (int step = 0; step < 6; ++step) {
+            backend.begin_frame();
+            gfx.render_scene();
+            backend.end_frame();
+            auto snap = gfx.snap_to_bitmap();
+            CHECK(near_color(snap->get_pixel(16, 16), expect_rgb[step][0],
+                             expect_rgb[step][1], expect_rgb[step][2], 255, 2));
+            for (int tick = 0; tick < 16; ++tick) gfx.update();
+        }
+        tm.dispose();
+    }
+
+    // 5. Graphics.transition(0) immediate unfreeze + colored mask + 3DS TEV planner pixel accuracy.
+    {
+        Bitmap red_bg(160, 128, &backend);
+        red_bg.fill_rect(0, 0, 160, 128, Color(255, 0, 0, 255));
+        Bitmap green_bg(160, 128, &backend);
+        green_bg.fill_rect(0, 0, 160, 128, Color(0, 255, 0, 255));
+        Sprite s(&gfx);
+        s.set_bitmap(&red_bg);
+        gfx.update();
+        gfx.freeze();
+        s.set_bitmap(&green_bg);
+        // transition(0) must unfreeze AND render live scene immediately so snap_to_bitmap sees green.
+        gfx.transition(0, nullptr, 40);
+        CHECK(!gfx.is_frozen() && !gfx.is_transitioning());
+        CHECK(near_color(gfx.snap_to_bitmap()->get_pixel(40, 40), 0, 255, 0, 255, 2));
+        s.dispose();
+
+        // Exhaustively verify PICA200 6-stage TEV transition planner against RGSS1 float formula.
+        const std::uint32_t vagues[] = {1, 8, 20, 40, 100, 180, 255};
+        const float progresses[] = {0.0f, 0.125f, 0.25f, 0.5f, 0.75f, 0.875f, 1.0f};
+        const std::uint8_t masks[][3] = {
+            {0, 0, 0}, {64, 64, 64}, {128, 128, 128}, {192, 192, 192}, {255, 255, 255},
+            {255, 0, 0}, {0, 255, 0}, {0, 0, 255}, {200, 120, 40},
+        };
+        for (std::uint32_t v_u8 : vagues) {
+            const float v = static_cast<float>(v_u8) / 255.0f;
+            for (float p : progresses) {
+                const TransitionTevPlan plan = plan_transition_tev(p, v_u8);
+                CHECK(plan.stage_count >= 1 && plan.stage_count <= TransitionTevPlan::kMaxAlphaStages);
+                for (const auto& rgb : masks) {
+                    const int tev_a = static_cast<int>(
+                        simulate_transition_tev_alpha(rgb[0], rgb[1], rgb[2], plan));
+                    if (p == 0.0f) {
+                        CHECK(tev_a == 255);
+                    } else if (p == 1.0f) {
+                        CHECK(tev_a == 0);
+                    }
+                    const float lum = (0.299f * rgb[0] + 0.587f * rgb[1] + 0.114f * rgb[2]) / 255.0f;
+                    const bool is_gray = (rgb[0] == rgb[1] && rgb[1] == rgb[2]);
+                    const float eps = is_gray ? (2.0f / 255.0f) : (3.0f / 255.0f);
+                    const auto ref_alpha = [&](float l) -> int {
+                        const float reveal = std::clamp((p * (1.0f + v) - l) / v, 0.0f, 1.0f);
+                        return static_cast<int>(std::lround((1.0f - reveal) * 255.0f));
+                    };
+                    const int lo = ref_alpha(lum - eps) - 2;
+                    const int hi = ref_alpha(lum + eps) + 2;
+                    CHECK(tev_a >= lo && tev_a <= hi);
+                }
+            }
+        }
+    }
+
+    // 6. Multi-page TEX_PICA PackedPageBatchVisitor: 4 pages decoded/synced in ONE single pass.
+    {
+        platform::host::GraphicsHeadlessBackend small_backend(4 * 256);
+        CHECK(small_backend.init(32, 8));
+        pal::TexPicaHeader hdr{32, 8, 4, 4, 1, 8, 8, pal::PixelFormat::RGBA8888, 0};
+        std::vector<pal::TexPageDesc> descs(4);
+        std::vector<std::vector<std::uint8_t>> payloads(4);
+        for (int i = 0; i < 4; ++i) {
+            std::vector<std::uint8_t> rgba(8 * 8 * 4);
+            for (int p = 0; p < 64; ++p) {
+                rgba[p * 4 + 0] = static_cast<std::uint8_t>(40 + i * 60);
+                rgba[p * 4 + 1] = static_cast<std::uint8_t>(220 - i * 40);
+                rgba[p * 4 + 2] = static_cast<std::uint8_t>(30 + i * 50);
+                rgba[p * 4 + 3] = 255;
+            }
+            payloads[i].resize(256);
+            CHECK(pica::swizzle_rgba_region_to_pica(rgba.data(), 32, 0, 0, 8, 8,
+                                                    payloads[i].data(), 8, 8,
+                                                    pal::PixelFormat::RGBA8888));
+            descs[i] = {8, 8, 8, 8, 256};
+        }
+        int single_calls = 0;
+        int batch_calls = 0;
+        auto single_loader = [&](std::size_t idx) -> Bitmap::PackedPageData {
+            ++single_calls;
+            auto buf = std::make_shared<std::vector<std::uint8_t>>(payloads.at(idx));
+            return {std::shared_ptr<const std::uint8_t>(buf, buf->data()), buf->size()};
+        };
+        auto batch_visitor = [&](const std::size_t* indices, std::size_t count,
+                                 const Bitmap::PackedPageCallback& on_page) -> bool {
+            ++batch_calls;
+            for (std::size_t k = 0; k < count; ++k) {
+                const auto& data = payloads.at(indices[k]);
+                if (!on_page(indices[k], data.data(), data.size())) return false;
+            }
+            return true;
+        };
+
+        auto bmp = Bitmap::from_tex_pica(hdr, descs, {}, &small_backend, single_loader, batch_visitor);
+        CHECK(bmp != nullptr);
+        if (bmp) {
+            // Syncing all 4 cold pages uses 1 batch call and 0 single-page calls!
+            bmp->sync_to_backend(small_backend);
+            CHECK(batch_calls == 1 && single_calls == 0);
+
+            // Multi-page raw_data() / decode_region() uses 1 batch call (headless doesn't expose packed ptr).
+            const auto full = bmp->raw_data();
+            CHECK(full.size() == 32 * 8 * 4);
+            CHECK(batch_calls == 2 && single_calls == 0);
+            CHECK(full[(0 * 32 + 2) * 4 + 0] == 40);
+            CHECK(full[(0 * 32 + 26) * 4 + 0] == 220);
+
+            // Single-page get_pixel still uses single_loader directly without batch overhead.
+            CHECK(near_color(bmp->get_pixel(18, 4), 160, 140, 130, 255, 0));
+            CHECK(single_calls == 1 && batch_calls == 2);
+            bmp->dispose();
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1416,6 +1696,7 @@ int main() {
     test_rgss1_graphics_audit();
     test_tilemap_flash_and_sprite_pattern();
     test_turbo_mode_frame_skip();
+    test_rgss1_wave_plane_viewport_transition_and_batch();
 
     if (g_failures > 0) {
         std::cerr << "GRAPHICS TESTS FAILED: " << g_failures << " assertion(s) failed\n";

@@ -1836,6 +1836,149 @@ void test_composite() {
     CHECK(composite.list_prefix("../x").empty());
 }
 
+void test_multipage_lz4_tileset_batch_and_scroll() {
+    TempDir tmp("pxpmultipage");
+    // 10-page vertical tileset (256x10240 logical -> 1x10 pages of 256x1024 ETC1 = 128 KiB each,
+    // 1.28 MiB total) mixing RLE solid runs (distance=1), repeated tile patterns (disjoint memcpy),
+    // short-period overlap, and high-entropy literals across the 64 KiB sliding-window boundary.
+    std::vector<TexPageSpec> pages;
+    pages.reserve(10);
+    for (int p = 0; p < 10; ++p) {
+        Bytes texels;
+        const std::size_t page_bytes = 256u * 1024u / 2u;  // 128 KiB per ETC1 page
+        if (p % 4 == 0) {
+            // Pure solid RLE (distance == 1 fast path)
+            texels.assign(page_bytes, static_cast<std::uint8_t>(0x11u * (p + 1)));
+        } else if (p % 4 == 1) {
+            // Repeated 19-byte motif (overlapping/disjoint match fast path)
+            texels.resize(page_bytes);
+            for (std::size_t i = 0; i < page_bytes; ++i) {
+                texels[i] = static_cast<std::uint8_t>(((i % 19u) * 13u + p * 7u) & 0xFFu);
+            }
+        } else if (p % 4 == 2) {
+            // Cross-page match: repeats page (p - 2)'s motif with distinct header & tail
+            texels = pattern_bytes(page_bytes, static_cast<std::uint8_t>(31 + p));
+            std::fill(texels.begin() + 4096, texels.begin() + 73728, static_cast<std::uint8_t>(0xA5 ^ p));
+        } else {
+            // High-entropy literal-heavy page
+            texels = pattern_bytes(page_bytes, static_cast<std::uint8_t>(73 + p * 3));
+        }
+        pages.push_back({256, 1024, 256, 1024, std::move(texels)});
+    }
+    const Bytes payload = build_tex_pica(
+        256, 10240, static_cast<std::uint8_t>(PicaPixelFormat::Etc1), pages);
+    const auto path = tmp.path / "tileset_10p.pxp";
+    write_bytes(path, build_pxp({
+        {"graphics/tilesets/tall_lz4", payload, VfsAssetType::TexPica, VfsCompression::Lz4, 0},
+        {"graphics/tilesets/tall_raw", payload, VfsAssetType::TexPica, VfsCompression::None, 0},
+    }));
+
+    PxpArchiveVfs vfs;
+    CHECK(vfs.open(path.string()) == VfsError::Ok);
+    for (const char* key : {"graphics/tilesets/tall_lz4", "graphics/tilesets/tall_raw"}) {
+        TexPicaMeta meta;
+        CHECK(vfs.read_tex_pica_meta(key, meta) == VfsError::Ok);
+        CHECK(meta.pages.size() == 10);
+        if (meta.pages.size() != 10) continue;
+
+        // 1. Out-of-order single-page scroll/eviction reloads.
+        for (std::size_t idx : {9u, 0u, 7u, 4u, 9u, 2u}) {
+            Bytes buf(meta.pages[idx].byte_size, 0);
+            CHECK(vfs.read_tex_pica_page(key, meta.pages[idx], buf.data(), buf.size()) == VfsError::Ok);
+            CHECK(buf == pages[idx].texels);
+        }
+
+        // 2. Single-pass read_tex_pica_pages with unsorted + duplicate page indices.
+        const std::vector<std::size_t> req_order = {9, 2, 7, 0, 7, 5};
+        std::vector<Bytes> out_bufs(req_order.size());
+        std::vector<PxpArchiveVfs::TexPicaPageRequest> reqs(req_order.size());
+        for (std::size_t i = 0; i < req_order.size(); ++i) {
+            const auto& pg = meta.pages[req_order[i]];
+            out_bufs[i].assign(pg.byte_size, 0);
+            reqs[i] = {&pg, out_bufs[i].data(), out_bufs[i].size()};
+        }
+        CHECK(vfs.read_tex_pica_pages(key, reqs.data(), reqs.size()) == VfsError::Ok);
+        for (std::size_t i = 0; i < req_order.size(); ++i) {
+            CHECK(out_bufs[i] == pages[req_order[i]].texels);
+        }
+
+        // 3. Single-pass streaming visit_tex_pica_pages across all 10 pages (reversed input order).
+        std::vector<const TexPicaPage*> ptrs;
+        ptrs.reserve(10);
+        for (int p = 9; p >= 0; --p) {
+            ptrs.push_back(&meta.pages[static_cast<std::size_t>(p)]);
+        }
+        std::size_t visited = 0;
+        std::vector<bool> seen(10, false);
+        const VfsError verr = vfs.visit_tex_pica_pages(
+            key, ptrs.data(), ptrs.size(),
+            [&](std::size_t req_idx, const std::uint8_t* data, std::size_t sz) -> bool {
+                const std::size_t orig_page = 9u - req_idx;
+                if (sz != pages[orig_page].texels.size()) return false;
+                if (std::memcmp(data, pages[orig_page].texels.data(), sz) != 0) return false;
+                seen[orig_page] = true;
+                ++visited;
+                return true;
+            });
+        CHECK(verr == VfsError::Ok);
+        CHECK(visited == 10);
+        for (bool s : seen) CHECK(s);
+    }
+
+    // 4. Direct WindowReader near-64K ring-buffer wrap test (distance = 65530, length = 32).
+    {
+        Bytes big(70000, 0);
+        for (std::size_t i = 0; i < 65536; ++i) {
+            big[i] = static_cast<std::uint8_t>((i * 29u + 7u) & 0xFFu);
+        }
+        // Explicitly replicate bytes from offset (65536 - 65530) = 6 into offset 65536..65600
+        // so the compressor/window encounters a match near the 64 KiB wrap boundary.
+        for (std::size_t i = 0; i < 4464; ++i) {
+            big[65536 + i] = big[6 + (i % 64)];
+        }
+        // Craft an explicit raw LZ4 block with a near-64K match (distance = 65530, len = 32)
+        // starting right at output offset 65536 (window start=0, src_start=6 -> overlapping range!).
+        Bytes raw_lz4;
+        // Literal of 65536 bytes: token = 0xF0, extra len = 65536 - 15 = 65521 = 256*255 + 241
+        raw_lz4.push_back(0xF0);
+        std::size_t lit_rem = 65536 - 15;
+        while (lit_rem >= 255) {
+            raw_lz4.push_back(255);
+            lit_rem -= 255;
+        }
+        raw_lz4.push_back(static_cast<std::uint8_t>(lit_rem));
+        raw_lz4.insert(raw_lz4.end(), big.begin(), big.begin() + 65536);
+        // Match offset = 65530 (0xFFFA little-endian), match len = 32 (min 4 + 15 + 13)
+        //Wait: previous token had match nibble 0 -> match len = 4! Let's use match nibble 15!
+        raw_lz4[0] = 0xFF;  // lit nibble 15, match nibble 15
+        raw_lz4.push_back(static_cast<std::uint8_t>(65530 & 0xFF));
+        raw_lz4.push_back(static_cast<std::uint8_t>((65530 >> 8) & 0xFF));
+        raw_lz4.push_back(13);  // 4 + 15 + 13 = 32 bytes matched from [6..38) into [0..32)!
+        // Final empty literal token
+        raw_lz4.push_back(0x00);
+
+        struct MemSrc {
+            const Bytes& data;
+            std::size_t pos = 0;
+            bool read(std::uint8_t* dst, std::size_t n) {
+                if (n > data.size() - pos) return false;
+                std::memcpy(dst, data.data() + pos, n);
+                pos += n;
+                return true;
+            }
+        };
+        MemSrc src{raw_lz4};
+        Bytes history(lz4::kWindowSize, 0);
+        lz4::WindowReader<MemSrc> reader(src, raw_lz4.size(), 65536 + 32, history.data());
+        Bytes out(32, 0);
+        CHECK(reader.read_at(65536, out.data(), out.size()));
+        CHECK(reader.finish());
+        for (std::size_t i = 0; i < 32; ++i) {
+            CHECK(out[i] == big[6 + i]);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1847,6 +1990,7 @@ int main() {
     test_pxp();
     test_pxp_range_reads();
     test_texture_page_reads();
+    test_multipage_lz4_tileset_batch_and_scroll();
     test_composite();
 
     if (g_failures > 0) {

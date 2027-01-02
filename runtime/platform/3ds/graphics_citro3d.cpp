@@ -8,6 +8,7 @@
 #include <cstring>
 
 #include "pocketxp/rgss/pica_swizzle.hpp"
+#include "pocketxp/rgss/transition_tev.hpp"
 
 namespace pocketxp::platform::n3ds {
 namespace {
@@ -918,7 +919,6 @@ void GraphicsCitro3DBackend::draw_transition(pal::TextureHandle mask_texture,
     flush_quad_batch();
     invalidate_gpu_state();
     const float p = std::clamp(progress, 0.0f, 1.0f);
-    const float v = std::max(static_cast<float>(vague) / 255.0f, 1.0f / 255.0f);
 
     C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
     C3D_TexBind(0, &freeze_tex_);
@@ -933,15 +933,56 @@ void GraphicsCitro3DBackend::draw_transition(pal::TextureHandle mask_texture,
         C3D_TexBind(1, &it->second.tex);
         mu1 = static_cast<float>(it->second.logical_w) / static_cast<float>(it->second.pot_w);
         mv1 = 1.0f - static_cast<float>(it->second.logical_h) / static_cast<float>(it->second.pot_h);
-        // Output frozen RGB with alpha = clamp((lum_mask - p) / v, 0, 1) blended over live scene.
+
+        auto to_tev_scale = [](std::uint8_t s) noexcept -> GPU_TEVSCALE {
+            if (s >= 4) return GPU_TEVSCALE_4;
+            if (s >= 2) return GPU_TEVSCALE_2;
+            return GPU_TEVSCALE_1;
+        };
+
+        // Stage 0: Bias mask RGB [0,1] -> [0.5,1.0] for unsigned Rec.601 DOT3 luma.
         C3D_TexEnv* s0 = C3D_GetTexEnv(0);
-        C3D_TexEnvSrc(s0, C3D_RGB, GPU_TEXTURE0);
-        C3D_TexEnvFunc(s0, C3D_RGB, GPU_REPLACE);
-        C3D_TexEnvSrc(s0, C3D_Alpha, GPU_TEXTURE1, GPU_CONSTANT);
-        C3D_TexEnvOpAlpha(s0, GPU_TEVOP_A_SRC_R, GPU_TEVOP_A_SRC_ALPHA);
-        C3D_TexEnvFunc(s0, C3D_Alpha, GPU_SUBTRACT);
-        C3D_TexEnvScale(s0, C3D_Alpha, (v < 0.26f) ? GPU_TEVSCALE_4 : GPU_TEVSCALE_2);
-        C3D_TexEnvColor(s0, pack_tev_color(1.0f, 1.0f, 1.0f, p));
+        C3D_TexEnvSrc(s0, C3D_RGB, GPU_TEXTURE1, GPU_CONSTANT, GPU_CONSTANT);
+        C3D_TexEnvFunc(s0, C3D_RGB, GPU_MULTIPLY_ADD);
+        C3D_TexEnvSrc(s0, C3D_Alpha, GPU_CONSTANT);
+        C3D_TexEnvFunc(s0, C3D_Alpha, GPU_REPLACE);
+        C3D_TexEnvColor(s0, pack_tev_color(0.5f, 0.5f, 0.5f, 1.0f));
+
+        // Stage 1: Rec.601 luma of mask RGB into PREVIOUS.rgb.
+        C3D_TexEnv* s1 = C3D_GetTexEnv(1);
+        C3D_TexEnvSrc(s1, C3D_RGB, GPU_PREVIOUS, GPU_CONSTANT);
+        C3D_TexEnvFunc(s1, C3D_RGB, GPU_DOT3_RGB);
+        C3D_TexEnvSrc(s1, C3D_Alpha, GPU_CONSTANT);
+        C3D_TexEnvFunc(s1, C3D_Alpha, GPU_REPLACE);
+        C3D_TexEnvColor(s1, pack_tev_color(166.0f / 255.0f, 202.0f / 255.0f, 142.0f / 255.0f, 1.0f));
+
+        // Stages 2..5: Emit frozen scene RGB from TEXTURE0 and compute exact
+        // freeze_alpha = clamp((lum + v - p * (1 + v)) / v, 0, 1).
+        const rgss::TransitionTevPlan plan = rgss::plan_transition_tev(p, vague);
+        for (std::size_t i = 0; i < plan.stage_count; ++i) {
+            const auto& st = plan.stages[i];
+            C3D_TexEnv* env = C3D_GetTexEnv(static_cast<int>(2 + i));
+            C3D_TexEnvSrc(env, C3D_RGB, (i == 0) ? GPU_TEXTURE0 : GPU_PREVIOUS);
+            C3D_TexEnvFunc(env, C3D_RGB, GPU_REPLACE);
+
+            if (i == 0) {
+                C3D_TexEnvSrc(env, C3D_Alpha, GPU_PREVIOUS, GPU_CONSTANT);
+                C3D_TexEnvOpAlpha(env, GPU_TEVOP_A_SRC_R, GPU_TEVOP_A_SRC_ALPHA);
+                C3D_TexEnvFunc(env, C3D_Alpha,
+                               (st.op == rgss::TransitionTevAlphaStage::Op::Add)
+                                   ? GPU_ADD
+                                   : GPU_SUBTRACT);
+                C3D_TexEnvColor(env, pack_tev_color(1.0f, 1.0f, 1.0f, st.const_alpha));
+            } else if (st.op == rgss::TransitionTevAlphaStage::Op::Modulate) {
+                C3D_TexEnvSrc(env, C3D_Alpha, GPU_PREVIOUS, GPU_CONSTANT);
+                C3D_TexEnvFunc(env, C3D_Alpha, GPU_MODULATE);
+                C3D_TexEnvColor(env, pack_tev_color(1.0f, 1.0f, 1.0f, st.const_alpha));
+            } else {
+                C3D_TexEnvSrc(env, C3D_Alpha, GPU_PREVIOUS);
+                C3D_TexEnvFunc(env, C3D_Alpha, GPU_REPLACE);
+            }
+            C3D_TexEnvScale(env, C3D_Alpha, to_tev_scale(st.scale));
+        }
     } else {
         C3D_TexEnv* s0 = C3D_GetTexEnv(0);
         C3D_TexEnvSrc(s0, C3D_RGB, GPU_TEXTURE0);

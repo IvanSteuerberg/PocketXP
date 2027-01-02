@@ -1032,6 +1032,72 @@ void test_adpcm_se_cache_headless() {
     audio.shutdown();
 }
 
+void test_audio_me_bgm_ducking_edge_cases() {
+    pocketxp::host::AudioHeadless audio;
+    CHECK(audio.init());
+    audio.register_virtual_stream("bgm/overworld", 44100, 88200, 0, 88200);
+    audio.register_virtual_stream("bgm/town", 44100, 88200, 0, 88200);
+    audio.register_virtual_stream("me/fanfare1", 44100, 44100, 0, 0);
+    audio.register_virtual_stream("me/fanfare2", 44100, 22050, 0, 0);
+
+    // 1. pause_all() + resume_all() while ME is ducking BGM must keep BGM ducked
+    // until ME finishes, then automatically resume BGM from its exact saved sample.
+    CHECK(audio.play_stream(pocketxp::pal::AudioTrackKind::BGM, "bgm/overworld", {100, 100, 0, 0, 0, {}}));
+    audio.update(0.25);  // 11025 samples
+    CHECK(audio.position_samples(pocketxp::pal::AudioTrackKind::BGM) == 11025);
+
+    CHECK(audio.play_stream(pocketxp::pal::AudioTrackKind::ME, "me/fanfare1", {100, 100, 0, 0, 0, {}}));
+    CHECK(audio.is_bgm_ducked());
+    audio.update(0.25);  // ME advances 11025, BGM stays at 11025
+    CHECK(audio.position_samples(pocketxp::pal::AudioTrackKind::ME) == 11025);
+    CHECK(audio.position_samples(pocketxp::pal::AudioTrackKind::BGM) == 11025);
+
+    // Simulate 3DS lid sleep / HOME menu suspend & resume mid-ME.
+    audio.pause_all();
+    audio.update(1.0);  // Neither ME nor BGM advances while globally paused
+    CHECK(audio.position_samples(pocketxp::pal::AudioTrackKind::ME) == 11025);
+    CHECK(audio.position_samples(pocketxp::pal::AudioTrackKind::BGM) == 11025);
+    audio.resume_all();
+    CHECK(audio.is_bgm_ducked());  // BGM MUST stay ducked while ME still plays!
+    audio.update(0.25);  // ME at 22050, BGM still at 11025
+    CHECK(audio.position_samples(pocketxp::pal::AudioTrackKind::ME) == 22050);
+    CHECK(audio.position_samples(pocketxp::pal::AudioTrackKind::BGM) == 11025);
+
+    // 2. Back-to-back ME replacement keeps BGM ducked until the second ME ends.
+    CHECK(audio.play_stream(pocketxp::pal::AudioTrackKind::ME, "me/fanfare2", {100, 100, 0, 0, 0, {}}));
+    CHECK(audio.is_bgm_ducked());
+    CHECK(audio.position_samples(pocketxp::pal::AudioTrackKind::ME) == 0);
+    audio.update(0.25);  // ME2 at 11025, BGM still frozen at 11025
+    CHECK(audio.is_bgm_ducked());
+    CHECK(audio.position_samples(pocketxp::pal::AudioTrackKind::BGM) == 11025);
+    audio.update(0.3);   // ME2 finishes -> BGM unducks cleanly
+    CHECK(!audio.is_playing(pocketxp::pal::AudioTrackKind::ME));
+    CHECK(!audio.is_bgm_ducked());
+    audio.update(0.25);  // BGM resumes from 11025 -> 22050!
+    CHECK(audio.position_samples(pocketxp::pal::AudioTrackKind::BGM) == 22050);
+
+    // 3. Starting a new BGM while ME is actively playing starts it ducked at sample 0
+    // until ME ends, then begins playing automatically.
+    CHECK(audio.play_stream(pocketxp::pal::AudioTrackKind::ME, "me/fanfare2", {100, 100, 0, 0, 0, {}}));
+    CHECK(audio.play_stream(pocketxp::pal::AudioTrackKind::BGM, "bgm/town", {90, 100, 0, 0, 0, {}}));
+    CHECK(audio.is_bgm_ducked());
+    CHECK(audio.position_samples(pocketxp::pal::AudioTrackKind::BGM) == 0);
+    audio.update(0.25);
+    CHECK(audio.position_samples(pocketxp::pal::AudioTrackKind::BGM) == 0);
+    audio.update(0.3);   // ME finishes
+    CHECK(!audio.is_bgm_ducked());
+    audio.update(0.25);  // New BGM now advances
+    CHECK(audio.position_samples(pocketxp::pal::AudioTrackKind::BGM) == 11025);
+    CHECK(audio.active_path(pocketxp::pal::AudioTrackKind::BGM) == "bgm/town");
+
+    // 4. Failed ME play does not corrupt playing BGM or ME state.
+    CHECK(!audio.play_stream(pocketxp::pal::AudioTrackKind::ME, "me/does_not_exist.wav", {}));
+    CHECK(!audio.is_bgm_ducked());
+    CHECK(audio.is_playing(pocketxp::pal::AudioTrackKind::BGM));
+
+    audio.shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -1039,6 +1105,7 @@ int main() {
     test_ogg_loop_tags();
     test_adpcm_round_trip_and_streaming();
     test_headless_audio_state_machine();
+    test_audio_me_bgm_ducking_edge_cases();
     test_adpcm_se_cache_headless();
     test_input_mappings_and_cadence();
     test_touch_to_mouse_and_text();

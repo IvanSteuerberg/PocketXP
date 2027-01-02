@@ -2429,11 +2429,12 @@ bool EngineRuntime::load_tex_pica_bitmap(const std::string& resolved_path,
     // a large persistent copy on the Ruby heap. Reload on CPU access/eviction.
     using PageData = rgss::Bitmap::PackedPageData;
     std::weak_ptr<const vfs::PxpArchiveVfs> archive = pxp;
-    auto loader = [archive, resolved_path, pages = std::move(meta.pages),
+    auto shared_pages = std::make_shared<std::vector<vfs::TexPicaPage>>(std::move(meta.pages));
+    auto loader = [archive, resolved_path, shared_pages,
                    initial = std::weak_ptr<std::uint8_t>(block)](std::size_t index) -> PageData {
         auto source = archive.lock();
-        if (!source || index >= pages.size()) return {};
-        const auto& page = pages[index];
+        if (!source || index >= shared_pages->size()) return {};
+        const auto& page = (*shared_pages)[index];
         if (auto bytes = initial.lock()) {
             return {std::shared_ptr<const std::uint8_t>(bytes, bytes.get() + page.payload_offset),
                     page.byte_size};
@@ -2445,7 +2446,40 @@ bool EngineRuntime::load_tex_pica_bitmap(const std::string& resolved_path,
         }
         return {std::move(bytes), page.byte_size};
     };
-    out_bmp = rgss::Bitmap::from_tex_pica(hdr, descs, {}, &graphics_, std::move(loader));
+    auto batch_visitor = [archive, resolved_path, shared_pages,
+                          initial = std::weak_ptr<std::uint8_t>(block)](
+                             const std::size_t* page_indices,
+                             std::size_t count,
+                             const rgss::Bitmap::PackedPageCallback& on_page) -> bool {
+        if (count == 0) return true;
+        auto source = archive.lock();
+        if (!source || !page_indices || !on_page) return false;
+        if (auto bytes = initial.lock()) {
+            for (std::size_t k = 0; k < count; ++k) {
+                const std::size_t idx = page_indices[k];
+                if (idx >= shared_pages->size()) return false;
+                const auto& page = (*shared_pages)[idx];
+                if (!on_page(idx, bytes.get() + page.payload_offset, page.byte_size)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        std::vector<const vfs::TexPicaPage*> req_pages;
+        req_pages.reserve(count);
+        for (std::size_t k = 0; k < count; ++k) {
+            const std::size_t idx = page_indices[k];
+            if (idx >= shared_pages->size()) return false;
+            req_pages.push_back(&(*shared_pages)[idx]);
+        }
+        return source->visit_tex_pica_pages(
+                   resolved_path, req_pages.data(), req_pages.size(),
+                   [&](std::size_t req_idx, const std::uint8_t* data, std::size_t sz) {
+                       return on_page(page_indices[req_idx], data, sz);
+                   }) == vfs::VfsError::Ok;
+    };
+    out_bmp = rgss::Bitmap::from_tex_pica(hdr, descs, {}, &graphics_, std::move(loader),
+                                          std::move(batch_visitor));
     // Upload a single page from the still-live scratch block. Multi-page
     // tilesets are uploaded on demand, limited to the visible region.
     if (out_bmp && hdr.page_count == 1) out_bmp->sync_to_backend(graphics_);

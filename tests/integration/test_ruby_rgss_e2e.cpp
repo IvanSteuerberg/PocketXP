@@ -49,7 +49,7 @@ void write_le32(std::vector<std::uint8_t>& buf, std::uint32_t v) {
     buf.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFFu));
 }
 
-void write_synthetic_wav(const fs::path& path, std::uint32_t sample_rate = 22050, double seconds = 0.5) {
+void write_synthetic_wav(const fs::path& path, std::uint32_t sample_rate = 22050, double seconds = 4.0) {
     const std::uint32_t num_samples = static_cast<std::uint32_t>(sample_rate * seconds);
     const std::uint32_t data_bytes = num_samples * 2u;
     std::vector<std::uint8_t> wav;
