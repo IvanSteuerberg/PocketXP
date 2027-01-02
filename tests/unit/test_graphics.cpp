@@ -461,6 +461,19 @@ void test_scene_graph_pixels() {
     CHECK(std::abs(left_px.red() - left_px.green()) <= 2 && left_px.red() > 140);
     CHECK(std::abs(right_px.red() - right_px.green()) <= 2 && right_px.red() < 90);
 
+    // Mixed-sign Tone (+R, -G, -B) combined with Color tint + repeated updates (scratch reuse).
+    sp.set_mirror(false);
+    sp.set_tone(Tone(80, -80, -40, 0));
+    sp.set_color(Color(0, 0, 255, 128));
+    for (int f = 0; f < 3; ++f) {
+        gfx.update();
+    }
+    auto s2b = gfx.snap_to_bitmap();
+    // Green half (0,255,0) -> tone (80,175,0) -> 50% blue tint (~40, ~87, ~128).
+    CHECK(near_color(s2b->get_pixel(55, 45), 40, 88, 128, 255, 4));
+    sp.set_tone(Tone(0, 0, 0, 0));
+    sp.set_color(Color(0, 0, 0, 0));
+
     // Additive & Subtractive blend test
     sp.set_visible(false);
     Bitmap bg(64, 64, &backend);

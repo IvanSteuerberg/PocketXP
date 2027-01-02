@@ -43,7 +43,9 @@ All RGSS1 drawable objects (`Tilemap`, `Sprite`, `Plane`, `Window`, `Viewport`) 
   * Stage 1–2: RGSS1 `Tone` grayscale mix (`dot(rgb, luma)` interpolated by `tone.gray`) + signed RGB offset (`tone.red/green/blue`).
   * Stage 3: RGSS1 `Color` / `flash` alpha-weighted tint (`lerp(rgb, color.rgb, color.a)`).
   * Blending: Hardware `C3D_AlphaBlend` mapped to `blend_type` (`0` normal, `1` additive, `2` subtractive).
-* **PICA200 Orientation & Scissor:**
+* **PICA200 Quad Batching, State Caching & Orientation:**
+  * Consecutive `draw_quad` calls sharing `(texture_id, blend_type, tone, color)` and unchanged scissor rect batch into a single `C3D_DrawArrays` call (flushing VBO slices via `GSPGPU_FlushDataCache` before draw submission and deduplicating redundant `C3D_TexBind`/TEV/`C3D_SetScissor` state changes). `GraphicsContext` reuses internal scratch vectors across frames for zero per-frame scene-graph heap churn.
+  * `configure_tev_for_cmd` reserves a TEV stage for `Color`/flash when active so mixed-sign `Tone` RGB offsets (`+` and `-`) and `Color` tint apply simultaneously within the 6-stage PICA200 budget.
   * Uses top-down `Mtx_Ortho` projection (`top = 0, bottom = h`) paired with inverted V texture coordinates (`1 - v`) and bottom-origin `C3D_SetScissor` translation for the 90°-rotated 3DS hardware framebuffers, matching top-left RGSS1 coordinates pixel-for-pixel.
 * **Scene Graph & Drawable Semantics:**
   * Root-level drawables and `Viewport`s interleave cleanly by `(z, creation_order)`; each `Viewport` applies clipped scissor bounds, `Viewport#tone`, and a full-rect `Viewport#color` overlay after its children.

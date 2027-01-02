@@ -550,6 +550,29 @@ void test_adpcm_round_trip_and_streaming() {
         CHECK(looped[(kSamples + i) * 2 + 1] == decoded[i * 2 + 1]);
     }
 
+    // Explicit seek_sample check (exact PCM16 parity + frame-aligned HW ADPCM chunk).
+    CHECK(streamer.seek_sample(35, false));
+    CHECK(streamer.tell_sample() == 35);
+    std::vector<std::int16_t> tail_pcm((kSamples - 35) * 2, 0);
+    CHECK(streamer.read_pcm16(tail_pcm.data(), kSamples - 35, false) == kSamples - 35);
+    for (std::uint32_t i = 0; i < kSamples - 35; ++i) {
+        CHECK(tail_pcm[i * 2] == decoded[(35 + i) * 2]);
+        CHECK(tail_pcm[i * 2 + 1] == decoded[(35 + i) * 2 + 1]);
+    }
+
+    // Frame-aligned seek (60 -> 56 = start of block 1) emits block 1 with seed flag.
+    CHECK(streamer.seek_sample(60, true));
+    CHECK(streamer.tell_sample() == 56);
+    CHECK(streamer.read_adpcm_chunk(dst_ptrs, kBlockSize, false, states, is_seed) == 56);
+    CHECK(is_seed);
+    CHECK(std::memcmp(ch0_blk, enc_l.data() + kBlockSize, kBlockSize) == 0);
+    CHECK(std::memcmp(ch1_blk, enc_r.data() + kBlockSize, kBlockSize) == 0);
+
+    // Out-of-range seek clamps cleanly to total_samples and returns 0 at EOF.
+    CHECK(streamer.seek_sample(99999, true));
+    CHECK(streamer.tell_sample() == kSamples);
+    CHECK(streamer.read_adpcm_chunk(dst_ptrs, kBlockSize, false, states, is_seed) == 0);
+
     // Reject bad block_size and truncated payload.
     CHECK(!pocketxp::audio::parse_adpcm_stream(stream.data(), stream.size() - 8, parsed, data_off));
     auto bad_blk = hdr;

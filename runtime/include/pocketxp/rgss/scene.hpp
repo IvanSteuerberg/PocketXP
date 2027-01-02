@@ -507,7 +507,18 @@ public:
     // Lazily creates and returns a reusable 8x8 opaque white texture for solid overlays.
     pal::TextureHandle solid_white_texture();
 
+    // Reusable per-frame scratch buffer for bitmap quad emission (zero heap churn).
+    std::vector<pal::SpriteDrawCmd>& quad_scratch() noexcept { return quad_scratch_; }
+
 private:
+    struct SceneSlot {
+        Viewport* vp = nullptr;      // non-null for a Viewport bucket
+        std::size_t item_index = 0;  // index into root_items_scratch_ when vp == nullptr
+        std::int32_t sort_z = 0;
+        std::uint8_t sort_rank = 1;
+        std::uint64_t order = 0;
+    };
+
     pal::IGraphicsBackend& backend_;
     std::uint32_t width_ = 640;
     std::uint32_t height_ = 480;
@@ -528,6 +539,10 @@ private:
     std::vector<Viewport*> viewports_;
     std::vector<Drawable*> drawables_;
     pal::TextureHandle overlay_tex_{};
+    std::vector<Drawable::RenderItem> root_items_scratch_;
+    std::vector<Drawable::RenderItem> vp_items_scratch_;
+    std::vector<SceneSlot> slots_scratch_;
+    std::vector<pal::SpriteDrawCmd> quad_scratch_;
 };
 
 }  // namespace pocketxp::rgss

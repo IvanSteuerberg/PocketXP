@@ -491,9 +491,15 @@ struct AudioNdsp::Impl {
         if (params.loop_length > 0) {
             slot.adpcm.set_loop_points(params.loop_start, params.loop_length);
         }
+        if (params.start_pos_samples > 0) {
+            const std::uint32_t target = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(params.start_pos_samples, hdr.total_samples));
+            slot.adpcm.seek_sample(target, true);
+        }
         slot.format = StreamFormat::Adpcm;
         slot.state.start(params, hdr.sample_rate, hdr.total_samples,
                          hdr.loop_start, hdr.loop_length);
+        slot.state.position_samples = slot.adpcm.tell_sample();
 
         for (std::uint8_t c = 0; c < hdr.channels && c < 2; ++c) {
             const int ch = slot.base_ch + c;
@@ -519,7 +525,7 @@ struct AudioNdsp::Impl {
         apply_stream_rate(idx);
         apply_stream_pause_and_mix(idx);
         slot.atomic_playing.store(true, std::memory_order_release);
-        slot.atomic_pos.store(0, std::memory_order_release);
+        slot.atomic_pos.store(slot.state.position_samples, std::memory_order_release);
         fill_and_queue_buffer(idx, 0);
         fill_and_queue_buffer(idx, 1);
     }
@@ -676,9 +682,15 @@ struct AudioNdsp::Impl {
 
     void stop_se_voice(int i) {
         SeVoiceSlot& v = se_voices[i];
+        const bool maybe_dma_active =
+            (v.active && v.wave_buf.status != NDSP_WBUF_DONE) || ndspChnIsPlaying(v.ch);
         ndspChnWaveBufClear(v.ch);
         if (v.owned_linear_buf != nullptr) {
-            linearFree(v.owned_linear_buf);
+            if (maybe_dma_active) {
+                deferred_se_frees.push_back({v.owned_linear_buf, osGetTime() + 15ULL});
+            } else {
+                linearFree(v.owned_linear_buf);
+            }
             v.owned_linear_buf = nullptr;
         }
         v.borrowed_linear_buf = nullptr;
@@ -732,6 +744,7 @@ struct AudioNdsp::Impl {
             return;
         }
         const std::size_t ch0_bytes = audio::adpcm_bytes_for_samples(hdr.total_samples);
+        drain_deferred_se_frees(false);
         if (ch0_bytes == 0 || ch0_bytes > kMaxSingleSeBytes ||
             static_cast<std::size_t>(linearSpaceFree()) < ch0_bytes + kLinearAudioFloorBytes) {
             return;
@@ -740,6 +753,7 @@ struct AudioNdsp::Impl {
         if (linear == nullptr) {
             return;
         }
+        std::memset(linear, 0, ch0_bytes);
         auto* dst = static_cast<std::uint8_t*>(linear);
         const std::size_t block_stride =
             static_cast<std::size_t>(hdr.block_size) * hdr.channels;
@@ -759,7 +773,7 @@ struct AudioNdsp::Impl {
             copied += take;
             ++block_idx;
         }
-        DSP_FlushDataCache(linear, static_cast<u32>(copied));
+        DSP_FlushDataCache(linear, static_cast<u32>(ch0_bytes));
 
         const int idx = alloc_se_voice_index();
         stop_se_voice(idx);

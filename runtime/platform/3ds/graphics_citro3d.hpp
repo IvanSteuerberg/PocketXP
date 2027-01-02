@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <list>
@@ -103,12 +104,26 @@ private:
         std::list<std::uint64_t>::iterator lru_it;
     };
 
+    struct BatchState {
+        std::uint64_t texture_id = 0;
+        pal::BlendType blend_type = pal::BlendType::Normal;
+        std::array<float, 4> color{0.0f, 0.0f, 0.0f, 0.0f};
+        std::array<float, 4> tone{0.0f, 0.0f, 0.0f, 0.0f};
+
+        bool matches(std::uint64_t tex_id, const pal::SpriteDrawCmd& cmd) const noexcept {
+            return texture_id == tex_id && blend_type == cmd.blend_type && color == cmd.color &&
+                   tone == cmd.tone;
+        }
+    };
+
     bool allocate_offscreen_targets(std::uint32_t virtual_w, std::uint32_t virtual_h);
     void release_offscreen_targets() noexcept;
     void flush_pending_deletes() noexcept;
     void configure_tev_for_cmd(const pal::SpriteDrawCmd& cmd);
     void configure_blend(pal::BlendType blend_type);
     void emit_quad_vertices(const Vertex2D verts[6]);
+    void flush_quad_batch();
+    void invalidate_gpu_state() noexcept;
     void flush_vbo() noexcept;
     void touch_lru(std::uint64_t id, TextureEntry& entry);
     void evict_for_bytes(std::size_t incoming_bytes, bool force_one = false);
@@ -157,7 +172,15 @@ private:
 
     pal::ViewportRect viewport_{};
     bool scissor_enabled_ = false;
+    bool scissor_state_valid_ = false;
     pal::ViewportRect scissor_rect_{};
+
+    bool batch_active_ = false;
+    std::size_t batch_start_ = 0;
+    std::size_t batch_vertex_count_ = 0;
+    BatchState batch_state_{};
+    bool gpu_state_valid_ = false;
+    BatchState gpu_state_{};
 
     std::uint64_t next_handle_id_ = 1;
     std::list<std::uint64_t> lru_;

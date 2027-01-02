@@ -176,16 +176,17 @@ void push_bitmap_quad(Bitmap* bmp,
                       bool use_scissor,
                       const std::array<float, 4>& color,
                       const std::array<float, 4>& tone,
-                      pal::IGraphicsBackend& backend,
+                      GraphicsContext& ctx,
                       std::vector<Drawable::RenderItem>& out) {
     if (!bmp || bmp->disposed() || opacity == 0 || src.is_empty() || dst_w <= 0.0f ||
         dst_h <= 0.0f) {
         return;
     }
-    std::vector<pal::SpriteDrawCmd> cmds;
+    auto& cmds = ctx.quad_scratch();
+    cmds.clear();
     bmp->emit_paged_quads(src, dst_x, dst_y, 0.0f, 0.0f, dst_w / src.width, dst_h / src.height,
                           0.0f, false, opacity, pal::BlendType::Normal, color, tone, sort_z,
-                          backend, cmds);
+                          ctx.backend(), cmds);
     for (auto& cmd : cmds) {
         Drawable::RenderItem item;
         item.sort_z = sort_z;
@@ -212,11 +213,11 @@ void emit_tiled_or_stretched(Bitmap* bmp,
                              bool use_scissor,
                              const std::array<float, 4>& color,
                              const std::array<float, 4>& tone,
-                             pal::IGraphicsBackend& backend,
+                             GraphicsContext& ctx,
                              std::vector<Drawable::RenderItem>& out) {
     if (stretch || src.is_empty()) {
         push_bitmap_quad(bmp, src, dst_x, dst_y, dst_w, dst_h, opacity, sort_z, 1, order, clip_rect,
-                         use_scissor, color, tone, backend, out);
+                         use_scissor, color, tone, ctx, out);
         return;
     }
     for (float ty = 0.0f; ty < dst_h; ty += src.height) {
@@ -226,7 +227,7 @@ void emit_tiled_or_stretched(Bitmap* bmp,
             const Rect sub(src.x, src.y, static_cast<std::int32_t>(std::ceil(cw)),
                            static_cast<std::int32_t>(std::ceil(ch)));
             push_bitmap_quad(bmp, sub, dst_x + tx, dst_y + ty, cw, ch, opacity, sort_z, 1, order,
-                             clip_rect, use_scissor, color, tone, backend, out);
+                             clip_rect, use_scissor, color, tone, ctx, out);
         }
     }
 }
@@ -391,7 +392,8 @@ void Sprite::collect_draw_commands(GraphicsContext& ctx,
     auto emit_strip = [&](const Rect& r, float local_oy_shift, float dx_shift,
                           std::uint8_t strip_opacity) {
         if (r.is_empty() || strip_opacity == 0) return;
-        std::vector<pal::SpriteDrawCmd> cmds;
+        auto& cmds = ctx.quad_scratch();
+        cmds.clear();
         bitmap_->emit_paged_quads(r, anchor_x + dx_shift, anchor_y, ox_, oy_ - local_oy_shift,
                                   zoom_x_, zoom_y_, angle_deg_, mirror_, strip_opacity, blend_type_,
                                   combined_color, combined_tone, z_, ctx.backend(), cmds);
@@ -473,8 +475,7 @@ void Sprite::collect_draw_commands(GraphicsContext& ctx,
     }
 
     const Rect pat_src = pattern_->rect();
-    std::vector<pal::SpriteDrawCmd> pat_cmds;
-    pat_cmds.reserve(4);
+    auto& pat_cmds = ctx.quad_scratch();
     auto push_pat_quad = [&](float dx, float dy, float zx, float zy) {
         pat_cmds.clear();
         pattern_->emit_paged_quads(pat_src, dx, dy, 0.0f, 0.0f, zx, zy, 0.0f, false, pat_op,
@@ -565,9 +566,10 @@ void Plane::collect_draw_commands(GraphicsContext& ctx,
     const std::array<float, 4> combined_tone = combine_tones(tone_to_norm(tone_), vp_tone);
     const Rect full_src = bitmap_->rect();
 
+    auto& cmds = ctx.quad_scratch();
     for (std::int32_t dy = start_y; dy < clip_rect.y + clip_rect.height; dy += period_y) {
         for (std::int32_t dx = start_x; dx < clip_rect.x + clip_rect.width; dx += period_x) {
-            std::vector<pal::SpriteDrawCmd> cmds;
+            cmds.clear();
             bitmap_->emit_paged_quads(full_src, static_cast<float>(dx), static_cast<float>(dy),
                                       0.0f, 0.0f, zoom_x_, zoom_y_, 0.0f, false, opacity_,
                                       blend_type_, combined_color, combined_tone, z_, ctx.backend(),
@@ -677,8 +679,7 @@ void Tilemap::collect_draw_commands(GraphicsContext& ctx,
                                 const float dy = screen_y + ((q & 2) ? 16.0f : 0.0f);
                                 push_bitmap_quad(at, Rect(sx, sy, 16, 16), dx, dy, 16.0f, 16.0f,
                                                  255, sort_z, sort_rank, sub_order, clip_rect,
-                                                 use_scissor, vp_color, vp_tone, ctx.backend(),
-                                                 out);
+                                                 use_scissor, vp_color, vp_tone, ctx, out);
                             }
                         } else {
                             // Single-tile (32x32) or 4-frame horizontal strip (128x32) autotile.
@@ -690,7 +691,7 @@ void Tilemap::collect_draw_commands(GraphicsContext& ctx,
                                              screen_y, static_cast<float>(kTileSize),
                                              static_cast<float>(kTileSize), 255, sort_z, sort_rank,
                                              sub_order, clip_rect, use_scissor, vp_color, vp_tone,
-                                             ctx.backend(), out);
+                                             ctx, out);
                         }
                     } else {
                         if (!tileset_ || tileset_->disposed()) continue;
@@ -701,7 +702,7 @@ void Tilemap::collect_draw_commands(GraphicsContext& ctx,
                                          screen_y, static_cast<float>(kTileSize),
                                          static_cast<float>(kTileSize), 255, sort_z, sort_rank,
                                          sub_order, clip_rect, use_scissor, vp_color, vp_tone,
-                                         ctx.backend(), out);
+                                         ctx, out);
                     }
                 }
             }
@@ -818,7 +819,7 @@ void Window::collect_draw_commands(GraphicsContext& ctx,
         if (bg_op > 0 && ww > 4.0f && wh > 4.0f) {
             emit_tiled_or_stretched(windowskin_, Rect(0, 0, 128, 128), wx + 2.0f, wy + 2.0f,
                                     ww - 4.0f, wh - 4.0f, stretch_, bg_op, z_, creation_order_,
-                                    clip_rect, use_scissor, vp_color, vp_tone, ctx.backend(), out);
+                                    clip_rect, use_scissor, vp_color, vp_tone, ctx, out);
         }
 
         // 9-slice frame from (128, 0, 64, 64): 16px corners, 32px edges.
@@ -828,32 +829,29 @@ void Window::collect_draw_commands(GraphicsContext& ctx,
         const float mh = wh - ch * 2.0f;
 
         push_bitmap_quad(windowskin_, Rect(128, 0, 16, 16), wx, wy, cw, ch, opacity_, z_, 1,
-                         creation_order_, clip_rect, use_scissor, vp_color, vp_tone, ctx.backend(),
-                         out);
+                         creation_order_, clip_rect, use_scissor, vp_color, vp_tone, ctx, out);
         push_bitmap_quad(windowskin_, Rect(176, 0, 16, 16), wx + ww - cw, wy, cw, ch, opacity_, z_,
-                         1, creation_order_, clip_rect, use_scissor, vp_color, vp_tone,
-                         ctx.backend(), out);
+                         1, creation_order_, clip_rect, use_scissor, vp_color, vp_tone, ctx, out);
         push_bitmap_quad(windowskin_, Rect(128, 48, 16, 16), wx, wy + wh - ch, cw, ch, opacity_, z_,
-                         1, creation_order_, clip_rect, use_scissor, vp_color, vp_tone,
-                         ctx.backend(), out);
+                         1, creation_order_, clip_rect, use_scissor, vp_color, vp_tone, ctx, out);
         push_bitmap_quad(windowskin_, Rect(176, 48, 16, 16), wx + ww - cw, wy + wh - ch, cw, ch,
                          opacity_, z_, 1, creation_order_, clip_rect, use_scissor, vp_color,
-                         vp_tone, ctx.backend(), out);
+                         vp_tone, ctx, out);
         if (mw > 0.0f) {
             emit_tiled_or_stretched(windowskin_, Rect(144, 0, 32, 16), wx + cw, wy, mw, ch,
                                     stretch_, opacity_, z_, creation_order_, clip_rect, use_scissor,
-                                    vp_color, vp_tone, ctx.backend(), out);
+                                    vp_color, vp_tone, ctx, out);
             emit_tiled_or_stretched(windowskin_, Rect(144, 48, 32, 16), wx + cw, wy + wh - ch, mw,
                                     ch, stretch_, opacity_, z_, creation_order_, clip_rect,
-                                    use_scissor, vp_color, vp_tone, ctx.backend(), out);
+                                    use_scissor, vp_color, vp_tone, ctx, out);
         }
         if (mh > 0.0f) {
             emit_tiled_or_stretched(windowskin_, Rect(128, 16, 16, 32), wx, wy + ch, cw, mh,
                                     stretch_, opacity_, z_, creation_order_, clip_rect, use_scissor,
-                                    vp_color, vp_tone, ctx.backend(), out);
+                                    vp_color, vp_tone, ctx, out);
             emit_tiled_or_stretched(windowskin_, Rect(176, 16, 16, 32), wx + ww - cw, wy + ch, cw,
                                     mh, stretch_, opacity_, z_, creation_order_, clip_rect,
-                                    use_scissor, vp_color, vp_tone, ctx.backend(), out);
+                                    use_scissor, vp_color, vp_tone, ctx, out);
         }
     }
 
@@ -875,8 +873,7 @@ void Window::collect_draw_commands(GraphicsContext& ctx,
                              static_cast<float>(inner_x - ox_), static_cast<float>(inner_y - oy_),
                              static_cast<float>(contents_->width()),
                              static_cast<float>(contents_->height()), contents_opacity_, z_, 1,
-                             creation_order_, inner_clip, true, vp_color, vp_tone, ctx.backend(),
-                             out);
+                             creation_order_, inner_clip, true, vp_color, vp_tone, ctx, out);
         }
 
         // Scroll arrows if contents extend beyond the inner client area.
@@ -884,24 +881,24 @@ void Window::collect_draw_commands(GraphicsContext& ctx,
             if (oy_ > 0) {
                 push_bitmap_quad(windowskin_, Rect(152, 16, 16, 8), wx + ww * 0.5f - 8.0f,
                                  wy + 4.0f, 16.0f, 8.0f, opacity_, z_, 1, creation_order_,
-                                 clip_rect, use_scissor, vp_color, vp_tone, ctx.backend(), out);
+                                 clip_rect, use_scissor, vp_color, vp_tone, ctx, out);
             }
             if (oy_ + inner_h < contents_->height()) {
                 push_bitmap_quad(windowskin_, Rect(152, 40, 16, 8), wx + ww * 0.5f - 8.0f,
                                  wy + wh - 12.0f, 16.0f, 8.0f, opacity_, z_, 1, creation_order_,
-                                 clip_rect, use_scissor, vp_color, vp_tone, ctx.backend(), out);
+                                 clip_rect, use_scissor, vp_color, vp_tone, ctx, out);
             }
             if (ox_ > 0) {
                 push_bitmap_quad(windowskin_, Rect(144, 24, 8, 16), wx + 4.0f,
                                  wy + wh * 0.5f - 8.0f, 8.0f, 16.0f, opacity_, z_, 1,
-                                 creation_order_, clip_rect, use_scissor, vp_color, vp_tone,
-                                 ctx.backend(), out);
+                                 creation_order_, clip_rect, use_scissor, vp_color, vp_tone, ctx,
+                                 out);
             }
             if (ox_ + inner_w < contents_->width()) {
                 push_bitmap_quad(windowskin_, Rect(168, 24, 8, 16), wx + ww - 12.0f,
                                  wy + wh * 0.5f - 8.0f, 8.0f, 16.0f, opacity_, z_, 1,
-                                 creation_order_, clip_rect, use_scissor, vp_color, vp_tone,
-                                 ctx.backend(), out);
+                                 creation_order_, clip_rect, use_scissor, vp_color, vp_tone, ctx,
+                                 out);
             }
         }
     }
@@ -926,36 +923,35 @@ void Window::collect_draw_commands(GraphicsContext& ctx,
             if (cur_mw > 0.0f && cur_mh > 0.0f) {
                 push_bitmap_quad(windowskin_, Rect(136, 72, 16, 16), cx + edge, cy + edge, cur_mw,
                                  cur_mh, cur_op, z_, 1, creation_order_, clip_rect, use_scissor,
-                                 vp_color, vp_tone, ctx.backend(), out);
+                                 vp_color, vp_tone, ctx, out);
             }
             if (cur_mw > 0.0f) {
                 push_bitmap_quad(windowskin_, Rect(136, 64, 16, 8), cx + edge, cy, cur_mw, edge,
                                  cur_op, z_, 1, creation_order_, clip_rect, use_scissor, vp_color,
-                                 vp_tone, ctx.backend(), out);
+                                 vp_tone, ctx, out);
                 push_bitmap_quad(windowskin_, Rect(136, 88, 16, 8), cx + edge, cy + ch_tot - edge,
                                  cur_mw, edge, cur_op, z_, 1, creation_order_, clip_rect,
-                                 use_scissor, vp_color, vp_tone, ctx.backend(), out);
+                                 use_scissor, vp_color, vp_tone, ctx, out);
             }
             if (cur_mh > 0.0f) {
                 push_bitmap_quad(windowskin_, Rect(128, 72, 8, 16), cx, cy + edge, edge, cur_mh,
                                  cur_op, z_, 1, creation_order_, clip_rect, use_scissor, vp_color,
-                                 vp_tone, ctx.backend(), out);
+                                 vp_tone, ctx, out);
                 push_bitmap_quad(windowskin_, Rect(152, 72, 8, 16), cx + cw_tot - edge, cy + edge,
                                  edge, cur_mh, cur_op, z_, 1, creation_order_, clip_rect,
-                                 use_scissor, vp_color, vp_tone, ctx.backend(), out);
+                                 use_scissor, vp_color, vp_tone, ctx, out);
             }
             push_bitmap_quad(windowskin_, Rect(128, 64, 8, 8), cx, cy, edge, edge, cur_op, z_, 1,
-                             creation_order_, clip_rect, use_scissor, vp_color, vp_tone,
-                             ctx.backend(), out);
+                             creation_order_, clip_rect, use_scissor, vp_color, vp_tone, ctx, out);
             push_bitmap_quad(windowskin_, Rect(152, 64, 8, 8), cx + cw_tot - edge, cy, edge, edge,
                              cur_op, z_, 1, creation_order_, clip_rect, use_scissor, vp_color,
-                             vp_tone, ctx.backend(), out);
+                             vp_tone, ctx, out);
             push_bitmap_quad(windowskin_, Rect(128, 88, 8, 8), cx, cy + ch_tot - edge, edge, edge,
                              cur_op, z_, 1, creation_order_, clip_rect, use_scissor, vp_color,
-                             vp_tone, ctx.backend(), out);
+                             vp_tone, ctx, out);
             push_bitmap_quad(windowskin_, Rect(152, 88, 8, 8), cx + cw_tot - edge,
                              cy + ch_tot - edge, edge, edge, cur_op, z_, 1, creation_order_,
-                             clip_rect, use_scissor, vp_color, vp_tone, ctx.backend(), out);
+                             clip_rect, use_scissor, vp_color, vp_tone, ctx, out);
         }
     }
 
@@ -966,7 +962,7 @@ void Window::collect_draw_commands(GraphicsContext& ctx,
         const std::int32_t sy = 64 + static_cast<std::int32_t>(pf >> 1U) * 16;
         push_bitmap_quad(windowskin_, Rect(sx, sy, 16, 16), wx + ww * 0.5f - 8.0f, wy + wh - 16.0f,
                          16.0f, 16.0f, opacity_, z_, 1, creation_order_, clip_rect, use_scissor,
-                         vp_color, vp_tone, ctx.backend(), out);
+                         vp_color, vp_tone, ctx, out);
     }
 }
 
@@ -1060,43 +1056,37 @@ void GraphicsContext::render_scene() {
     backend_.set_viewport(screen_rect);
 
     const std::array<float, 4> zero_rgba = {0.0f, 0.0f, 0.0f, 0.0f};
-    std::vector<Drawable::RenderItem> root_items;
+    root_items_scratch_.clear();
     for (auto* d : drawables_) {
         if (!d || d->disposed() || d->viewport() != nullptr) continue;
-        d->collect_draw_commands(*this, 0, 0, screen_rect, false, zero_rgba, zero_rgba, root_items);
+        d->collect_draw_commands(*this, 0, 0, screen_rect, false, zero_rgba, zero_rgba,
+                                 root_items_scratch_);
     }
 
     // RGSS1 interleaves viewports and viewport-less drawables in a single Z list
     // (tie-broken by rank then creation order) so a root Window/Sprite with high z
     // always renders above lower-z viewports.
-    struct SceneSlot {
-        Viewport* vp = nullptr;           // non-null for a Viewport bucket
-        std::size_t item_index = 0;       // index into root_items when vp == nullptr
-        std::int32_t sort_z = 0;
-        std::uint8_t sort_rank = 1;
-        std::uint64_t order = 0;
-    };
-    std::vector<SceneSlot> slots;
-    slots.reserve(viewports_.size() + root_items.size());
+    slots_scratch_.clear();
+    slots_scratch_.reserve(viewports_.size() + root_items_scratch_.size());
     for (auto* vp : viewports_) {
         if (vp && !vp->disposed() && vp->visible() && !vp->flash_hidden()) {
-            slots.push_back(SceneSlot{vp, 0, vp->z(), 1, vp->creation_order_});
+            slots_scratch_.push_back(SceneSlot{vp, 0, vp->z(), 1, vp->creation_order_});
         }
     }
-    for (std::size_t i = 0; i < root_items.size(); ++i) {
-        const auto& item = root_items[i];
-        slots.push_back(SceneSlot{nullptr, i, item.sort_z, item.sort_rank, item.order});
+    for (std::size_t i = 0; i < root_items_scratch_.size(); ++i) {
+        const auto& item = root_items_scratch_[i];
+        slots_scratch_.push_back(SceneSlot{nullptr, i, item.sort_z, item.sort_rank, item.order});
     }
-    std::stable_sort(slots.begin(), slots.end(),
+    std::stable_sort(slots_scratch_.begin(), slots_scratch_.end(),
                      [](const SceneSlot& a, const SceneSlot& b) {
                          if (a.sort_z != b.sort_z) return a.sort_z < b.sort_z;
                          if (a.sort_rank != b.sort_rank) return a.sort_rank < b.sort_rank;
                          return a.order < b.order;
                      });
 
-    for (const auto& slot : slots) {
+    for (const auto& slot : slots_scratch_) {
         if (!slot.vp) {
-            const auto& item = root_items[slot.item_index];
+            const auto& item = root_items_scratch_[slot.item_index];
             if (item.use_scissor) {
                 backend_.set_scissor(true, item.clip_rect);
             } else {
@@ -1118,22 +1108,23 @@ void GraphicsContext::render_scene() {
         const std::array<float, 4> vp_color = vp->effective_color();
         const std::array<float, 4> vp_tone = vp->effective_tone();
 
-        std::vector<Drawable::RenderItem> items;
+        vp_items_scratch_.clear();
         for (auto* d : drawables_) {
             if (!d || d->disposed() || d->viewport() != vp) continue;
             // Viewport#color is applied as a screen-space overlay over the whole
             // viewport rect below so empty fade viewports also tint properly.
-            d->collect_draw_commands(*this, vp_ox, vp_oy, clip, true, zero_rgba, vp_tone, items);
+            d->collect_draw_commands(*this, vp_ox, vp_oy, clip, true, zero_rgba, vp_tone,
+                                     vp_items_scratch_);
         }
 
-        std::stable_sort(items.begin(), items.end(),
+        std::stable_sort(vp_items_scratch_.begin(), vp_items_scratch_.end(),
                          [](const Drawable::RenderItem& a, const Drawable::RenderItem& b) {
                              if (a.sort_z != b.sort_z) return a.sort_z < b.sort_z;
                              if (a.sort_rank != b.sort_rank) return a.sort_rank < b.sort_rank;
                              return a.order < b.order;
                          });
 
-        for (const auto& item : items) {
+        for (const auto& item : vp_items_scratch_) {
             backend_.set_scissor(true, item.clip_rect);
             backend_.draw_quad(item.cmd);
         }
