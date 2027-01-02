@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: MIT
+# PocketXP 3DS SDMC Home Menu packaging profile (clean-room generic template).
+# Targets New 3DS / New 2DS XL extended-memory homebrew installation.
+
+BasicInfo:
+  Title                   : "PocketXP"
+  CompanyCode             : "00"
+  ProductCode             : "CTR-P-PXPR"
+  Logo                    : Homebrew
+  UseOnSD                 : true
+  FreeProductCode         : true
+  MediaSize               : 512MB
+  MediaType               : SDMC
+  EnableCrypt             : false
+  EnableCompress          : true
+
+TitleInfo:
+  Category                : Application
+  UniqueId                : 0x050C0
+  Version                 : 1
+
+AccessControlInfo:
+  CoreVersion             : 2
+  DescVersion             : 1
+  MemoryType              : Application
+  SystemMode              : 64MB
+  SystemModeExt           : 124MB
+  CpuSpeed                : 804MHz
+  EnableL2Cache           : true
+  IdealProcessor          : 0
+  AffinityMask            : 1
+  MainThreadPriority      : 48
+
+  ServiceAccessControl    :
+    - "apt:U"
+    - "cfg:u"
+    - "dsp::DSP"
+    - "fs:USER"
+    - "gsp::Gpu"
+    - "hid:USER"
+    - "ndm:u"
+    - "ptm:u"
+    - "ac:u"
+    - "am:net"
+    - "soc:U"
+
+  FileSystemAccess        :
+    - DirectSdmc
