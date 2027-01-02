@@ -394,7 +394,7 @@ std::size_t WavDecoder::read_pcm16(std::int16_t* dst, std::size_t max_frames, bo
         } else {
             for (std::size_t i = 0; i < sample_count; ++i) {
                 const int centered = static_cast<int>(scratch[i]) - 128;
-                out[i] = static_cast<std::int16_t>(centered << 8);
+                out[i] = static_cast<std::int16_t>(centered * 256);
             }
         }
 

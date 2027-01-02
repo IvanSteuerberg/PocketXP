@@ -149,6 +149,18 @@ else()
         )
         pocketxp_set_warnings(pocketxp_release_updater_test)
 
+        add_executable(pocketxp_corruption_fuzz_test tests/unit/test_corruption_fuzz.cpp)
+        target_include_directories(pocketxp_corruption_fuzz_test PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/runtime/src/vfs"
+        )
+        target_link_libraries(pocketxp_corruption_fuzz_test PRIVATE
+            pocketxp_core
+            pocketxp_vfs
+            pocketxp_graphics
+            pocketxp_audio_input
+        )
+        pocketxp_set_warnings(pocketxp_corruption_fuzz_test)
+
         add_executable(pocketxp_compat_test tests/unit/test_compat.cpp)
         target_link_libraries(pocketxp_compat_test PRIVATE pocketxp_compat pocketxp_core)
         pocketxp_set_warnings(pocketxp_compat_test)
@@ -176,6 +188,7 @@ else()
         add_test(NAME pocketxp_user_config_atomic_save COMMAND pocketxp_user_config_atomic_save_test)
         add_test(NAME pocketxp_hud_companion COMMAND pocketxp_hud_companion_test)
         add_test(NAME pocketxp_release_updater COMMAND pocketxp_release_updater_test)
+        add_test(NAME pocketxp_corruption_fuzz COMMAND pocketxp_corruption_fuzz_test)
         add_test(NAME pocketxp_compat COMMAND pocketxp_compat_test)
         add_test(NAME pocketxp_ruby_rgss_e2e COMMAND pocketxp_ruby_rgss_e2e_test)
 

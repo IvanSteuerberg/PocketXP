@@ -233,11 +233,16 @@ std::size_t decode_adpcm_channel(const std::uint8_t* adpcm_data,
             if (nibble >= 8) {
                 nibble -= 16;
             }
-            const std::int32_t delta = (nibble * scale) << 11;
-            const std::int32_t predicted =
-                coef1 * static_cast<std::int32_t>(state.hist1) +
-                coef2 * static_cast<std::int32_t>(state.hist2);
-            const std::int16_t sample = clamp_pcm16((delta + predicted + 1024) >> 11);
+            const std::int64_t delta =
+                static_cast<std::int64_t>(nibble) * static_cast<std::int64_t>(scale) * 2048LL;
+            const std::int64_t predicted =
+                static_cast<std::int64_t>(coef1) * static_cast<std::int64_t>(state.hist1) +
+                static_cast<std::int64_t>(coef2) * static_cast<std::int64_t>(state.hist2);
+            const std::int64_t combined = delta + predicted + 1024LL;
+            const std::int64_t shifted = (combined >= 0) ? (combined / 2048LL)
+                                                         : -((-combined + 2047LL) / 2048LL);
+            const std::int16_t sample = clamp_pcm16(
+                static_cast<std::int32_t>(std::clamp<std::int64_t>(shifted, -32768LL, 32767LL)));
             state.hist2 = state.hist1;
             state.hist1 = sample;
             dst[written++] = sample;

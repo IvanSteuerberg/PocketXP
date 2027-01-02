@@ -2131,6 +2131,36 @@ int main(int argc, char* argv[]) {
         CHECK(run_boot_once(hit3, stages3), "boot-accel(corrupt): recovered cleanly via source fallback");
         CHECK(!hit3, "boot-accel(corrupt): corrupt cache rejected cleanly");
 
+        // 3b. Truncated header & oversized entry-count YARV cache files -> graceful fallback.
+        {
+            std::ofstream tf(expected_cache, std::ios::binary | std::ios::trunc);
+            const char tiny[5] = {'P', 'X', 'I', 'S', 1};
+            tf.write(tiny, sizeof(tiny));
+        }
+        bool hit3b = true;
+        std::vector<std::string> stages3b;
+        CHECK(run_boot_once(hit3b, stages3b), "boot-accel(truncated): recovered cleanly via source fallback");
+        CHECK(!hit3b, "boot-accel(truncated): truncated cache rejected cleanly");
+
+        {
+            // Keep valid header bytes up to script_count, then overwrite tail with huge lengths.
+            std::ifstream in(expected_cache, std::ios::binary);
+            std::string blob((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            in.close();
+            if (blob.size() > 40) {
+                blob.resize(blob.size() - 12);
+                for (std::size_t k = blob.size() > 20 ? blob.size() - 20 : 0; k < blob.size(); ++k) {
+                    blob[k] = static_cast<char>(0xFF);
+                }
+            }
+            std::ofstream out(expected_cache, std::ios::binary | std::ios::trunc);
+            out.write(blob.data(), static_cast<std::streamsize>(blob.size()));
+        }
+        bool hit3c = true;
+        std::vector<std::string> stages3c;
+        CHECK(run_boot_once(hit3c, stages3c), "boot-accel(corrupt-payload): recovered cleanly via source fallback");
+        CHECK(!hit3c, "boot-accel(corrupt-payload): corrupt payload cache rejected cleanly");
+
         // 4. Script-change invalidation: update Scripts.rxdata V1 -> V2 -> miss, runs V2, updates cache.
         CHECK(write_scripts_version("V2"), "boot-accel: wrote Scripts.rxdata V2");
         bool hit4 = true;

@@ -245,15 +245,18 @@ std::vector<std::uint8_t> encode_test_adpcm_channel(
                     const std::size_t sample_idx = f * pocketxp::audio::kAdpcmSamplesPerFrame + n;
                     const std::int32_t target =
                         (sample_idx < pcm.size()) ? pcm[sample_idx] : 0;
-                    const std::int32_t pred =
-                        c1 * static_cast<std::int32_t>(h1) +
-                        c2 * static_cast<std::int32_t>(h2);
-                    const std::int32_t residual = (target << 11) - pred;
+                    const std::int64_t pred =
+                        static_cast<std::int64_t>(c1) * static_cast<std::int64_t>(h1) +
+                        static_cast<std::int64_t>(c2) * static_cast<std::int64_t>(h2);
+                    const std::int64_t residual =
+                        static_cast<std::int64_t>(target) * 2048 - pred;
+                    const std::int64_t step = static_cast<std::int64_t>(scale) * 2048;
+                    const std::int64_t half_step = static_cast<std::int64_t>(scale) * 1024;
                     std::int32_t q = 0;
                     if (residual >= 0) {
-                        q = (residual + (scale << 10)) / (scale << 11);
+                        q = static_cast<std::int32_t>((residual + half_step) / step);
                     } else {
-                        q = -((-residual + (scale << 10)) / (scale << 11));
+                        q = -static_cast<std::int32_t>((-residual + half_step) / step);
                     }
                     q = std::clamp<std::int32_t>(q, -8, 7);
                     const std::uint8_t nibble_u = static_cast<std::uint8_t>(q & 0x0Fu);
@@ -262,9 +265,12 @@ std::vector<std::uint8_t> encode_test_adpcm_channel(
                     } else {
                         cand[1 + n / 2] |= nibble_u;
                     }
+                    const std::int64_t acc =
+                        static_cast<std::int64_t>(q) * step + pred + 1024;
+                    const std::int64_t shifted =
+                        (acc >= 0) ? (acc / 2048) : -((-acc + 2047) / 2048);
                     const std::int32_t decoded =
-                        std::clamp<std::int32_t>(((q * scale << 11) + pred + 1024) >> 11,
-                                                 -32768, 32767);
+                        static_cast<std::int32_t>(std::clamp<std::int64_t>(shifted, -32768, 32767));
                     const std::int64_t diff = target - decoded;
                     sq_err += diff * diff;
                     h2 = h1;

@@ -65,6 +65,29 @@ jobs:
       - name: Run CTest suite
         run: ctest --test-dir build-host --output-on-failure
 
+  sanitizers-host:
+    name: ASan + UBSan (Host)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            ninja-build \
+            pkg-config \
+            libfreetype-dev \
+            libpng-dev \
+            libvorbis-dev \
+            zlib1g-dev \
+            ruby-dev
+
+      - name: Run ASan + LSan + UBSan CTest audit
+        run: bash scripts/run-sanitizers.sh build-asan
+
   build-3ds:
     name: Build (Nintendo 3DS)
     runs-on: ubuntu-latest
