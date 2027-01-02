@@ -483,9 +483,14 @@ void GraphicsCitro3DBackend::destroy_texture(pal::TextureHandle handle) {
     }
 }
 
+bool GraphicsCitro3DBackend::texture_alive(pal::TextureHandle handle) const {
+    return handle.valid() && textures_.find(handle.id) != textures_.end();
+}
+
 void GraphicsCitro3DBackend::begin_frame() {
     if (!initialized_) return;
     vbo_cursor_ = 0;
+    vbo_flush_cursor_ = 0;
     metrics_.draw_calls = 0;
     in_frame_ = C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
     if (!in_frame_) return;
@@ -649,6 +654,15 @@ void GraphicsCitro3DBackend::configure_tev_for_cmd(const pal::SpriteDrawCmd& cmd
     }
 }
 
+void GraphicsCitro3DBackend::flush_vbo() noexcept {
+    if (!vbo_ || vbo_cursor_ <= vbo_flush_cursor_) {
+        return;
+    }
+    GSPGPU_FlushDataCache(vbo_ + vbo_flush_cursor_,
+                          (vbo_cursor_ - vbo_flush_cursor_) * sizeof(Vertex2D));
+    vbo_flush_cursor_ = vbo_cursor_;
+}
+
 void GraphicsCitro3DBackend::emit_quad_vertices(const Vertex2D verts[6]) {
     if (!dvlb_) {
         return;
@@ -666,9 +680,8 @@ void GraphicsCitro3DBackend::emit_quad_vertices(const Vertex2D verts[6]) {
     }
     const std::size_t base = vbo_cursor_;
     std::memcpy(vbo_ + base, verts, 6 * sizeof(Vertex2D));
-    GSPGPU_FlushDataCache(vbo_ + base, 6 * sizeof(Vertex2D));
-    C3D_DrawArrays(GPU_TRIANGLES, static_cast<int>(base), 6);
     vbo_cursor_ += 6;
+    C3D_DrawArrays(GPU_TRIANGLES, static_cast<int>(base), 6);
 }
 
 void GraphicsCitro3DBackend::set_viewport(const pal::ViewportRect& viewport) {
@@ -762,6 +775,7 @@ void GraphicsCitro3DBackend::freeze_screen() {
     C3D_FrameSync();
     flush_pending_deletes();
     vbo_cursor_ = 0;
+    vbo_flush_cursor_ = 0;
     if (!C3D_FrameBegin(C3D_FRAME_SYNCDRAW)) return;
 
     C3D_FrameDrawOn(freeze_target_);
@@ -796,6 +810,7 @@ void GraphicsCitro3DBackend::freeze_screen() {
         {0.0f, h, 0.0f, 0.0f, v1, 0.0f, v1, 1.0f, 1.0f, 1.0f, 1.0f},
     };
     emit_quad_vertices(quad);
+    flush_vbo();
     C3D_FrameEnd(0);
     has_freeze_ = true;
 }
@@ -971,6 +986,7 @@ void GraphicsCitro3DBackend::end_frame() {
     if (!in_frame_) return;
     blit_scene_to_top_screen();
     blit_bottom_hud();
+    flush_vbo();
     C3D_FrameEnd(0);
     in_frame_ = false;
 }
@@ -1024,6 +1040,7 @@ bool GraphicsCitro3DBackend::update_texture_region(pal::TextureHandle,
     return false;
 }
 void GraphicsCitro3DBackend::destroy_texture(pal::TextureHandle) {}
+bool GraphicsCitro3DBackend::texture_alive(pal::TextureHandle) const { return false; }
 void GraphicsCitro3DBackend::draw_quad(const pal::SpriteDrawCmd&) {}
 void GraphicsCitro3DBackend::set_viewport(const pal::ViewportRect&) {}
 void GraphicsCitro3DBackend::set_scissor(bool, const pal::ViewportRect&) {}

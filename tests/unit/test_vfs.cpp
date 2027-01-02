@@ -1457,6 +1457,147 @@ void test_pxp() {
 }
 
 // ---------------------------------------------------------------------------
+// PxpArchiveVfs range reads (read_slice / read_file_into)
+// ---------------------------------------------------------------------------
+
+void test_pxp_range_reads() {
+    TempDir tmp("pxprange");
+
+    const Bytes raw_payload = pattern_bytes(4096, 41);
+    const Bytes lz4_payload = [] {
+        Bytes b;
+        const std::string unit = "pocketxp-range-lz4-fixture-";
+        for (int i = 0; i < 64; ++i) {
+            b.insert(b.end(), unit.begin(), unit.end());
+        }
+        return b;
+    }();
+    const Bytes archive_bytes = build_pxp({
+        {"Data/Range.bin", raw_payload, VfsAssetType::Raw, VfsCompression::None, 0},
+        {"Data/RangeLz4.bin", lz4_payload, VfsAssetType::Raw, VfsCompression::Lz4, 0},
+        {"Data/Empty.bin", Bytes(), VfsAssetType::Raw, VfsCompression::None, 0},
+        {"Data/EmptyLz4.bin", Bytes(), VfsAssetType::Raw, VfsCompression::Lz4, 0},
+    });
+    const fs::path pxp_path = tmp.path / "range.pxp";
+    write_bytes(pxp_path, archive_bytes);
+
+    PxpArchiveVfs vfs;
+    CHECK(vfs.open(pxp_path.string()) == VfsError::Ok);
+    CHECK(vfs.entry_count() == 4);
+
+    // --- read_slice: positioned zero-alloc reads on uncompressed entries ---
+    std::uint8_t buf[64];
+    std::size_t got = 0;
+
+    CHECK(vfs.read_slice("data/range.bin", 0, buf, sizeof(buf), got) == VfsError::Ok);
+    CHECK(got == 64);
+    CHECK(std::memcmp(buf, raw_payload.data(), 64) == 0);
+
+    CHECK(vfs.read_slice("data/range.bin", 1000, buf, 32, got) == VfsError::Ok);
+    CHECK(got == 32);
+    CHECK(std::memcmp(buf, raw_payload.data() + 1000, 32) == 0);
+
+    // Clamped tail read: fewer bytes than requested.
+    CHECK(vfs.read_slice("data/range.bin", 4090, buf, sizeof(buf), got) == VfsError::Ok);
+    CHECK(got == 6);
+    CHECK(std::memcmp(buf, raw_payload.data() + 4090, 6) == 0);
+
+    // Boundary semantics: offset at/beyond EOF and zero-length reads.
+    CHECK(vfs.read_slice("data/range.bin", 4096, buf, sizeof(buf), got) == VfsError::Ok);
+    CHECK(got == 0);
+    CHECK(vfs.read_slice("data/range.bin", 5000, buf, 8, got) == VfsError::Ok);
+    CHECK(got == 0);
+    CHECK(vfs.read_slice("data/range.bin", 0, buf, 0, got) == VfsError::Ok);
+    CHECK(got == 0);
+
+    // Case-insensitive backslash path.
+    CHECK(vfs.read_slice("DATA\\RANGE.BIN", 8, buf, 4, got) == VfsError::Ok);
+    CHECK(got == 4);
+    CHECK(std::memcmp(buf, raw_payload.data() + 8, 4) == 0);
+
+    // Chunked reassembly reconstructs the full payload.
+    Bytes reassembled;
+    reassembled.reserve(raw_payload.size());
+    Bytes chunk(1024, 0);
+    for (std::uint64_t off = 0; off < raw_payload.size(); off += 1024) {
+        CHECK(vfs.read_slice("data/range.bin", off, chunk.data(), chunk.size(), got) ==
+              VfsError::Ok);
+        CHECK(got == std::min<std::size_t>(1024, raw_payload.size() - static_cast<std::size_t>(off)));
+        reassembled.insert(reassembled.end(), chunk.begin(), chunk.begin() +
+                             static_cast<std::ptrdiff_t>(got));
+    }
+    CHECK(reassembled == raw_payload);
+
+    // Compressed entries (even zero-size ones) are unsupported for slicing.
+    CHECK(vfs.read_slice("data/rangelz4.bin", 0, buf, 16, got) == VfsError::Unsupported);
+    CHECK(got == 0);
+    CHECK(vfs.read_slice("data/emptylz4.bin", 0, buf, 8, got) == VfsError::Unsupported);
+    CHECK(got == 0);
+    // Uncompressed empty entry behaves like a zero-byte file.
+    CHECK(vfs.read_slice("data/empty.bin", 0, buf, 8, got) == VfsError::Ok);
+    CHECK(got == 0);
+
+    // Error propagation.
+    CHECK(vfs.read_slice("missing.bin", 0, buf, 8, got) == VfsError::NotFound);
+    CHECK(got == 0);
+    CHECK(vfs.read_slice("../escape", 0, buf, 8, got) == VfsError::InvalidPath);
+    CHECK(got == 0);
+
+    // --- read_file_into: caller-provided buffer without intermediate vector ---
+    std::size_t out_size = 0;
+
+    Bytes dst(raw_payload.size(), 0);
+    CHECK(vfs.read_file_into("data/range.bin", dst.data(), dst.size(), out_size) == VfsError::Ok);
+    CHECK(out_size == raw_payload.size());
+    CHECK(std::memcmp(dst.data(), raw_payload.data(), raw_payload.size()) == 0);
+
+    // Oversized capacity: only out_size bytes written, canary tail preserved.
+    Bytes big(raw_payload.size() + 16, 0xAB);
+    CHECK(vfs.read_file_into("DATA\\RANGE.BIN", big.data(), big.size(), out_size) == VfsError::Ok);
+    CHECK(out_size == raw_payload.size());
+    CHECK(std::memcmp(big.data(), raw_payload.data(), raw_payload.size()) == 0);
+    for (std::size_t i = raw_payload.size(); i < big.size(); ++i) {
+        CHECK(big[i] == 0xAB);
+    }
+
+    // Too-small capacity is rejected without touching the buffer.
+    Bytes small(raw_payload.size() - 1, 0xCD);
+    CHECK(vfs.read_file_into("data/range.bin", small.data(), small.size(), out_size) ==
+          VfsError::Unsupported);
+    CHECK(out_size == 0);
+    for (const std::uint8_t b : small) {
+        CHECK(b == 0xCD);
+    }
+
+    // LZ4 entries decompress straight into the destination buffer.
+    Bytes lz_dst(lz4_payload.size(), 0);
+    CHECK(vfs.read_file_into("data/rangelz4.bin", lz_dst.data(), lz_dst.size(), out_size) ==
+          VfsError::Ok);
+    CHECK(out_size == lz4_payload.size());
+    CHECK(lz_dst == lz4_payload);
+    CHECK(vfs.read_file_into("data/rangelz4.bin", lz_dst.data(), lz_dst.size() - 1, out_size) ==
+          VfsError::Unsupported);
+    CHECK(out_size == 0);
+
+    // Empty entries (both compressions) succeed with a zero-size output.
+    CHECK(vfs.read_file_into("data/empty.bin", nullptr, 0, out_size) == VfsError::Ok);
+    CHECK(out_size == 0);
+    CHECK(vfs.read_file_into("data/emptylz4.bin", nullptr, 0, out_size) == VfsError::Ok);
+    CHECK(out_size == 0);
+
+    // Non-empty entries reject null destinations.
+    CHECK(vfs.read_file_into("data/range.bin", nullptr, raw_payload.size(), out_size) ==
+          VfsError::Unsupported);
+    CHECK(out_size == 0);
+
+    // Error propagation.
+    CHECK(vfs.read_file_into("missing.bin", dst.data(), dst.size(), out_size) == VfsError::NotFound);
+    CHECK(out_size == 0);
+    CHECK(vfs.read_file_into("../escape", dst.data(), dst.size(), out_size) == VfsError::InvalidPath);
+    CHECK(out_size == 0);
+}
+
+// ---------------------------------------------------------------------------
 // CompositeVfs
 // ---------------------------------------------------------------------------
 
@@ -1601,6 +1742,7 @@ int main() {
     test_loose_dir();
     test_rgssad();
     test_pxp();
+    test_pxp_range_reads();
     test_composite();
 
     if (g_failures > 0) {

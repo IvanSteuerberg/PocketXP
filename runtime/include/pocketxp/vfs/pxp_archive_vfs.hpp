@@ -111,6 +111,19 @@ public:
     bool exists(const std::string& path) const override;
     VfsError stat(const std::string& path, VfsEntry& out) const override;
     VfsError read_file(const std::string& path, std::vector<std::uint8_t>& out) const override;
+    // Reads (and decompresses if LZ4) `path` directly into a caller-provided buffer
+    // of capacity `dst_capacity`, avoiding an intermediate full-size vector allocation.
+    VfsError read_file_into(const std::string& path,
+                            std::uint8_t* dst,
+                            std::size_t dst_capacity,
+                            std::size_t& out_size) const;
+    // Reads a byte range from an uncompressed (Compression::None) entry without
+    // allocating a full-file buffer. Returns Unsupported for compressed entries.
+    VfsError read_slice(const std::string& path,
+                        std::uint64_t offset,
+                        std::uint8_t* dst,
+                        std::size_t len,
+                        std::size_t& out_read) const;
     std::vector<VfsEntry> list_prefix(const std::string& prefix) const override;
 
     // Parses the decompressed TEX_PICA payload of `path`.

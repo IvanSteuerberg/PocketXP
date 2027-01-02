@@ -670,6 +670,80 @@ void run_game_e2e(pocketxp::ruby::CRubyVm& vm,
               "pxp TEX_PICA FileTest.exist? with .png extension");
         CHECK(engine.eval("File.exist?('Audio/BGM/theme.wav')", "(alias_aud)", 1).output == "true",
               "pxp AUD_ADPCM File.exist? with .wav extension");
+        const auto stream_ev = engine.eval(R"RUBY(
+          path = 'Data/stream_test.bin'
+          raise 'expected VfsReadStream for >64KiB entry' unless File.open(path, 'rb') { |io| io.is_a?(PocketXP::VfsReadStream) }
+
+          # Validate VfsReadStream.open(path, mode) block semantics & read-only guard.
+          saved_io = nil
+          PocketXP::VfsReadStream.open(path, 'rb') do |io|
+            saved_io = io
+            raise 'stream should be open' if io.closed?
+          end
+          raise 'block form must auto-close stream' unless saved_io && saved_io.closed?
+          bad_mode_ok = false
+          begin
+            PocketXP::VfsReadStream.open(path, 'wb')
+          rescue ArgumentError
+            bad_mode_ok = true
+          end
+          raise 'expected ArgumentError on write mode' unless bad_mode_ok
+
+          # Validate seek, pos, tell, read(len, outbuf), outbuf TypeError, getc across
+          # the 16 KiB read-ahead boundary, and readpartial EOFError semantics.
+          File.open(path, 'rb') do |io|
+            raise 'unexpected size' unless io.size == 80 * 1024
+            # Check exact xorshift32 sequence byte-for-byte around and across 16 KiB boundary.
+            io.seek(16370, IO::SEEK_SET)
+            raise 'pos mismatch' unless io.pos == 16370 && io.tell == 16370
+            bytes = []
+            32.times { bytes << io.getc }
+            raise 'getc count mismatch' unless bytes.length == 32 && io.pos == 16402
+            io.seek(16370, IO::SEEK_SET)
+            raw = io.read(32)
+            raise 'getc vs read mismatch across 16KiB boundary' unless raw.bytes == bytes
+
+            # Relative seek + read(n, outbuf) + non-String outbuf TypeError.
+            io.seek(-10, IO::SEEK_CUR)
+            raise 'SEEK_CUR mismatch' unless io.pos == 16392
+            buf = String.new(encoding: Encoding::ASCII_8BIT)
+            ret = io.read(16, buf)
+            raise 'read outbuf identity mismatch' unless ret.equal?(buf) && buf.bytesize == 16
+            bad_buf_ok = false
+            begin
+              io.read(4, 123)
+            rescue TypeError
+              bad_buf_ok = true
+            end
+            raise 'expected TypeError on non-String outbuf' unless bad_buf_ok
+
+            # EOF + readpartial(0) + readpartial(len > 0) raising EOFError.
+            io.seek(-10, IO::SEEK_END)
+            part = io.readpartial(16)
+            raise 'readpartial short tail mismatch' unless part.bytesize == 10 && io.eof?
+            raise 'readpartial(0) at EOF should return empty string' unless io.readpartial(0) == ''
+            eof_ok = false
+            begin
+              io.readpartial(1)
+            rescue EOFError
+              eof_ok = true
+            end
+            raise 'expected EOFError from readpartial at EOF' unless eof_ok
+            raise 'read(1) at EOF should return nil' unless io.read(1).nil?
+          end
+
+          # Marshal.load directly from a VFS stream (both VfsReadStream and File.open).
+          mpath = 'Data/stream_marshal.rxdata'
+          obj1 = PocketXP::VfsReadStream.open(mpath, 'rb') { |io| Marshal.load(io) }
+          obj2 = File.open(mpath, 'rb') { |io| Marshal.load(io) }
+          raise 'marshal mismatch' unless obj1 == obj2 && obj1['tag'] == 'pxp-stream' && obj1['items'].length == 16
+          true
+        )RUBY", "(vfs_stream_regression)", 1);
+        if (!stream_ev.ok) {
+            std::fprintf(stderr, "FAIL (%s vfs_stream): %s: %s\n", label.c_str(),
+                         stream_ev.error_class.c_str(), stream_ev.error_message.c_str());
+        }
+        CHECK(stream_ev.ok, "pxp VfsReadStream seek/getc/readpartial/Marshal.load regression");
     }
     CHECK(run.scripts_rewritten >= 1, (label + ": Ruby 1.8 SyntaxError auto-rewritten").c_str());
     CHECK(engine.frame_index() >= 14, (label + ": transition(4) + 10 frames executed").c_str());
@@ -751,11 +825,34 @@ int main(int argc, char* argv[]) {
     write_synthetic_windowskin(game_dir / "Graphics" / "Windowskins" / "skin.png");
     write_synthetic_wav(game_dir / "Audio" / "BGM" / "theme.wav");
 
+    // Incompressible 80 KiB binary payload stays CompressionType::None inside .pxp
+    // so File.open exercises direct_pxp streaming and the 16 KiB read-ahead buffer.
+    {
+        std::vector<std::uint8_t> stream_bytes(80U * 1024U);
+        std::uint32_t state = 0x12345678U;
+        for (auto& b : stream_bytes) {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            b = static_cast<std::uint8_t>(state & 0xFFU);
+        }
+        std::ofstream ofs(game_dir / "Data" / "stream_test.bin", std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(stream_bytes.data()),
+                  static_cast<std::streamsize>(stream_bytes.size()));
+    }
+
     pocketxp::ruby::CRubyVm vm;
     char arg0[] = "test_ruby_rgss_e2e";
     char* vm_argv[2] = {arg0, nullptr};
     CHECK(vm.init(1, vm_argv), "CRubyVm::init");
     CHECK(build_scripts_rxdata(vm, game_dir / "Data" / "Scripts.rxdata"), "build Scripts.rxdata");
+    {
+        const std::string mpath = (game_dir / "Data" / "stream_marshal.rxdata").string();
+        const std::string mscript =
+            "File.binwrite('" + mpath +
+            "', Marshal.dump({ 'tag' => 'pxp-stream', 'items' => (1..16).map { |i| i * 3 } }))";
+        CHECK(vm.eval(mscript, "(build_stream_marshal)", 1).ok, "build stream_marshal.rxdata");
+    }
 
     // 1. Run from loose game directory.
     run_game_e2e(vm, "loose", game_dir, save_dir_loose, false);

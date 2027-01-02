@@ -51,6 +51,7 @@ public:
                                std::size_t data_size,
                                std::uint32_t row_stride_bytes) override;
     void destroy_texture(pal::TextureHandle handle) override;
+    bool texture_alive(pal::TextureHandle handle) const override;
 
     void draw_quad(const pal::SpriteDrawCmd& cmd) override;
     void set_viewport(const pal::ViewportRect& viewport) override;
@@ -108,6 +109,7 @@ private:
     void configure_tev_for_cmd(const pal::SpriteDrawCmd& cmd);
     void configure_blend(pal::BlendType blend_type);
     void emit_quad_vertices(const Vertex2D verts[6]);
+    void flush_vbo() noexcept;
     void touch_lru(std::uint64_t id, TextureEntry& entry);
     void evict_for_bytes(std::size_t incoming_bytes, bool force_one = false);
     void blit_scene_to_top_screen();
@@ -139,6 +141,7 @@ private:
     Vertex2D* vbo_ = nullptr;
     std::size_t vbo_capacity_ = 0;
     std::size_t vbo_cursor_ = 0;
+    std::size_t vbo_flush_cursor_ = 0;
 
     C3D_RenderTarget* top_target_ = nullptr;
     C3D_RenderTarget* bot_target_ = nullptr;

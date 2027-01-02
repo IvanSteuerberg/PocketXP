@@ -138,6 +138,9 @@ public:
                                        std::size_t data_size,
                                        std::uint32_t row_stride_bytes) = 0;
     virtual void destroy_texture(TextureHandle handle) = 0;
+    // Returns true when `handle` still refers to a live GPU texture. Backends that evict
+    // textures from an LRU pool override this so callers can detect stale handles.
+    virtual bool texture_alive(TextureHandle handle) const { return handle.valid(); }
 
     virtual void draw_quad(const SpriteDrawCmd& cmd) = 0;
     virtual void set_viewport(const ViewportRect& viewport) = 0;
