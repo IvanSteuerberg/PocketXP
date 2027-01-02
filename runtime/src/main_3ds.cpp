@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <malloc.h>
 #include <sys/stat.h>
+#include <unwind.h>
 
 #include <algorithm>
 #include <array>
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <string>
 #include <vector>
 
@@ -24,11 +26,14 @@
 #include "pocketxp/ruby/engine.hpp"
 #include "sprite2d_embedded.h"
 
-// Enlarge main thread stack for CRuby recursion and Marshal.load on 3DS.
-u32 __stacksize__ = 4 * 1024 * 1024;
-// Reserve 20 MiB for linearAlloc (swizzled textures, VBO, HUD, ndsp audio) so CRuby
-// receives the remaining application FCRAM instead of losing 32 MiB to libctru's default cap.
-u32 __ctru_linear_heap_size = 20 * 1024 * 1024;
+// Keep 2 MiB for CRuby recursion and Marshal.load on the main thread.
+// 16 MiB linear heap keeps large Marshal/TEX_PICA/script buffers out of newlib FCRAM.
+u32 __stacksize__ = 2 * 1024 * 1024;
+u32 __ctru_linear_heap_size = 16 * 1024 * 1024;
+extern "C" {
+const char* rb_sourcefile(void);
+int rb_sourceline(void);
+}
 #endif
 
 namespace {
@@ -93,6 +98,17 @@ private:
     u64 boot_ms_ = 0;
     std::FILE* fp_ = nullptr;
 };
+
+#if defined(POCKETXP_HAS_RUBY) && POCKETXP_HAS_RUBY
+_Unwind_Reason_Code trace_unwind_cb(struct _Unwind_Context* ctx, void* arg) {
+    auto* logger = static_cast<DeviceLogger*>(arg);
+    const uintptr_t pc = _Unwind_GetIP(ctx);
+    if (pc != 0 && logger) {
+        logger->logf("  bt_pc=0x%08lx", static_cast<unsigned long>(pc));
+    }
+    return _URC_NO_REASON;
+}
+#endif
 
 #if defined(POCKETXP_HAS_RUBY) && POCKETXP_HAS_RUBY
 void ensure_dir(const char* path) {
@@ -643,6 +659,57 @@ int main(int argc, char* argv[]) {
 
     DeviceLogger logger;
     logger.open(kLogPath);
+    // Restore the previous handler before the stack-owned logger goes away.
+    static DeviceLogger* s_term_logger = nullptr;
+    s_term_logger = &logger;
+    struct RestoreTerminate {
+        std::terminate_handler old_handler;
+        ~RestoreTerminate() {
+            std::set_terminate(old_handler);
+            s_term_logger = nullptr;
+        }
+    };
+    const RestoreTerminate restore_terminate{std::set_terminate([]() {
+        if (s_term_logger) {
+            try {
+                const auto eptr = std::current_exception();
+                if (eptr) {
+                    try {
+                        std::rethrow_exception(eptr);
+                    } catch (const std::exception& ex) {
+                        s_term_logger->logf("FATAL: std::terminate exception=%s", ex.what());
+                    } catch (...) {
+                        s_term_logger->logf("FATAL: std::terminate unknown exception");
+                    }
+                } else {
+                    s_term_logger->logf("FATAL: std::terminate called without active exception");
+                }
+#if defined(POCKETXP_HAS_RUBY) && POCKETXP_HAS_RUBY
+                const struct mallinfo mi = ::mallinfo();
+                std::size_t max_blk = 0;
+                for (std::size_t sz = 24u * 1024u * 1024u; sz >= 4096u; sz /= 2u) {
+                    void* volatile p = std::malloc(sz);
+                    if (p != nullptr) {
+                        max_blk = sz;
+                        std::free(const_cast<void*>(p));
+                        break;
+                    }
+                }
+                s_term_logger->logf("FATAL_MEM arena=%lu used=%lu free=%lu max_contig~=%lu lin_free=%llu",
+                                    static_cast<unsigned long>(static_cast<unsigned int>(mi.arena)),
+                                    static_cast<unsigned long>(static_cast<unsigned int>(mi.uordblks)),
+                                    static_cast<unsigned long>(static_cast<unsigned int>(mi.fordblks)),
+                                    static_cast<unsigned long>(max_blk),
+                                    static_cast<unsigned long long>(linearSpaceFree()));
+                const char* sf = rb_sourcefile();
+                s_term_logger->logf("FATAL_RUBY loc=%s:%d", sf ? sf : "(null)", rb_sourceline());
+                _Unwind_Backtrace(trace_unwind_cb, s_term_logger);
+#endif
+            } catch (...) {
+            }
+        }
+        std::abort();
+    })};
 
     bool is_new_3ds = false;
     const Result model_res = APT_CheckNew3DS(&is_new_3ds);
@@ -928,7 +995,9 @@ int main(int argc, char* argv[]) {
         if (hud_dirty || frame_idx == 0 || (frame_idx % 15ULL) == 0ULL) {
             push_hud(frame_idx);
         }
-        if (frame_idx == 1 || (frame_idx > 0 && (frame_idx % 60ULL) == 0ULL)) {
+        if (frame_idx == 1 || frame_idx == 10 || frame_idx == 30 ||
+            (frame_idx >= 60 && frame_idx <= 160 && (frame_idx % 10ULL) == 0ULL) ||
+            (frame_idx > 0 && (frame_idx % 60ULL) == 0ULL)) {
             log_telemetry("telemetry", frame_idx);
         }
     };
@@ -1002,8 +1071,17 @@ int main(int argc, char* argv[]) {
     }
 
     if (autorun.enabled && !autorun.screenshot_path.empty()) {
+        if (!run.ok && run.error_class == "NoMemoryError") {
+            vm.run_gc();
+        }
         std::string ss_err;
-        if (engine.save_screenshot(autorun.screenshot_path, &ss_err)) {
+        bool saved = false;
+        try {
+            saved = engine.save_screenshot(autorun.screenshot_path, &ss_err);
+        } catch (const std::exception& ex) {
+            ss_err = ex.what();
+        }
+        if (saved) {
             logger.logf("screenshot_saved path=%s bytes=%llu",
                         autorun.screenshot_path.c_str(),
                         file_size_bytes(autorun.screenshot_path));

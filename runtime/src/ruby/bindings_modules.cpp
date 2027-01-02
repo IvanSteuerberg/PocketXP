@@ -8,7 +8,6 @@
 #include <fstream>
 #include <memory>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 #include "pocketxp/input/input_manager.hpp"
@@ -812,61 +811,15 @@ bool is_non_ascii_valid_utf8(const char* data, long len) noexcept {
     return has_non_ascii;
 }
 
-void retag_valid_utf8_strings(VALUE val, std::unordered_set<VALUE>& visited);
-
-int retag_hash_cb(VALUE key, VALUE value, VALUE arg) {
-    auto* visited = reinterpret_cast<std::unordered_set<VALUE>*>(arg);
-    retag_valid_utf8_strings(key, *visited);
-    retag_valid_utf8_strings(value, *visited);
-    return ST_CONTINUE;
-}
-
-int retag_ivar_cb(ID, VALUE value, VALUE arg) {
-    auto* visited = reinterpret_cast<std::unordered_set<VALUE>*>(arg);
-    retag_valid_utf8_strings(value, *visited);
-    return ST_CONTINUE;
-}
-
-// Ruby 1.8 .rxdata archives omit encoding ivars on Strings, so CRuby 3.1
-// Marshal.load tags them ASCII-8BIT even when they contain valid UTF-8 text.
-// Scripts that split text with `scan(/./m)` then break multi-byte characters
-// into invalid single bytes rendered as "??". Re-tag only non-frozen ASCII-8BIT
-// strings containing valid multi-byte UTF-8 sequences; invalid binary blobs and
-// Table/Color/Tone/Rect TypedData payloads stay untouched.
-void retag_valid_utf8_strings(VALUE val, std::unordered_set<VALUE>& visited) {
-    if (SPECIAL_CONST_P(val)) return;
-    const int t = TYPE(val);
-    if (t == T_STRING) {
-        if (!OBJ_FROZEN(val) && rb_enc_get_index(val) == rb_ascii8bit_encindex()) {
-            const char* ptr = RSTRING_PTR(val);
-            const long len = RSTRING_LEN(val);
-            if (ptr && len > 0 && is_non_ascii_valid_utf8(ptr, len)) {
-                rb_enc_associate(val, rb_utf8_encoding());
-            }
-        }
-        return;
+// Marshal's visitor sees each decoded string without a second recursive walk
+// or a heap-sized set of visited objects. Always return the original object.
+VALUE retag_marshaled_string(VALUE val, VALUE, int, const VALUE*, VALUE) {
+    if (RB_TYPE_P(val, T_STRING) && !OBJ_FROZEN(val) &&
+        rb_enc_get_index(val) == rb_ascii8bit_encindex() &&
+        is_non_ascii_valid_utf8(RSTRING_PTR(val), RSTRING_LEN(val))) {
+        rb_enc_associate(val, rb_utf8_encoding());
     }
-    if (t != T_ARRAY && t != T_HASH && t != T_OBJECT && t != T_STRUCT) {
-        return;
-    }
-    if (!visited.insert(val).second) {
-        return;
-    }
-    if (t == T_ARRAY) {
-        const long n = RARRAY_LEN(val);
-        for (long i = 0; i < n; ++i) {
-            retag_valid_utf8_strings(rb_ary_entry(val, i), visited);
-        }
-    } else if (t == T_HASH) {
-        rb_hash_foreach(val, retag_hash_cb, reinterpret_cast<VALUE>(&visited));
-    } else if (t == T_STRUCT) {
-        const long n = RSTRUCT_LEN(val);
-        for (long i = 0; i < n; ++i) {
-            retag_valid_utf8_strings(RSTRUCT_GET(val, i), visited);
-        }
-    } else if (t == T_OBJECT) {
-        rb_ivar_foreach(val, retag_ivar_cb, reinterpret_cast<VALUE>(&visited));
-    }
+    return val;
 }
 
 VALUE rgss_load_data(VALUE, VALUE path) {
@@ -890,11 +843,7 @@ VALUE rgss_load_data(VALUE, VALUE path) {
     }
     VALUE raw = rb_str_new(reinterpret_cast<const char*>(bytes.data()),
                            static_cast<long>(bytes.size()));
-    VALUE mMarshal = rb_const_get(rb_cObject, rb_intern("Marshal"));
-    VALUE result = rb_funcall(mMarshal, rb_intern("load"), 1, raw);
-    std::unordered_set<VALUE> visited;
-    retag_valid_utf8_strings(result, visited);
-    return result;
+    return load_rgss_marshal(raw);
 }
 
 VALUE rgss_save_data(VALUE, VALUE obj, VALUE path) {
@@ -958,6 +907,12 @@ VALUE rgss_msgbox_fn(int argc, VALUE* argv, VALUE) {
 }
 
 }  // namespace
+
+VALUE load_rgss_marshal(VALUE source) {
+    VALUE visitor = rb_proc_new(retag_marshaled_string, Qnil);
+    return rb_funcall(rb_const_get(rb_cObject, rb_intern("Marshal")), rb_intern("load"),
+                      2, source, visitor);
+}
 
 void detach_all_live_bitmaps();
 

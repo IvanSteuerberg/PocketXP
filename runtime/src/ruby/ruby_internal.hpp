@@ -152,6 +152,7 @@ rgss::Viewport* get_optional_viewport(VALUE obj);
 // Value conversion helpers.
 std::string rb_value_to_utf8_string(VALUE v);
 std::string rb_value_to_bytes(VALUE v);
+VALUE load_rgss_marshal(VALUE source);
 bool rb_to_bool(VALUE v) noexcept;
 double rb_to_double(VALUE v);
 std::int32_t rb_to_i32(VALUE v);

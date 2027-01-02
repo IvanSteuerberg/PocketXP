@@ -81,7 +81,7 @@ void write_synthetic_wav(const fs::path& path, std::uint32_t sample_rate = 22050
 
 void write_synthetic_tileset(const fs::path& path) {
     const std::uint32_t w = 256;
-    const std::uint32_t h = 64;
+    const std::uint32_t h = 1024;  // 1 MiB RGBA8 exercises streamed TEX_PICA.
     std::vector<std::uint8_t> rgba(w * h * 4, 255);
     for (std::uint32_t y = 0; y < h; ++y) {
         for (std::uint32_t x = 0; x < w; ++x) {
@@ -247,6 +247,42 @@ main_src = <<~'MAIN'
   raise 'IO.binread failed' unless IO.binread('Game.ini').include?('SyntheticE2E')
   opened_txt = File.open('Game.ini', 'rb') { |f| f.read }
   raise 'File.open block failed' unless opened_txt.include?('SyntheticE2E')
+
+  # Exercise the native stream, including its seek and EOF rules, even for
+  # archives small enough for File.open to normally return StringIO.
+  stream = PocketXP::VfsReadStream.open('Game.ini')
+  buf = 'stale'.dup
+  raise 'stream read into buffer' unless stream.read(3, buf).equal?(buf) && buf == '[Ga'
+  stream.seek(-2, IO::SEEK_CUR)
+  raise 'stream seek' unless stream.readpartial(3) == 'Gam'
+  stream.seek(0, IO::SEEK_END)
+  raise 'stream EOF' unless stream.eof? && stream.read(0) == '' && stream.read(1).nil?
+  raise 'stream buffer EOF' unless stream.read(nil, buf).equal?(buf) && buf.empty?
+  begin
+    stream.readpartial(1)
+    raise 'readpartial missed EOF'
+  rescue EOFError
+  end
+  stream.rewind
+  raise 'stream rewind' unless stream.getbyte == 91 && stream.pos == 1
+  stream.close
+  raise 'stream close' unless stream.closed?
+  begin
+    stream.read
+    raise 'read after close'
+  rescue IOError
+  end
+
+  File.open('Data/range.bin', 'rb') do |io|
+    raise 'range first byte' unless io.getbyte == 65
+    io.seek(8190)
+    raise 'range crosses cache boundary' unless io.read(6) == 'ABCDEF'
+    io.seek(-3, IO::SEEK_END)
+    raise 'range tail' unless io.read(7) == 'XYZ' && io.eof?
+    io.rewind
+    raise 'range direct read' unless io.read(8192).end_with?('AB')
+    raise 'range after direct read' unless io.read(4) == 'CDEF'
+  end
 
   # Ruby 1.8 IO#getc / IO#readchar return Integer bytes (RGSS1 semantics)
   vfs_getc = File.open('Game.ini', 'rb') do |f|
@@ -463,6 +499,9 @@ main_src = <<~'MAIN'
   raw_bin = "\xFF\xFE\x00\x01".dup.force_encoding(Encoding::ASCII_8BIT)
   save_data({ 'score' => 777, 'pos' => Rect.new(1, 2, 3, 4), 'txt' => legacy_utf8, 'bin' => raw_bin }, 'e2e_save.rxdata')
   loaded = load_data('e2e_save.rxdata')
+  nested = load_data('Data/legacy.rxdata')
+  raise 'streamed encoding' unless nested[0].encoding == Encoding::UTF_8 && nested[0].length == 5
+  raise 'streamed references' unless nested[1].equal?(nested) && nested[2].equal?(nested[0])
   raise 'save/load mismatch' unless loaded['score'] == 777 && loaded['pos'] == Rect.new(1, 2, 3, 4)
   raise 'load_data UTF-8 retag failed' unless loaded['txt'].encoding == Encoding::UTF_8 && loaded['txt'].scan(/./m).length == 5
   raise 'load_data binary corrupted' unless loaded['bin'].encoding == Encoding::ASCII_8BIT && loaded['bin'].bytes == [0xFF, 0xFE, 0x00, 0x01]
@@ -584,7 +623,11 @@ entries = [
   [102, 'LegacyEarlyExit', Zlib::Deflate.deflate(legacy_early_exit_src)],
   [103, 'Main', Zlib::Deflate.deflate(main_src)]
 ]
-File.binwrite('__DEST_PATH__', Marshal.dump(entries))
+dest = '__DEST_PATH__'
+File.binwrite(dest, Marshal.dump(entries))
+legacy = ["pidi\xC3\xB3".b]
+legacy << legacy << legacy[0]
+File.binwrite(File.join(File.dirname(dest), 'legacy.rxdata'), Marshal.dump(legacy))
 'ok'
 )RUBY";
 
@@ -644,6 +687,20 @@ void run_game_e2e(pocketxp::ruby::CRubyVm& vm,
 
     if (expect_tex_pica) {
         std::string bmp_err;
+        auto tiles = engine.resolve_bitmap("Graphics/Tilesets/test_tiles", &bmp_err);
+        CHECK(tiles && tiles->is_static_packed(), "large packed texture resolves");
+        if (tiles) {
+            CHECK(tiles->resident_packed_bytes() == 0, "no retained CPU copy after upload");
+            auto handle = tiles->pages().front().handle;
+            CHECK(gfx.texture_alive(handle), "initial upload from archive scratch");
+            gfx.destroy_texture(handle);
+            tiles->sync_to_backend(gfx);
+            CHECK(gfx.texture_alive(tiles->pages().front().handle), "reload after eviction");
+            CHECK(tiles->get_pixel(17, 0).red() == 48, "random tile read after GPU reload");
+            tiles->set_pixel(0, 0, pocketxp::rgss::Color(1, 2, 3, 255));
+            CHECK(!tiles->is_static_packed() && tiles->get_pixel(255, 1023).red() == 88,
+                  "copy-on-write preserves final tile");
+        }
         auto tex_bmp = engine.resolve_bitmap("Graphics/Characters/hero", &bmp_err);
         CHECK(tex_bmp != nullptr, "pxp TEX_PICA hero bitmap resolved");
         if (tex_bmp) {
@@ -733,6 +790,9 @@ int main(int argc, char* argv[]) {
     fs::create_directories(save_dir_loose);
     fs::create_directories(save_dir_pxp);
 
+    // .bin stays uncompressed, so the packed run uses positioned reads.
+    write_text_file(game_dir / "Data" / "range.bin",
+                    std::string(8191, 'A') + "BCDEF" + std::string(60000, 'G') + "XYZ");
     write_text_file(game_dir / "Game.ini",
                     "[Game]\n"
                     "Title=SyntheticE2E\n"
