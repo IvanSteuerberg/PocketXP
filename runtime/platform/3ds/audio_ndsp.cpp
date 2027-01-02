@@ -683,7 +683,7 @@ struct AudioNdsp::Impl {
     void stop_se_voice(int i) {
         SeVoiceSlot& v = se_voices[i];
         const bool maybe_dma_active =
-            v.active && (v.wave_buf.status != NDSP_WBUF_DONE || ndspChnIsPlaying(v.ch));
+            (v.active && v.wave_buf.status != NDSP_WBUF_DONE) || ndspChnIsPlaying(v.ch);
         ndspChnWaveBufClear(v.ch);
         if (v.owned_linear_buf != nullptr) {
             if (maybe_dma_active) {

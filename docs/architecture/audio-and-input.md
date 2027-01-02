@@ -35,7 +35,7 @@ To avoid stealing ARM11 cycles from the CRuby VM on Core 0, PocketXP runs audio 
 3. **WAV PCM:** Streamed or cached directly as `NDSP_FORMAT_MONO_PCM16` / `NDSP_FORMAT_STEREO_PCM16`.
 4. **MIDI:** Not synthesized in real time on 3DS (SoundFont RAM/CPU cost is prohibitive); offline pre-rendering prior to `.pxp` packing is recommended.
 
-All `ndspWaveBuf` payloads MUST be allocated via `linearAlloc` and flushed with `DSP_FlushDataCache` (rounded to cache-line bounds for ADPCM streams) prior to `ndspChnWaveBufAdd`.[^libctru-ndsp] Cached SE buffers shared with active DSP voices track ownership (`borrowed_linear_buf`) and defer `linearFree` by 15 ms after channel reset to eliminate DSP DMA use-after-free races; live audio metrics are exposed via atomic telemetry getters.
+All `ndspWaveBuf` payloads MUST be allocated via `linearAlloc` and flushed with `DSP_FlushDataCache` (rounded to full frame/cache bounds for ADPCM streams) prior to `ndspChnWaveBufAdd`.[^libctru-ndsp] Both cached SE buffers (`borrowed_linear_buf`) and per-voice ADPCM SE buffers (`owned_linear_buf`) defer `linearFree` by 15 ms after `ndspChnWaveBufClear` whenever a DSP voice may still be performing DMA, eliminating DSP DMA use-after-free races; `AUD_ADPCM` streams honor `start_pos_samples` via frame-aligned `AdpcmBlockStreamer::seek_sample`, and live audio metrics are exposed via atomic telemetry getters.
 
 # Input, Touch-to-Mouse, and Soft Keyboard
 

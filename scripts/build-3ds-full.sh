@@ -33,6 +33,10 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         --jobs|-j)
+            if [[ $# -lt 2 ]] || ! [[ "$2" =~ ^[1-9][0-9]*$ ]]; then
+                echo "ERROR: $1 requires a positive integer job count" >&2
+                exit 2
+            fi
             JOBS="$2"
             shift 2
             ;;
