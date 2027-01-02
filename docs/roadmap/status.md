@@ -18,7 +18,7 @@ sources:
 
 The previous emulator run reached frame 90, then terminated during a packed texture load. The last asset needed a 1 MiB page while the allocation probe succeeded at only 768 KiB, despite 12.9 MiB free in the heap. This is consistent with fragmentation. The metrics below describe earlier builds.
 
-The candidate uses 2 MiB of stack and a 16 MiB linear heap. For packed textures of at least 256 KiB, the bitmap retains descriptors and reloads from the mounted archive. A single-page texture uploads from the initial scratch buffer. CPU reads, copy-on-write and evicted GPU handles can reload the payload. A compressed multi-page texture still requires inflating the whole block per page access.
+The candidate uses 2 MiB of stack and a 16 MiB linear heap. For packed textures of at least 256 KiB, the bitmap retains descriptors and reloads from the mounted archive. A single-page texture uploads from the initial scratch buffer. CPU reads, copy-on-write and evicted GPU handles can reload the payload. On 3DS, CPU reads first try the live texture's linear memory. For compressed grids the metadata scan validates the full block using a 64 KiB history window and an 8 KiB input buffer. Loading one page then replays the compressed prefix through that page. This bounds scratch space but repeated cache misses on later pages may still be costly.
 
 Before integration, rebuild the host and run CTest, then build both 3DS configurations. Use the full Ruby-enabled binary for the 450-frame autorun. Check for `POCKETXP_3DS_LIVE_DONE ok=1 frames=450`, inspect the captured frame for missing textures, and compare heap, linear memory and eviction counts at frames 90, 120 and 420. The candidate has not yet passed this gate.
 
