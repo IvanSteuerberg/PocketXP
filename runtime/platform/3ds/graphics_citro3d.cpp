@@ -14,7 +14,7 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 constexpr std::size_t kVboVertexCapacity = 18432;  // 3072 quads per frame (~811 KB linear RAM)
-constexpr std::size_t kLinearHeadroomFloorBytes = 4ULL * 1024ULL * 1024ULL;
+constexpr std::size_t kLinearHeadroomFloorBytes = 2ULL * 1024ULL * 1024ULL;
 constexpr std::uint16_t kHudTexPotW = 512;
 constexpr std::uint16_t kHudTexPotH = 256;
 constexpr u32 kDisplayTransferFlags =
@@ -319,6 +319,11 @@ void GraphicsCitro3DBackend::evict_for_bytes(std::size_t incoming_bytes, bool fo
             }
         }
         if (victim_lru == lru_.end()) {
+            // While mid-frame, evicting a texture used in the current epoch only
+            // defers deletion until next frame while trashing active draw state.
+            if (in_frame_ && force_one) {
+                break;
+            }
             victim_lru = std::prev(lru_.end());
         }
         const std::uint64_t victim_id = *victim_lru;
@@ -378,18 +383,25 @@ pal::TextureHandle GraphicsCitro3DBackend::create_texture(const pal::BitmapDesc&
     entry.pot_h = h_pot;
     entry.format = desc.format;
     entry.byte_size = tex_bytes;
+    entry.packed = desc.pre_swizzled && initial_data && data_size == tex_bytes;
     entry.last_used_frame = render_epoch_;
 
     // C3D_TexInit allocates in linearAlloc FCRAM (never depleting the 6 MB VRAM pool).
-    if (!C3D_TexInit(&entry.tex, w_pot, h_pot, to_gpu_texcolor(desc.format))) {
-        evict_for_bytes(tex_bytes, true);
-        if (!in_frame_) {
+    bool tex_ok = C3D_TexInit(&entry.tex, w_pot, h_pot, to_gpu_texcolor(desc.format));
+    if (!tex_ok && !in_frame_) {
+        while (!tex_ok && !lru_.empty()) {
+            evict_for_bytes(tex_bytes, true);
             C3D_FrameSync();
             flush_pending_deletes();
+            tex_ok = C3D_TexInit(&entry.tex, w_pot, h_pot, to_gpu_texcolor(desc.format));
         }
-        if (!C3D_TexInit(&entry.tex, w_pot, h_pot, to_gpu_texcolor(desc.format))) {
-            return {};
-        }
+    } else if (!tex_ok) {
+        // Mid-frame allocation failure: schedule one older-epoch texture for
+        // deferred deletion so the next frame recovers linear headroom cleanly.
+        evict_for_bytes(tex_bytes, true);
+    }
+    if (!tex_ok) {
+        return {};
     }
     C3D_TexSetFilter(&entry.tex, GPU_NEAREST, GPU_NEAREST);
     C3D_TexSetWrap(&entry.tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
@@ -503,6 +515,17 @@ void GraphicsCitro3DBackend::destroy_texture(pal::TextureHandle handle) {
 
 bool GraphicsCitro3DBackend::texture_alive(pal::TextureHandle handle) const {
     return handle.valid() && textures_.find(handle.id) != textures_.end();
+}
+
+const std::uint8_t* GraphicsCitro3DBackend::packed_texture_data(
+    pal::TextureHandle handle, std::size_t size) const {
+    const auto it = textures_.find(handle.id);
+    if (it == textures_.end() || !it->second.packed || it->second.byte_size != size) {
+        return nullptr;
+    }
+    // Sampled textures are allocated in CPU-visible linear RAM. They are
+    // never GPU render targets, so there is no framebuffer readback here.
+    return static_cast<const std::uint8_t*>(it->second.tex.data);
 }
 
 void GraphicsCitro3DBackend::begin_frame() {
@@ -1118,6 +1141,10 @@ bool GraphicsCitro3DBackend::update_texture_region(pal::TextureHandle,
 }
 void GraphicsCitro3DBackend::destroy_texture(pal::TextureHandle) {}
 bool GraphicsCitro3DBackend::texture_alive(pal::TextureHandle) const { return false; }
+const std::uint8_t* GraphicsCitro3DBackend::packed_texture_data(pal::TextureHandle,
+                                                               std::size_t) const {
+    return nullptr;
+}
 void GraphicsCitro3DBackend::draw_quad(const pal::SpriteDrawCmd&) {}
 void GraphicsCitro3DBackend::set_viewport(const pal::ViewportRect&) {}
 void GraphicsCitro3DBackend::set_scissor(bool, const pal::ViewportRect&) {}

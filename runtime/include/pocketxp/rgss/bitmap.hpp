@@ -103,13 +103,22 @@ public:
     static std::unique_ptr<Bitmap> load_file(const std::string& path,
                                              pal::IGraphicsBackend* backend = nullptr,
                                              std::string* error = nullptr);
+    // A view whose owner keeps even a temporary linear-RAM allocation alive
+    // through one upload or CPU read. Nothing pins that allocation afterwards.
+    struct PackedPageData {
+        std::shared_ptr<const std::uint8_t> bytes;
+        std::size_t size = 0;
+    };
+    using PackedPageLoader = std::function<PackedPageData(std::size_t)>;
+
     // Creates a lazy static packed bitmap backed by PXP v1 TEX_PICA pre-swizzled pages.
     // Supports arbitrary 2D grids (e.g., 48k px wide strips or 24k px tall tilesets).
     static std::unique_ptr<Bitmap> from_tex_pica(
         const pal::TexPicaHeader& header,
         const std::vector<pal::TexPageDesc>& page_descs,
-        const std::vector<std::vector<std::uint8_t>>& page_payloads,
-        pal::IGraphicsBackend* backend = nullptr);
+        std::vector<std::vector<std::uint8_t>> page_payloads,
+        pal::IGraphicsBackend* backend = nullptr,
+        PackedPageLoader loader = nullptr);
 
     void attach_backend(pal::IGraphicsBackend* backend);
     void detach_backend() noexcept;
@@ -127,21 +136,6 @@ public:
     }
     bool is_static_packed() const noexcept { return static_packed_; }
 
-    // Reloads the packed TEX_PICA payload of page `index` into `out_bytes`.
-    // Engines back this with VFS archive reads so released pages can stream back
-    // from the source .pxp without keeping multi-MB copies in heap memory.
-    using PackedPageLoader =
-        std::function<bool(std::size_t page_index, std::vector<std::uint8_t>& out_bytes)>;
-
-    // Installs the on-demand packed page loader (no-op without static packed pages).
-    void set_packed_page_loader(PackedPageLoader loader) noexcept;
-    // When enabled and a loader is installed, static packed page bytes are freed
-    // right after each successful GPU upload and re-fetched on demand whenever a
-    // CPU-side read or copy-on-write mutation needs them again.
-    void release_packed_pages_after_upload(bool enable) noexcept;
-    bool packed_pages_released_after_upload() const noexcept {
-        return release_packed_pages_;
-    }
     // Bytes of packed page payloads currently resident on the CPU side (test hook).
     std::size_t resident_packed_bytes() const noexcept;
 
@@ -250,10 +244,9 @@ private:
     void init_mutable_grid(std::int32_t width, std::int32_t height);
     bool ensure_mutable();
     std::vector<std::uint8_t> decode_all_to_rgba() const;
+    std::vector<std::uint8_t> decode_region(const Rect& region) const;
     bool upload_page(BitmapPage& page, pal::IGraphicsBackend& backend);
-    // Re-fetches the packed payload of page `index` via the installed loader.
-    // Returns true when `pages_[index].raw_bytes` is usable afterwards.
-    bool reload_packed_page(std::size_t index) const;
+    const std::uint8_t* packed_page_bytes(std::size_t index, PackedPageData& scratch) const;
     static void union_rect(Rect& dst, const Rect& add) noexcept;
 
     std::int32_t width_ = 0;
@@ -264,7 +257,6 @@ private:
     std::uint16_t page_stride_y_ = 0;
     bool static_packed_ = false;
     bool disposed_ = true;
-    bool release_packed_pages_ = false;
     Font font_{};
     PackedPageLoader packed_page_loader_;
     std::vector<std::uint8_t> pixels_;  // Tightly packed RGBA8 (width_ * height_ * 4).

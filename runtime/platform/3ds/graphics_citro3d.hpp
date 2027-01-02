@@ -53,6 +53,8 @@ public:
                                std::uint32_t row_stride_bytes) override;
     void destroy_texture(pal::TextureHandle handle) override;
     bool texture_alive(pal::TextureHandle handle) const override;
+    const std::uint8_t* packed_texture_data(pal::TextureHandle handle,
+                                             std::size_t size) const override;
 
     void draw_quad(const pal::SpriteDrawCmd& cmd) override;
     void set_viewport(const pal::ViewportRect& viewport) override;
@@ -100,6 +102,7 @@ private:
         std::uint16_t pot_h = 0;
         pal::PixelFormat format = pal::PixelFormat::RGBA8888;
         std::size_t byte_size = 0;
+        bool packed = false;
         std::uint64_t last_used_frame = 0;
         std::list<std::uint64_t>::iterator lru_it;
     };

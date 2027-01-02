@@ -13,6 +13,8 @@
 #include <cctype>
 #include <unordered_map>
 #include <chrono>
+#include <climits>
+#include <new>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -539,24 +541,14 @@ std::string basename_no_ext(const std::string& path) {
     return strip_extension(base);
 }
 
-// Maps active EngineRuntime instances to their mounted PxpArchiveVfs readers so
-// VfsReadStream can stream uncompressed .pxp entries directly on all platforms
-// (and large transient Marshal buffers can bypass newlib heap on 3DS).
-std::unordered_map<const EngineRuntime*, const std::vector<std::unique_ptr<vfs::PxpArchiveVfs>>*>&
-active_pxp_mounts() {
-    static std::unordered_map<const EngineRuntime*, const std::vector<std::unique_ptr<vfs::PxpArchiveVfs>>*> m;
-    return m;
-}
-
 struct VfsStreamState {
-    static constexpr std::size_t kReadAheadSize = 16384;
-
-    const vfs::PxpArchiveVfs* direct_pxp = nullptr;
+    std::shared_ptr<const vfs::PxpArchiveVfs> direct_pxp;
+    // Marshal and legacy parsers perform many single-byte reads. Amortize SD seeks.
+    static constexpr std::size_t kReadAhead = 16384;
+    std::vector<std::uint8_t> cache;
+    std::uint64_t cache_offset = 0;
     std::string direct_path;
     std::uint64_t direct_size = 0;
-    mutable std::vector<std::uint8_t> buf_data;
-    mutable std::uint64_t buf_file_pos = 0;
-    mutable std::size_t buf_len = 0;
     std::vector<std::uint8_t> data;
 #ifdef __3DS__
     std::uint8_t* linear_buf = nullptr;
@@ -564,17 +556,6 @@ struct VfsStreamState {
 #endif
     std::uint64_t pos = 0;
     bool closed = false;
-
-    void invalidate_buffer() noexcept {
-        buf_file_pos = 0;
-        buf_len = 0;
-    }
-
-    void invalidate_buffer_if_outside(std::uint64_t target) noexcept {
-        if (buf_len == 0 || target < buf_file_pos || target >= buf_file_pos + buf_len) {
-            invalidate_buffer();
-        }
-    }
 
     const std::uint8_t* ptr() const noexcept {
 #ifdef __3DS__
@@ -591,53 +572,33 @@ struct VfsStreamState {
         return static_cast<std::uint64_t>(data.size());
     }
 
-    bool read_bytes(std::uint64_t offset, std::uint8_t* dst, std::size_t len, std::size_t& out_read) const {
+    bool read_bytes(std::uint64_t offset, std::uint8_t* dst, std::size_t len, std::size_t& out_read) {
         out_read = 0;
         const std::uint64_t total = size();
         if (offset >= total || len == 0) return true;
         const std::size_t to_read = static_cast<std::size_t>(std::min<std::uint64_t>(len, total - offset));
         if (direct_pxp != nullptr) {
-            // Serve small/sequential reads (such as byte-at-a-time getc/getbyte)
-            // from a 16 KiB read-ahead window to avoid locking/seeking per byte.
+            if (to_read >= kReadAhead) {
+                return direct_pxp->read_slice(direct_path, offset, dst, to_read, out_read) ==
+                       vfs::VfsError::Ok && out_read == to_read;
+            }
             while (out_read < to_read) {
-                const std::uint64_t cur = offset + out_read;
-                const std::size_t rem = to_read - out_read;
-                if (buf_len > 0 && cur >= buf_file_pos && cur < buf_file_pos + buf_len) {
-                    const std::size_t buf_off = static_cast<std::size_t>(cur - buf_file_pos);
-                    const std::size_t avail = buf_len - buf_off;
-                    const std::size_t take = std::min(rem, avail);
-                    ::memcpy(dst + out_read, buf_data.data() + buf_off, take);
-                    out_read += take;
-                    continue;
-                }
-                if (rem >= kReadAheadSize) {
+                const auto cursor = offset + out_read;
+                if (cursor < cache_offset || cursor - cache_offset >= cache.size()) {
+                    cache_offset = cursor;
+                    cache.resize(static_cast<std::size_t>(
+                        std::min<std::uint64_t>(kReadAhead, total - cursor)));
                     std::size_t got = 0;
-                    if (direct_pxp->read_slice(direct_path, cur, dst + out_read, rem, got) !=
-                        vfs::VfsError::Ok) {
+                    if (direct_pxp->read_slice(direct_path, cursor, cache.data(), cache.size(), got) !=
+                            vfs::VfsError::Ok || got != cache.size()) {
+                        cache.clear();
                         return false;
                     }
-                    if (got == 0) break;
-                    out_read += got;
-                    continue;
                 }
-                if (buf_data.size() < kReadAheadSize) {
-                    buf_data.resize(kReadAheadSize);
-                }
-                buf_len = 0;
-                buf_file_pos = cur;
-                const std::size_t fill_req =
-                    static_cast<std::size_t>(std::min<std::uint64_t>(kReadAheadSize, total - cur));
-                std::size_t got = 0;
-                if (direct_pxp->read_slice(direct_path, cur, buf_data.data(), fill_req, got) !=
-                    vfs::VfsError::Ok) {
-                    buf_file_pos = 0;
-                    return false;
-                }
-                if (got == 0) {
-                    buf_file_pos = 0;
-                    break;
-                }
-                buf_len = got;
+                const auto start = static_cast<std::size_t>(cursor - cache_offset);
+                const auto n = std::min(to_read - out_read, cache.size() - start);
+                ::memcpy(dst + out_read, cache.data() + start, n);
+                out_read += n;
             }
             return true;
         }
@@ -647,11 +608,11 @@ struct VfsStreamState {
     }
 
     void release() noexcept {
-        direct_pxp = nullptr;
+        direct_pxp.reset();
+        std::vector<std::uint8_t>().swap(cache);
+        cache_offset = 0;
         std::string().swap(direct_path);
         direct_size = 0;
-        invalidate_buffer();
-        std::vector<std::uint8_t>().swap(buf_data);
 #ifdef __3DS__
         if (linear_buf != nullptr) {
             linearFree(linear_buf);
@@ -675,12 +636,7 @@ void vfs_stream_free(void* ptr) {
 
 std::size_t vfs_stream_memsize(const void* ptr) {
     const auto* st = static_cast<const VfsStreamState*>(ptr);
-    if (!st) return sizeof(VfsStreamState);
-    std::size_t total = sizeof(VfsStreamState) + st->data.capacity() + st->buf_data.capacity();
-#ifdef __3DS__
-    total += st->linear_size;
-#endif
-    return total;
+    return sizeof(VfsStreamState) + (st ? st->data.capacity() + st->cache.capacity() : 0);
 }
 
 const rb_data_type_t kStreamType = {
@@ -708,46 +664,31 @@ bool open_vfs_stream_state(EngineRuntime* eng, const std::string& path, VfsStrea
     const std::string resolved = detail::resolve_vfs_packed_alias(*eng, path);
     const std::string& target = resolved.empty() ? path : resolved;
 
-    // 1. Prefer zero-copy positioned slice streaming for uncompressed .pxp entries.
-    const auto mit = active_pxp_mounts().find(eng);
-    const std::vector<std::unique_ptr<vfs::PxpArchiveVfs>>* pxp_list =
-        (mit != active_pxp_mounts().end()) ? mit->second : nullptr;
-    if (pxp_list != nullptr) {
-        for (const auto& pxp : *pxp_list) {
-            vfs::VfsEntry entry{};
-            if (pxp->stat(target, entry) == vfs::VfsError::Ok &&
-                entry.compression == vfs::VfsCompression::None &&
-                entry.stored_size == entry.size) {
-                st.direct_pxp = pxp.get();
-                st.direct_path = target;
-                st.direct_size = entry.size;
-                return true;
-            }
-        }
+    vfs::VfsEntry entry{};
+    const auto pxp = eng->packed_source(target, entry);
+    if (pxp && entry.compression == vfs::VfsCompression::None && entry.stored_size == entry.size) {
+        st.direct_pxp = pxp;
+        st.direct_path = target;
+        st.direct_size = entry.size;
+        return true;
     }
 
 #ifdef __3DS__
-    // 2. For compressed entries >= 256 KiB on 3DS, inflate into linearAlloc scratch RAM
-    //    when headroom allows, keeping multi-MiB transient buffers out of newlib's heap.
-    if (pxp_list != nullptr) {
-        vfs::VfsEntry entry{};
-        if (eng->vfs().stat(target, entry) == vfs::VfsError::Ok &&
-            entry.size >= (256u * 1024u) &&
-            static_cast<std::uint64_t>(linearSpaceFree()) >= entry.size + (1024u * 1024u)) {
-            auto* lbuf = static_cast<std::uint8_t*>(linearAlloc(static_cast<std::size_t>(entry.size)));
-            if (lbuf != nullptr) {
-                std::size_t out_sz = 0;
-                for (const auto& pxp : *pxp_list) {
-                    if (pxp->read_file_into(target, lbuf, static_cast<std::size_t>(entry.size), out_sz) ==
-                        vfs::VfsError::Ok) {
-                        st.linear_buf = lbuf;
-                        st.linear_size = out_sz;
-                        if (out_used_linear) *out_used_linear = true;
-                        return true;
-                    }
-                }
-                linearFree(lbuf);
+    // Keep multi-MiB serialized data out of the fragmented newlib heap.
+    if (pxp && entry.size >= 256u * 1024u &&
+        static_cast<std::uint64_t>(linearSpaceFree()) >= entry.size + 1024u * 1024u) {
+        auto* buf = static_cast<std::uint8_t*>(linearAlloc(static_cast<std::size_t>(entry.size)));
+        if (buf) {
+            std::size_t actual = 0;
+            if (pxp->read_file_into(target, buf, static_cast<std::size_t>(entry.size), actual) ==
+                vfs::VfsError::Ok) {
+                st.linear_buf = buf;
+                st.linear_size = actual;
+                if (out_used_linear) *out_used_linear = true;
+                return true;
             }
+            linearFree(buf);
+            return false;
         }
     }
 #endif
@@ -771,10 +712,12 @@ VALUE vfs_stream_open_rb(int argc, VALUE* argv, VALUE) {
     }
     auto st = std::make_unique<VfsStreamState>();
     if (!open_vfs_stream_state(eng, p, *st)) {
+        st.reset();
         rb_syserr_fail(ENOENT, p.c_str());
     }
     VALUE stream_klass = rb_const_get(detail::classes().mPocketXP, rb_intern("VfsReadStream"));
-    VALUE stream = TypedData_Wrap_Struct(stream_klass, &kStreamType, st.release());
+    VALUE stream = TypedData_Wrap_Struct(stream_klass, &kStreamType, st.get());
+    st.release();
     if (rb_block_given_p()) {
         return rb_ensure(rb_yield, stream, vfs_stream_close, stream);
     }
@@ -782,59 +725,32 @@ VALUE vfs_stream_open_rb(int argc, VALUE* argv, VALUE) {
 }
 
 VALUE vfs_stream_read(int argc, VALUE* argv, VALUE self) {
-    rb_check_arity(argc, 0, 2);
     VfsStreamState* st = get_stream_open(self);
-    const std::uint64_t total = st->size();
+    rb_check_arity(argc, 0, 2);
     const bool read_all = (argc == 0 || NIL_P(argv[0]));
-    long req = 0;
-    if (!read_all) {
-        req = NUM2LONG(argv[0]);
-        if (req < 0) {
-            rb_raise(rb_eArgError, "negative length %ld given", req);
-        }
+    const long req = read_all ? 0 : NUM2LONG(argv[0]);
+    if (req < 0) rb_raise(rb_eArgError, "negative length %ld given", req);
+    VALUE out = (argc >= 2 && !NIL_P(argv[1])) ? argv[1] : Qnil;
+    if (!NIL_P(out)) {
+        Check_Type(out, T_STRING);
+        rb_str_modify(out);
     }
-    VALUE outbuf = (argc >= 2 && !NIL_P(argv[1])) ? argv[1] : Qnil;
-    if (!NIL_P(outbuf)) {
-        Check_Type(outbuf, T_STRING);
+    const auto avail = st->pos < st->size() ? st->size() - st->pos : 0;
+    const auto n = read_all ? avail : std::min<std::uint64_t>(avail, static_cast<std::uint64_t>(req));
+    if (n > static_cast<std::uint64_t>(LONG_MAX)) rb_raise(rb_eRangeError, "VFS read too large");
+    if (NIL_P(out)) {
+        if (!read_all && req > 0 && !avail) return Qnil;
+        out = rb_str_new(nullptr, static_cast<long>(n));
+    } else {
+        rb_str_resize(out, static_cast<long>(n));
+        if (!read_all && req > 0 && !avail) return Qnil;
     }
-    if (!read_all && req == 0) {
-        if (!NIL_P(outbuf)) {
-            rb_str_modify(outbuf);
-            rb_str_resize(outbuf, 0);
-            return outbuf;
-        }
-        return rb_str_new(nullptr, 0);
-    }
-    if (st->pos >= total) {
-        if (!NIL_P(outbuf)) {
-            rb_str_modify(outbuf);
-            rb_str_resize(outbuf, 0);
-        }
-        return read_all ? rb_str_new(nullptr, 0) : Qnil;
-    }
-    const std::uint64_t avail = total - st->pos;
-    const std::size_t n = read_all ? static_cast<std::size_t>(avail)
-                                   : static_cast<std::size_t>(std::min<std::uint64_t>(avail, static_cast<std::uint64_t>(req)));
-    if (!NIL_P(outbuf)) {
-        rb_str_modify(outbuf);
-        rb_str_resize(outbuf, static_cast<long>(n));
-        if (n > 0) {
-            std::size_t got = 0;
-            if (!st->read_bytes(st->pos, reinterpret_cast<std::uint8_t*>(RSTRING_PTR(outbuf)), n, got)) {
-                rb_raise(rb_eIOError, "VFS read error");
-            }
-            if (got != n) rb_str_resize(outbuf, static_cast<long>(got));
-            st->pos += got;
-        }
-        return outbuf;
-    }
-    VALUE out = rb_str_new(nullptr, static_cast<long>(n));
     if (n > 0) {
         std::size_t got = 0;
-        if (!st->read_bytes(st->pos, reinterpret_cast<std::uint8_t*>(RSTRING_PTR(out)), n, got)) {
+        if (!st->read_bytes(st->pos, reinterpret_cast<std::uint8_t*>(RSTRING_PTR(out)),
+                            static_cast<std::size_t>(n), got) || got != n) {
             rb_raise(rb_eIOError, "VFS read error");
         }
-        if (got != n) rb_str_resize(out, static_cast<long>(got));
         st->pos += got;
     }
     return out;
@@ -842,55 +758,9 @@ VALUE vfs_stream_read(int argc, VALUE* argv, VALUE self) {
 
 VALUE vfs_stream_readpartial(int argc, VALUE* argv, VALUE self) {
     rb_check_arity(argc, 1, 2);
-    VfsStreamState* st = get_stream_open(self);
-    const long req = NUM2LONG(argv[0]);
-    if (req < 0) {
-        rb_raise(rb_eArgError, "negative length %ld given", req);
-    }
-    VALUE outbuf = (argc >= 2 && !NIL_P(argv[1])) ? argv[1] : Qnil;
-    if (!NIL_P(outbuf)) {
-        Check_Type(outbuf, T_STRING);
-    }
-    if (req == 0) {
-        if (!NIL_P(outbuf)) {
-            rb_str_modify(outbuf);
-            rb_str_resize(outbuf, 0);
-            return outbuf;
-        }
-        return rb_str_new(nullptr, 0);
-    }
-    const std::uint64_t total = st->size();
-    if (st->pos >= total) {
-        rb_raise(rb_eEOFError, "end of file reached");
-    }
-    const std::uint64_t avail = total - st->pos;
-    const std::size_t n =
-        static_cast<std::size_t>(std::min<std::uint64_t>(avail, static_cast<std::uint64_t>(req)));
-    if (!NIL_P(outbuf)) {
-        rb_str_modify(outbuf);
-        rb_str_resize(outbuf, static_cast<long>(n));
-        std::size_t got = 0;
-        if (!st->read_bytes(st->pos, reinterpret_cast<std::uint8_t*>(RSTRING_PTR(outbuf)), n, got)) {
-            rb_raise(rb_eIOError, "VFS read error");
-        }
-        if (got == 0) {
-            rb_str_resize(outbuf, 0);
-            rb_raise(rb_eEOFError, "end of file reached");
-        }
-        if (got != n) rb_str_resize(outbuf, static_cast<long>(got));
-        st->pos += got;
-        return outbuf;
-    }
-    VALUE out = rb_str_new(nullptr, static_cast<long>(n));
-    std::size_t got = 0;
-    if (!st->read_bytes(st->pos, reinterpret_cast<std::uint8_t*>(RSTRING_PTR(out)), n, got)) {
-        rb_raise(rb_eIOError, "VFS read error");
-    }
-    if (got == 0) {
-        rb_raise(rb_eEOFError, "end of file reached");
-    }
-    if (got != n) rb_str_resize(out, static_cast<long>(got));
-    st->pos += got;
+    if (NIL_P(argv[0])) rb_raise(rb_eTypeError, "expected length");
+    VALUE out = vfs_stream_read(argc, argv, self);
+    if (NIL_P(out)) rb_raise(rb_eEOFError, "end of file reached");
     return out;
 }
 
@@ -902,7 +772,7 @@ VALUE vfs_stream_getbyte(VALUE self) {
     std::uint8_t b = 0;
     std::size_t got = 0;
     if (!st->read_bytes(st->pos, &b, 1, got) || got == 0) {
-        return Qnil;
+        rb_raise(rb_eIOError, "VFS read error");
     }
     ++st->pos;
     return INT2FIX(static_cast<int>(b));
@@ -977,7 +847,9 @@ VALUE vfs_stream_gets(int argc, VALUE* argv, VALUE self) {
         std::uint8_t b = 0;
         while (st->pos < st->size()) {
             std::size_t got = 0;
-            if (!st->read_bytes(st->pos, &b, 1, got) || got == 0) break;
+            if (!st->read_bytes(st->pos, &b, 1, got) || got == 0) {
+                rb_raise(rb_eIOError, "VFS read error");
+            }
             if (b != '\n') break;
             ++st->pos;
         }
@@ -997,7 +869,10 @@ VALUE vfs_stream_gets(int argc, VALUE* argv, VALUE self) {
             req = std::min(req, rem);
         }
         std::size_t got = 0;
-        if (!st->read_bytes(st->pos, chunk, req, got) || got == 0) break;
+        if (!st->read_bytes(st->pos, chunk, req, got) || got == 0) {
+            std::string().swap(line);
+            rb_raise(rb_eIOError, "VFS read error");
+        }
         const std::size_t prev_len = line.size();
         line.append(reinterpret_cast<const char*>(chunk), got);
         if (has_sep) {
@@ -1055,7 +930,6 @@ VALUE vfs_stream_set_pos(VALUE self, VALUE val) {
     const long long np = NUM2LL(val);
     if (np < 0) rb_raise(rb_eArgError, "negative seek position");
     st->pos = static_cast<std::uint64_t>(np);
-    st->invalidate_buffer_if_outside(st->pos);
     return val;
 }
 
@@ -1065,30 +939,18 @@ VALUE vfs_stream_seek(int argc, VALUE* argv, VALUE self) {
     const long long off = NUM2LL(argv[0]);
     const int whence = (argc >= 2 && !NIL_P(argv[1])) ? NUM2INT(argv[1]) : SEEK_SET;
     long long base = 0;
-    if (whence == SEEK_SET) {
-        base = 0;
-    } else if (whence == SEEK_CUR) {
-        base = static_cast<long long>(st->pos);
-    } else if (whence == SEEK_END) {
-        base = static_cast<long long>(st->size());
-    } else {
-        rb_syserr_fail(EINVAL, "invalid whence");
-    }
-    if ((base > 0 && off > std::numeric_limits<long long>::max() - base) ||
-        (base < 0 && off < std::numeric_limits<long long>::min() - base)) {
-        rb_syserr_fail(EINVAL, "seek");
-    }
+    if (whence == SEEK_CUR) base = static_cast<long long>(st->pos);
+    else if (whence == SEEK_END) base = static_cast<long long>(st->size());
+    else if (whence != SEEK_SET) rb_syserr_fail(EINVAL, "seek");
+    if (off < -base || off > std::numeric_limits<long long>::max() - base) rb_syserr_fail(EINVAL, "seek");
     const long long target = base + off;
-    if (target < 0) rb_syserr_fail(EINVAL, "seek");
     st->pos = static_cast<std::uint64_t>(target);
-    st->invalidate_buffer_if_outside(st->pos);
     return INT2FIX(0);
 }
 
 VALUE vfs_stream_rewind(VALUE self) {
     VfsStreamState* st = get_stream_open(self);
     st->pos = 0;
-    st->invalidate_buffer_if_outside(0);
     return INT2FIX(0);
 }
 
@@ -1181,15 +1043,11 @@ VALUE streaming_load_data(VALUE, VALUE path) {
             VALUE fpath = rb_str_new(candidate.data(), static_cast<long>(candidate.size()));
             VALUE io = rb_file_open_str(fpath, "rb");
             int state = 0;
-            VALUE res = rb_protect(
-                [](VALUE arg) -> VALUE { return rb_marshal_load(arg); },
-                io,
-                &state);
+            VALUE res = rb_protect(detail::load_rgss_marshal, io, &state);
             rb_io_close(io);
             if (state != 0) {
                 rb_jump_tag(state);
             }
-            detail::retag_valid_utf8_strings(res);
             return res;
         }
     }
@@ -1197,6 +1055,7 @@ VALUE streaming_load_data(VALUE, VALUE path) {
     auto st = std::make_unique<VfsStreamState>();
     bool used_linear = false;
     if (!open_vfs_stream_state(eng, p, *st, &used_linear)) {
+        st.reset();
         rb_syserr_fail(ENOENT, p.c_str());
     }
     const std::uint64_t t_read = monotonic_ms();
@@ -1207,21 +1066,19 @@ VALUE streaming_load_data(VALUE, VALUE path) {
         rb_gc_start();
     }
 
-    VfsStreamState* raw_ptr = st.release();
     VALUE stream_klass = rb_const_get(detail::classes().mPocketXP, rb_intern("VfsReadStream"));
-    VALUE stream = TypedData_Wrap_Struct(stream_klass, &kStreamType, raw_ptr);
+    VALUE stream = TypedData_Wrap_Struct(stream_klass, &kStreamType, st.get());
+    VfsStreamState* raw_ptr = st.release();
 
     std::size_t hp_before = 0;
     if (log_large) {
         hp_before = query_process_heap_bytes();
     }
     int state = 0;
-    VALUE res = rb_protect(
-        [](VALUE arg) -> VALUE { return rb_marshal_load(arg); },
-        stream,
-        &state);
+    VALUE res = rb_protect(detail::load_rgss_marshal, stream, &state);
     // Immediately drop the raw serialized buffer before returning or re-raising.
     raw_ptr->release();
+    RB_GC_GUARD(stream);
     if (bytes_size >= (1024u * 1024u) && state == 0) {
         // Reclaim transient Marshal buffers and coalesce fragmented Ruby heap pages.
         VALUE mGC = rb_const_get(rb_cObject, rb_intern("GC"));
@@ -1255,89 +1112,28 @@ VALUE streaming_load_data(VALUE, VALUE path) {
     if (state != 0) {
         rb_jump_tag(state);
     }
-    detail::retag_valid_utf8_strings(res);
     return res;
 }
 
-bool parse_tex_pica_buffer(const std::uint8_t* data,
-                           std::size_t size,
-                           pal::TexPicaHeader& hdr,
-                           std::vector<pal::TexPageDesc>& descs,
-                           std::vector<std::vector<std::uint8_t>>& page_payloads) {
-    if (!data || size < 16) {
-        return false;
-    }
-    hdr = pal::TexPicaHeader{};
-    hdr.orig_width = vfs::detail::read_le16(data + 0);
-    hdr.orig_height = vfs::detail::read_le16(data + 2);
-    hdr.page_count = vfs::detail::read_le16(data + 4);
-    hdr.page_cols = vfs::detail::read_le16(data + 6);
-    hdr.page_rows = vfs::detail::read_le16(data + 8);
-    hdr.page_stride_x = vfs::detail::read_le16(data + 10);
-    hdr.page_stride_y = vfs::detail::read_le16(data + 12);
-    const std::uint8_t pixel_format = data[14];
-    hdr.flags = data[15];
-    if (pixel_format > static_cast<std::uint8_t>(vfs::PicaPixelFormat::Rgba8888)) {
-        return false;
-    }
-    hdr.pixel_format = static_cast<pal::PixelFormat>(pixel_format);
-    if (hdr.orig_width == 0 || hdr.orig_height == 0 || hdr.page_stride_x == 0 ||
-        hdr.page_stride_y == 0 || hdr.page_stride_x > pal::TexPicaHeader::kMaxPageDimension ||
-        hdr.page_stride_y > pal::TexPicaHeader::kMaxPageDimension) {
-        return false;
-    }
-    const std::uint32_t expected_cols =
-        (static_cast<std::uint32_t>(hdr.orig_width) + hdr.page_stride_x - 1u) /
-        hdr.page_stride_x;
-    const std::uint32_t expected_rows =
-        (static_cast<std::uint32_t>(hdr.orig_height) + hdr.page_stride_y - 1u) /
-        hdr.page_stride_y;
-    if (hdr.page_cols != expected_cols || hdr.page_rows != expected_rows ||
-        hdr.page_count == 0 ||
-        static_cast<std::uint32_t>(hdr.page_count) != expected_cols * expected_rows) {
-        return false;
-    }
+constexpr std::size_t kStreamTextureBytes = 256u * 1024u;
 
-    std::size_t pos = 16;
-    descs.clear();
-    descs.reserve(hdr.page_count);
-    page_payloads.clear();
-    page_payloads.reserve(hdr.page_count);
-    for (std::uint16_t i = 0; i < hdr.page_count; ++i) {
-        if (size - pos < 12) {
-            return false;
+// Single pages can be read directly into linear RAM on the 3DS.
+std::shared_ptr<std::uint8_t> allocate_texture_scratch(std::size_t size) {
+    std::shared_ptr<std::uint8_t> bytes;
+#ifdef __3DS__
+    if (size >= kStreamTextureBytes &&
+        static_cast<std::uint64_t>(linearSpaceFree()) >= static_cast<std::uint64_t>(size) + 1024u * 1024u) {
+        if (auto* ptr = static_cast<std::uint8_t*>(linearAlloc(size))) {
+            bytes.reset(ptr, linearFree);
         }
-        pal::TexPageDesc d{};
-        d.page_w_pot = vfs::detail::read_le16(data + pos);
-        d.page_h_pot = vfs::detail::read_le16(data + pos + 2);
-        d.logical_w = vfs::detail::read_le16(data + pos + 4);
-        d.logical_h = vfs::detail::read_le16(data + pos + 6);
-        d.byte_size = vfs::detail::read_le32(data + pos + 8);
-        pos += 12;
-        if (d.page_w_pot < 8 || d.page_w_pot > pal::TexPicaHeader::kMaxPageDimension ||
-            (d.page_w_pot & (d.page_w_pot - 1u)) != 0 ||
-            d.page_h_pot < 8 || d.page_h_pot > pal::TexPicaHeader::kMaxPageDimension ||
-            (d.page_h_pot & (d.page_h_pot - 1u)) != 0) {
-            return false;
-        }
-        const std::uint32_t col = i % hdr.page_cols;
-        const std::uint32_t row = i / hdr.page_cols;
-        const std::uint32_t expect_w = std::min<std::uint32_t>(
-            hdr.page_stride_x, hdr.orig_width - col * hdr.page_stride_x);
-        const std::uint32_t expect_h = std::min<std::uint32_t>(
-            hdr.page_stride_y, hdr.orig_height - row * hdr.page_stride_y);
-        if (d.logical_w != expect_w || d.logical_h != expect_h ||
-            d.logical_w > d.page_w_pot || d.logical_h > d.page_h_pot) {
-            return false;
-        }
-        if (static_cast<std::size_t>(d.byte_size) > size - pos) {
-            return false;
-        }
-        descs.push_back(d);
-        page_payloads.emplace_back(data + pos, data + pos + d.byte_size);
-        pos += d.byte_size;
     }
-    return true;
+#endif
+    if (!bytes) {
+        auto* ptr = static_cast<std::uint8_t*>(std::malloc(size));
+        if (!ptr) return {};
+        bytes.reset(ptr, std::free);
+    }
+    return bytes;
 }
 
 bool is_safe_relative_overlay_path(const std::string& raw, const std::string& save_dir, std::string& normalized_out) {
@@ -1835,7 +1631,6 @@ bool EngineRuntime::init(CRubyVm& vm, std::string* out_error) {
         if (out_error) *out_error = "Failed to bind RGSS1 Ruby API";
         return false;
     }
-    active_pxp_mounts()[this] = &pxp_mounts_;
     {
         char buf[160];
         std::snprintf(buf, sizeof(buf), "[prof] ruby_vm_init_bind=%llums %s",
@@ -1849,7 +1644,6 @@ bool EngineRuntime::init(CRubyVm& vm, std::string* out_error) {
 }
 
 void EngineRuntime::shutdown() {
-    active_pxp_mounts().erase(this);
     if (vm_) {
         detail::detach_all_scene_objects_for_context(gfx_ctx_.get());
         detail::reset_module_bindings_state();
@@ -1877,13 +1671,24 @@ void EngineRuntime::shutdown() {
     initialized_ = false;
 }
 
+std::shared_ptr<const vfs::PxpArchiveVfs> EngineRuntime::packed_source(
+    const std::string& path, vfs::VfsEntry& entry) const {
+    const vfs::IVfs* source = nullptr;
+    if (vfs_.stat_with_source(path, entry, source) == vfs::VfsError::Ok) {
+        for (const auto& pxp : pxp_mounts_) {
+            if (source == pxp.get()) return pxp;
+        }
+    }
+    return {};
+}
+
 bool EngineRuntime::mount_game_path(const std::string& path, std::string* out_error) {
     const std::string resolved = resolve_game_path(path);
     const std::string& target = resolved.empty() ? path : resolved;
     const std::string ext = file_ext_lower(target);
     if (is_regular_file(target)) {
         if (ext == ".pxp") {
-            auto pxp = std::make_unique<vfs::PxpArchiveVfs>();
+            auto pxp = std::make_shared<vfs::PxpArchiveVfs>();
             const vfs::VfsError err = pxp->open(target);
             if (err != vfs::VfsError::Ok) {
                 if (out_error) {
@@ -1945,7 +1750,7 @@ bool EngineRuntime::mount_game_path(const std::string& path, std::string* out_er
     std::sort(found_rgssad.begin(), found_rgssad.end());
 
     for (const auto& p : found_pxp) {
-        auto pxp = std::make_unique<vfs::PxpArchiveVfs>();
+        auto pxp = std::make_shared<vfs::PxpArchiveVfs>();
         if (pxp->open(p) == vfs::VfsError::Ok) {
             vfs_.mount(pxp.get());
             pxp_mounts_.push_back(std::move(pxp));
@@ -1979,7 +1784,7 @@ bool EngineRuntime::mount_archive_or_dir(const std::string& path, std::string* o
                                      : join_path(game_directory_, path);
     const std::string ext = file_ext_lower(resolved);
     if (ext == ".pxp") {
-        auto pxp = std::make_unique<vfs::PxpArchiveVfs>();
+        auto pxp = std::make_shared<vfs::PxpArchiveVfs>();
         const vfs::VfsError err = pxp->open(resolved);
         if (err != vfs::VfsError::Ok) {
             if (out_error) *out_error = vfs::vfs_error_string(err);
@@ -2079,6 +1884,7 @@ bool EngineRuntime::install_vfs_ruby_shim() {
     if (!NIL_P(mPxp)) {
         if (!rb_const_defined(mPxp, rb_intern("VfsReadStream"))) {
             VALUE cStream = rb_define_class_under(mPxp, "VfsReadStream", rb_cObject);
+            rb_undef_alloc_func(cStream);
             pxp_define_singleton_method(cStream, "open", vfs_stream_open_rb, -1);
             pxp_define_method(cStream, "read", vfs_stream_read, -1);
             pxp_define_method(cStream, "readpartial", vfs_stream_readpartial, -1);
@@ -2295,8 +2101,8 @@ bool EngineRuntime::run_scripts_rxdata(const std::string& scripts_path, ScriptRu
         return false;
     }
 
-    // Pack unpacked scripts into a single contiguous buffer (linearAlloc on 3DS when room permits)
-    // so 330 individual script strings never fragment the newlib heap across Ruby VM pages.
+    // Keep unpacked scripts in one buffer to avoid fragmenting the newlib heap
+    // with hundreds of source strings interleaved with Ruby VM pages.
     struct ScriptEntry {
         std::string name;
         std::size_t offset = 0;
@@ -2329,6 +2135,12 @@ bool EngineRuntime::run_scripts_rxdata(const std::string& scripts_path, ScriptRu
         const std::string name = detail::rb_value_to_utf8_string(rb_ary_entry(pair, 0));
         VALUE code_val = rb_ary_entry(pair, 1);
         const std::size_t len = (TYPE(code_val) == T_STRING) ? static_cast<std::size_t>(RSTRING_LEN(code_val)) : 0;
+        if (len > SIZE_MAX - total_src_bytes) {
+            result.ok = false;
+            result.error_class = "LoadError";
+            result.error_message = "Unpacked scripts exceed addressable memory";
+            return false;
+        }
         scripts.push_back({name.empty() ? ("Section" + std::to_string(i)) : name, total_src_bytes, len});
         total_src_bytes += len;
     }
@@ -2350,7 +2162,7 @@ bool EngineRuntime::run_scripts_rxdata(const std::string& scripts_path, ScriptRu
             if (entry.length == 0) continue;
             VALUE pair = rb_ary_entry(uargs.scripts_arr, i);
             VALUE code_val = rb_ary_entry(pair, 1);
-            memcpy(dst + entry.offset, RSTRING_PTR(code_val), entry.length);
+            ::memcpy(dst + entry.offset, RSTRING_PTR(code_val), entry.length);
         }
     }
     uargs.raw = Qnil;
@@ -2558,133 +2370,80 @@ bool EngineRuntime::advance_frame() {
 
 bool EngineRuntime::load_tex_pica_bitmap(const std::string& resolved_path,
                                          std::unique_ptr<rgss::Bitmap>& out_bmp) {
-    for (std::size_t mount_index = 0; mount_index < pxp_mounts_.size(); ++mount_index) {
-        const auto& pxp = pxp_mounts_[mount_index];
-        vfs::VfsEntry st{};
-        if (pxp->stat(resolved_path, st) != vfs::VfsError::Ok ||
-            st.asset_type != vfs::VfsAssetType::TexPica) {
-            continue;
-        }
-        // Single read + LZ4 inflate (avoids double-reading the full texture payload).
-        // On 3DS, use linearAlloc for large transient payloads so newlib stays unfragmented.
-        pal::TexPicaHeader hdr{};
-        std::vector<pal::TexPageDesc> descs;
-        std::vector<std::vector<std::uint8_t>> page_payloads;
-        bool parsed = false;
-#ifdef __3DS__
-        if (st.size >= (256u * 1024u) &&
-            static_cast<std::uint64_t>(linearSpaceFree()) >= st.size + (1024u * 1024u)) {
-            auto* lbuf = static_cast<std::uint8_t*>(linearAlloc(static_cast<std::size_t>(st.size)));
-            if (lbuf != nullptr) {
-                std::size_t out_sz = 0;
-                if (pxp->read_file_into(resolved_path, lbuf, static_cast<std::size_t>(st.size), out_sz) ==
-                    vfs::VfsError::Ok) {
-                    parsed = parse_tex_pica_buffer(lbuf, out_sz, hdr, descs, page_payloads);
-                }
-                linearFree(lbuf);
-                if (!parsed) {
-                    descs.clear();
-                    page_payloads.clear();
-                }
-            }
-        }
-#endif
-        if (!parsed) {
-            std::vector<std::uint8_t> payload;
-            if (pxp->read_file(resolved_path, payload) != vfs::VfsError::Ok) {
-                return false;
-            }
-            if (!parse_tex_pica_buffer(payload.data(), payload.size(), hdr, descs, page_payloads)) {
-                return false;
-            }
-            std::vector<std::uint8_t>().swap(payload);  // drop flat copy before GPU upload
-        }
-        out_bmp = rgss::Bitmap::from_tex_pica(hdr, descs, page_payloads, &graphics_);
-        if (!out_bmp) {
+    vfs::VfsEntry st{};
+    auto pxp = packed_source(resolved_path, st);
+    if (!pxp || st.asset_type != vfs::VfsAssetType::TexPica || st.size < 16) return false;
+
+    const auto size = static_cast<std::size_t>(st.size);
+    // Every single-page PICA texture occupies 16 + 12 bytes of metadata
+    // followed by a power-of-two payload of at most 4 MiB. Keep the one-read
+    // upload path for that case, and avoid inflating entire large grids.
+    constexpr std::size_t kSingleHeader = 16 + 12;
+    const auto texels = size > kSingleHeader ? size - kSingleHeader : 0;
+    const bool single_candidate = texels && texels <= 4u * 1024u * 1024u &&
+                                  (texels & (texels - 1)) == 0;
+    std::shared_ptr<std::uint8_t> block;
+    vfs::TexPicaMeta meta;
+    if (size < kStreamTextureBytes || single_candidate) {
+        block = allocate_texture_scratch(size);
+        std::size_t actual = 0;
+        if (!block || pxp->read_file_into(resolved_path, block.get(), size, actual) !=
+                          vfs::VfsError::Ok || actual != size ||
+            vfs::PxpArchiveVfs::parse_tex_pica_meta(block.get(), size, meta) != vfs::VfsError::Ok) {
             return false;
         }
-        // Precompute exact byte ranges for each packed page so released pages can
-        // stream back on demand after GPU LRU eviction or CPU pixel reads.
-        // EngineRuntime detaches all live bitmaps (clearing this callback) before
-        // tearing down pxp_mounts_ in shutdown().
-        std::vector<std::uint64_t> page_offsets;
-        std::vector<std::uint32_t> page_sizes;
-        page_offsets.reserve(descs.size());
-        page_sizes.reserve(descs.size());
-        std::uint64_t cursor = 16;
-        for (const auto& d : descs) {
-            cursor += 12;
-            page_offsets.push_back(cursor);
-            page_sizes.push_back(d.byte_size);
-            cursor += d.byte_size;
-        }
-        const bool is_uncompressed =
-            (st.compression == vfs::VfsCompression::None && st.stored_size == st.size);
-        const std::uint64_t entry_size = st.size;
-        out_bmp->set_packed_page_loader(
-            [this, resolved_path, mount_index, is_uncompressed, entry_size,
-             page_offsets = std::move(page_offsets),
-             page_sizes = std::move(page_sizes)](std::size_t page_index,
-                                                 std::vector<std::uint8_t>& out_bytes) -> bool {
-                if (mount_index >= this->pxp_mounts_.size() || page_index >= page_offsets.size()) {
-                    return false;
-                }
-                const auto& mount = this->pxp_mounts_[mount_index];
-                const std::uint64_t off = page_offsets[page_index];
-                const std::uint32_t sz = page_sizes[page_index];
-                if (sz == 0) {
-                    out_bytes.clear();
-                    return true;
-                }
-                if (is_uncompressed) {
-                    out_bytes.resize(sz);
-                    std::size_t got = 0;
-                    if (mount->read_slice(resolved_path, off, out_bytes.data(), sz, got) !=
-                            vfs::VfsError::Ok ||
-                        got != sz) {
-                        out_bytes.clear();
-                        return false;
-                    }
-                    return true;
-                }
-#ifdef __3DS__
-                if (entry_size >= (256u * 1024u) &&
-                    static_cast<std::uint64_t>(linearSpaceFree()) >= entry_size + (1024u * 1024u)) {
-                    auto* lbuf =
-                        static_cast<std::uint8_t*>(linearAlloc(static_cast<std::size_t>(entry_size)));
-                    if (lbuf != nullptr) {
-                        std::size_t out_sz = 0;
-                        const bool ok =
-                            (mount->read_file_into(resolved_path, lbuf,
-                                                   static_cast<std::size_t>(entry_size),
-                                                   out_sz) == vfs::VfsError::Ok) &&
-                            (off + sz <= out_sz);
-                        if (ok) {
-                            out_bytes.assign(lbuf + off, lbuf + off + sz);
-                        }
-                        linearFree(lbuf);
-                        if (ok) {
-                            return true;
-                        }
-                    }
-                }
-#else
-                (void)entry_size;
-#endif
-                std::vector<std::uint8_t> payload;
-                if (mount->read_file(resolved_path, payload) != vfs::VfsError::Ok ||
-                    off + sz > payload.size()) {
-                    out_bytes.clear();
-                    return false;
-                }
-                out_bytes.assign(payload.begin() + static_cast<std::ptrdiff_t>(off),
-                                 payload.begin() + static_cast<std::ptrdiff_t>(off + sz));
-                return true;
-            });
-        out_bmp->release_packed_pages_after_upload(true);
-        return true;
+    } else if (pxp->read_tex_pica_meta(resolved_path, meta) != vfs::VfsError::Ok) {
+        return false;
     }
-    return false;
+    const pal::TexPicaHeader hdr{meta.orig_width, meta.orig_height, meta.page_count,
+                                 meta.page_cols, meta.page_rows, meta.page_stride_x,
+                                 meta.page_stride_y, static_cast<pal::PixelFormat>(meta.pixel_format),
+                                 meta.flags};
+    std::vector<pal::TexPageDesc> descs;
+    descs.reserve(meta.pages.size());
+    for (const auto& page : meta.pages) {
+        descs.push_back({page.page_w_pot, page.page_h_pot, page.logical_w, page.logical_h,
+                         page.byte_size});
+    }
+
+    // Keep small, frequently sampled sprites in memory. Move their payloads
+    // into the bitmap instead of making a second copy of every page.
+    if (size < kStreamTextureBytes) {
+        std::vector<std::vector<std::uint8_t>> pages;
+        pages.reserve(meta.pages.size());
+        for (const auto& page : meta.pages) {
+            const auto* start = block.get() + page.payload_offset;
+            pages.emplace_back(start, start + page.byte_size);
+        }
+        out_bmp = rgss::Bitmap::from_tex_pica(hdr, descs, std::move(pages), &graphics_);
+        return out_bmp != nullptr;
+    }
+
+    // A PXP v1 LZ4 block spans all pages. Retain only validated offsets, never
+    // a large persistent copy on the Ruby heap. Reload on CPU access/eviction.
+    using PageData = rgss::Bitmap::PackedPageData;
+    std::weak_ptr<const vfs::PxpArchiveVfs> archive = pxp;
+    auto loader = [archive, resolved_path, pages = std::move(meta.pages),
+                   initial = std::weak_ptr<std::uint8_t>(block)](std::size_t index) -> PageData {
+        auto source = archive.lock();
+        if (!source || index >= pages.size()) return {};
+        const auto& page = pages[index];
+        if (auto bytes = initial.lock()) {
+            return {std::shared_ptr<const std::uint8_t>(bytes, bytes.get() + page.payload_offset),
+                    page.byte_size};
+        }
+        auto bytes = allocate_texture_scratch(page.byte_size);
+        if (!bytes || source->read_tex_pica_page(resolved_path, page, bytes.get(), page.byte_size) !=
+                          vfs::VfsError::Ok) {
+            return {};
+        }
+        return {std::move(bytes), page.byte_size};
+    };
+    out_bmp = rgss::Bitmap::from_tex_pica(hdr, descs, {}, &graphics_, std::move(loader));
+    // Upload a single page from the still-live scratch block. Multi-page
+    // tilesets are uploaded on demand, limited to the visible region.
+    if (out_bmp && hdr.page_count == 1) out_bmp->sync_to_backend(graphics_);
+    return out_bmp != nullptr;
 }
 
 std::unique_ptr<rgss::Bitmap> EngineRuntime::resolve_bitmap(const std::string& logical_path,
@@ -2714,21 +2473,28 @@ std::unique_ptr<rgss::Bitmap> EngineRuntime::resolve_bitmap(const std::string& l
             log_phase(*this, buf);
         }
         std::unique_ptr<rgss::Bitmap> tex_bmp;
-        if (load_tex_pica_bitmap(resolved, tex_bmp)) {
-            if (options_.on_log) {
-                char buf[288];
-                std::snprintf(buf, sizeof(buf),
-                              "[prof] bmp_ok '%s' %dx%d pages=%u ms=%llums %s",
-                              resolved.c_str(),
-                              static_cast<int>(tex_bmp->width()),
-                              static_cast<int>(tex_bmp->height()),
-                              static_cast<unsigned int>(tex_bmp->pages().size()),
-                              static_cast<unsigned long long>(monotonic_ms() - t0),
-                              format_mem_snapshot().c_str());
-                log_phase(*this, buf);
+        try {
+            if (!load_tex_pica_bitmap(resolved, tex_bmp)) {
+                if (out_error) *out_error = "invalid or unavailable packed texture: " + resolved;
+                return nullptr;
             }
-            return tex_bmp;
+        } catch (const std::bad_alloc&) {
+            if (out_error) *out_error = "out of memory loading packed texture: " + resolved;
+            return nullptr;
         }
+        if (options_.on_log) {
+            char buf[288];
+            std::snprintf(buf, sizeof(buf),
+                          "[prof] bmp_ok '%s' %dx%d pages=%u ms=%llums %s",
+                          resolved.c_str(),
+                          static_cast<int>(tex_bmp->width()),
+                          static_cast<int>(tex_bmp->height()),
+                          static_cast<unsigned int>(tex_bmp->pages().size()),
+                          static_cast<unsigned long long>(monotonic_ms() - t0),
+                          format_mem_snapshot().c_str());
+            log_phase(*this, buf);
+        }
+        return tex_bmp;
     }
 
     std::vector<std::uint8_t> bytes;
@@ -2802,7 +2568,6 @@ bool EngineRuntime::play_audio(pal::AudioTrackKind track,
         params.start_pos_samples = static_cast<std::uint64_t>(pos_ms) * rate / 1000ULL;
     }
 
-    // Clear audio path logging
     if (options_.on_log) {
         char buf[288];
         std::snprintf(buf, sizeof(buf), "[prof] play_audio kind=%d '%s' resolved='%s' %s",
@@ -2837,10 +2602,12 @@ bool EngineRuntime::play_audio(pal::AudioTrackKind track,
         return false;
     }
 
-    std::string real_path = resolve_loose_real_path(resolved);
+    vfs::VfsEntry pe{};
+    const auto pxp = packed_source(resolved, pe);
+    std::string real_path = pxp ? std::string{} : resolve_loose_real_path(resolved);
     if (real_path.empty()) {
         // Materialize archive-backed raw .wav/.ogg to a per-track temp file for streaming decoders.
-        // Use a small chunked buffer via PxpArchiveVfs::read_slice (or linearAlloc fallback)
+        // Use a small chunked buffer via PxpArchiveVfs::read_slice for raw entries
         // so multi-MiB audio files never spike newlib's main heap.
         const std::size_t ti = static_cast<std::size_t>(track);
         const std::string tmp = join_path(save_directory_,
@@ -2850,39 +2617,32 @@ bool EngineRuntime::play_audio(pal::AudioTrackKind track,
         if (!ofs) {
             return false;
         }
-        bool streamed = false;
-        if (st.compression == vfs::VfsCompression::None) {
-            for (const auto& pxp : pxp_mounts_) {
-                vfs::VfsEntry pe{};
-                if (pxp->stat(resolved, pe) == vfs::VfsError::Ok &&
-                    pe.compression == vfs::VfsCompression::None) {
-                    std::uint8_t chunk[32768];
-                    std::uint64_t off = 0;
-                    streamed = true;
-                    while (off < pe.size) {
-                        std::size_t got = 0;
-                        if (pxp->read_slice(resolved, off, chunk, sizeof(chunk), got) != vfs::VfsError::Ok ||
-                            got == 0) {
-                            streamed = false;
-                            break;
-                        }
-                        ofs.write(reinterpret_cast<const char*>(chunk), static_cast<std::streamsize>(got));
-                        off += got;
-                    }
+        if (pxp && pe.compression == vfs::VfsCompression::None) {
+            std::uint8_t chunk[32768];
+            std::uint64_t off = 0;
+            while (off < pe.size && ofs) {
+                std::size_t got = 0;
+                if (pxp->read_slice(resolved, off, chunk, sizeof(chunk), got) != vfs::VfsError::Ok ||
+                    got == 0) {
+                    ofs.setstate(std::ios::failbit);
                     break;
                 }
+                ofs.write(reinterpret_cast<const char*>(chunk), static_cast<std::streamsize>(got));
+                off += got;
             }
-        }
-        if (!streamed) {
+        } else {
             std::vector<std::uint8_t> bytes;
             if (vfs_.read_file(resolved, bytes) != vfs::VfsError::Ok || bytes.empty()) {
-                ofs.close();
-                std::remove(tmp.c_str());
-                return false;
+                ofs.setstate(std::ios::failbit);
+            } else {
+                ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
             }
-            ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
         }
         ofs.close();
+        if (!ofs) {
+            std::remove(tmp.c_str());
+            return false;
+        }
         if (!temp_audio_files_[ti].empty() && temp_audio_files_[ti] != tmp) {
             std::remove(temp_audio_files_[ti].c_str());
         }

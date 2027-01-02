@@ -8,7 +8,9 @@
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <list>
+#include <new>
 #include <unordered_map>
 
 #include "fallback_font.hpp"
@@ -107,6 +109,16 @@ inline Rect clip_rect(const Rect& r, std::int32_t max_w, std::int32_t max_h) noe
         return Rect(0, 0, 0, 0);
     }
     return Rect(x0, y0, x1 - x0, y1 - y0);
+}
+
+// A PICA tile is independently decodable, including all four ETC sub-blocks.
+// Coordinates are relative to the logical page, with padding in the row stride.
+bool decode_packed_tile(const BitmapPage& page, const std::uint8_t* bytes,
+                        std::uint32_t x, std::uint32_t y, std::uint8_t* rgba) {
+    const std::size_t tile = (y / 8U) * (page.pot_w / 8U) + x / 8U;
+    const auto size = pica::calc_texture_bytes(8, 8, page.format);
+    return tile < page.payload_bytes / size &&
+           pica::unswizzle_pica_to_rgba(bytes + tile * size, size, 8, 8, 8, 8, page.format, rgba);
 }
 
 void rgb_to_hsv(double r, double g, double b, double& h, double& s, double& v) noexcept {
@@ -502,7 +514,6 @@ Bitmap::Bitmap(Bitmap&& other) noexcept
       page_stride_y_(other.page_stride_y_),
       static_packed_(other.static_packed_),
       disposed_(other.disposed_),
-      release_packed_pages_(other.release_packed_pages_),
       font_(std::move(other.font_)),
       packed_page_loader_(std::move(other.packed_page_loader_)),
       pixels_(std::move(other.pixels_)),
@@ -513,7 +524,6 @@ Bitmap::Bitmap(Bitmap&& other) noexcept
     other.page_cols_ = 0;
     other.page_rows_ = 0;
     other.disposed_ = true;
-    other.release_packed_pages_ = false;
     other.packed_page_loader_ = nullptr;
     other.bound_backend_ = nullptr;
 }
@@ -529,7 +539,6 @@ Bitmap& Bitmap::operator=(Bitmap&& other) noexcept {
         page_stride_y_ = other.page_stride_y_;
         static_packed_ = other.static_packed_;
         disposed_ = other.disposed_;
-        release_packed_pages_ = other.release_packed_pages_;
         font_ = std::move(other.font_);
         packed_page_loader_ = std::move(other.packed_page_loader_);
         pixels_ = std::move(other.pixels_);
@@ -540,19 +549,10 @@ Bitmap& Bitmap::operator=(Bitmap&& other) noexcept {
         other.page_cols_ = 0;
         other.page_rows_ = 0;
         other.disposed_ = true;
-        other.release_packed_pages_ = false;
         other.packed_page_loader_ = nullptr;
         other.bound_backend_ = nullptr;
     }
     return *this;
-}
-
-void Bitmap::set_packed_page_loader(PackedPageLoader loader) noexcept {
-    packed_page_loader_ = std::move(loader);
-}
-
-void Bitmap::release_packed_pages_after_upload(bool enable) noexcept {
-    release_packed_pages_ = enable;
 }
 
 std::size_t Bitmap::resident_packed_bytes() const noexcept {
@@ -563,25 +563,25 @@ std::size_t Bitmap::resident_packed_bytes() const noexcept {
     return total;
 }
 
-bool Bitmap::reload_packed_page(std::size_t index) const {
-    if (disposed_ || index >= pages_.size()) {
-        return false;
+const std::uint8_t* Bitmap::packed_page_bytes(std::size_t index, PackedPageData& scratch) const {
+    if (disposed_ || index >= pages_.size()) return nullptr;
+    const auto& page = pages_[index];
+    if (!page.raw_bytes.empty()) return page.raw_bytes.data();
+    if (page.handle && bound_backend_) {
+        // Borrow only for this immediate CPU read (never across create_texture
+        // or other backend mutations that could LRU-evict the live texture).
+        if (const auto* bytes = bound_backend_->packed_texture_data(page.handle, page.payload_bytes)) {
+            return bytes;
+        }
     }
-    // Logically-const cache fill: released packed payloads stream back on demand.
-    auto& pages = const_cast<std::vector<BitmapPage>&>(pages_);
-    BitmapPage& page = pages[index];
-    if (!page.raw_bytes.empty()) {
-        return true;
+    if (!packed_page_loader_) return nullptr;
+    try {
+        scratch = packed_page_loader_(index);
+    } catch (const std::bad_alloc&) {
+        // A failed reload is retryable. Keep the original backing intact.
+        return nullptr;
     }
-    if (!packed_page_loader_ || page.payload_bytes == 0) {
-        return false;
-    }
-    std::vector<std::uint8_t> bytes;
-    if (!packed_page_loader_(index, bytes) || bytes.size() < page.payload_bytes) {
-        return false;
-    }
-    page.raw_bytes = std::move(bytes);
-    return true;
+    return scratch.size == page.payload_bytes ? scratch.bytes.get() : nullptr;
 }
 
 void Bitmap::init_mutable_grid(std::int32_t width, std::int32_t height) {
@@ -662,13 +662,14 @@ std::unique_ptr<Bitmap> Bitmap::load_file(const std::string& path,
 std::unique_ptr<Bitmap> Bitmap::from_tex_pica(
     const pal::TexPicaHeader& header,
     const std::vector<pal::TexPageDesc>& page_descs,
-    const std::vector<std::vector<std::uint8_t>>& page_payloads,
-    pal::IGraphicsBackend* backend) {
+    std::vector<std::vector<std::uint8_t>> page_payloads,
+    pal::IGraphicsBackend* backend,
+    PackedPageLoader loader) {
     const std::size_t expected =
         static_cast<std::size_t>(header.page_cols) * static_cast<std::size_t>(header.page_rows);
     if (header.orig_width == 0 || header.orig_height == 0 || header.page_cols == 0 ||
         header.page_rows == 0 || header.page_count != expected || page_descs.size() != expected ||
-        page_payloads.size() != expected) {
+        (loader ? !page_payloads.empty() : page_payloads.size() != expected)) {
         return nullptr;
     }
 
@@ -684,15 +685,20 @@ std::unique_ptr<Bitmap> Bitmap::from_tex_pica(
     bmp->static_packed_ = true;
     bmp->disposed_ = false;
     bmp->bound_backend_ = backend;
+    bmp->packed_page_loader_ = std::move(loader);
     bmp->pages_.reserve(expected);
 
     for (std::uint16_t r = 0; r < header.page_rows; ++r) {
         for (std::uint16_t c = 0; c < header.page_cols; ++c) {
             const std::size_t idx = static_cast<std::size_t>(r) * header.page_cols + c;
             const auto& desc = page_descs[idx];
-            if (desc.page_w_pot > pal::TexPicaHeader::kMaxPageDimension ||
-                desc.page_h_pot > pal::TexPicaHeader::kMaxPageDimension ||
-                page_payloads[idx].size() < desc.byte_size) {
+            if (!desc.logical_w || !desc.logical_h ||
+                desc.logical_w > desc.page_w_pot || desc.logical_h > desc.page_h_pot ||
+                desc.page_w_pot != pica::next_pica_pot(desc.logical_w) ||
+                desc.page_h_pot != pica::next_pica_pot(desc.logical_h) ||
+                desc.byte_size != pica::calc_texture_bytes(desc.page_w_pot, desc.page_h_pot,
+                                                           header.pixel_format) ||
+                (!bmp->packed_page_loader_ && page_payloads[idx].size() != desc.byte_size)) {
                 return nullptr;
             }
             BitmapPage page;
@@ -709,7 +715,7 @@ std::unique_ptr<Bitmap> Bitmap::from_tex_pica(
             page.dirty = true;
             page.dirty_rect = Rect(0, 0, desc.logical_w, desc.logical_h);
             page.payload_bytes = desc.byte_size;
-            page.raw_bytes = page_payloads[idx];
+            if (!bmp->packed_page_loader_) page.raw_bytes = std::move(page_payloads[idx]);
             bmp->pages_.push_back(std::move(page));
         }
     }
@@ -728,7 +734,6 @@ void Bitmap::detach_backend() noexcept {
     release_gpu_textures();
     bound_backend_ = nullptr;
     packed_page_loader_ = nullptr;
-    release_packed_pages_ = false;
 }
 
 void Bitmap::release_gpu_textures() noexcept {
@@ -744,8 +749,7 @@ void Bitmap::release_gpu_textures() noexcept {
 
 void Bitmap::dispose() noexcept {
     release_gpu_textures();
-    packed_page_loader_ = nullptr;
-    release_packed_pages_ = false;
+    packed_page_loader_ = {};
     pixels_.clear();
     pixels_.shrink_to_fit();
     pages_.clear();
@@ -774,29 +778,79 @@ std::vector<std::uint8_t> Bitmap::decode_all_to_rgba() const {
     if (!static_packed_) {
         return pixels_;
     }
-    std::vector<std::uint8_t> rgba(
-        static_cast<std::size_t>(width_) * static_cast<std::size_t>(height_) * 4U, 0);
-    for (std::size_t i = 0; i < pages_.size(); ++i) {
-        const BitmapPage& page = pages_[i];
-        if (page.raw_bytes.empty() && !reload_packed_page(i)) {
-            continue;  // No loader installed: keep pre-release (blank page) behavior.
+    return decode_region(rect());
+}
+
+// Snapshot only the source pixels needed by a blit. A packed tileset can be
+// much larger than the available heap, even when copying a single sprite.
+std::vector<std::uint8_t> Bitmap::decode_region(const Rect& region) const {
+    if (region.is_empty() || region.x < 0 || region.y < 0 ||
+        region.width > width_ - region.x || region.height > height_ - region.y) {
+        return {};
+    }
+    const auto stride = static_cast<std::size_t>(region.width);
+    const auto rows = static_cast<std::size_t>(region.height);
+    if (stride > std::numeric_limits<std::size_t>::max() / 4U / rows) return {};
+    std::vector<std::uint8_t> rgba;
+    if (stride * rows * 4U > rgba.max_size()) return {};
+    try {
+        rgba.resize(stride * rows * 4U);
+    } catch (const std::bad_alloc&) {
+        return {};
+    }
+    if (!static_packed_) {
+        // Self-blits need a snapshot even when the bitmap is already mutable.
+        for (std::size_t y = 0; y < rows; ++y) {
+            const auto src = ((region.y + y) * width_ + region.x) * 4U;
+            std::memcpy(rgba.data() + y * stride * 4U, pixels_.data() + src, stride * 4U);
         }
-        std::vector<std::uint8_t> page_rgba(
-            static_cast<std::size_t>(page.logical_w) * page.logical_h * 4U, 0);
-        if (!pica::unswizzle_pica_to_rgba(page.raw_bytes.data(), page.raw_bytes.size(), page.pot_w,
-                                          page.pot_h, page.logical_w, page.logical_h, page.format,
-                                          page_rgba.data())) {
+        return rgba;
+    }
+
+    const auto left = static_cast<std::uint32_t>(region.x);
+    const auto top = static_cast<std::uint32_t>(region.y);
+    const auto right = static_cast<std::uint32_t>(region.x + region.width);
+    const auto bottom = static_cast<std::uint32_t>(region.y + region.height);
+    for (std::size_t i = 0; i < pages_.size(); ++i) {
+        const auto& page = pages_[i];
+        const auto end_x = page.src_x + page.logical_w;
+        const auto end_y = page.src_y + page.logical_h;
+        if (end_x > static_cast<std::uint32_t>(width_) ||
+            end_y > static_cast<std::uint32_t>(height_)) return {};
+        if (end_x <= left || page.src_x >= right || end_y <= top || page.src_y >= bottom) continue;
+
+        PackedPageData scratch;
+        const auto* bytes = packed_page_bytes(i, scratch);
+        if (!bytes) return {};
+        const auto x0 = std::max(left, page.src_x);
+        const auto y0 = std::max(top, page.src_y);
+        const auto x1 = std::min(right, end_x);
+        const auto y1 = std::min(bottom, end_y);
+        if (x0 == page.src_x && y0 == page.src_y && x1 == end_x && y1 == end_y) {
+            const auto offset = ((y0 - top) * stride + (x0 - left)) * 4U;
+            if (!pica::unswizzle_pica_to_rgba(bytes, page.payload_bytes, page.pot_w, page.pot_h,
+                                               page.logical_w, page.logical_h, page.format,
+                                               rgba.data() + offset, region.width)) return {};
             continue;
         }
-        for (std::uint32_t y = 0; y < page.logical_h; ++y) {
-            const std::uint32_t dy = page.src_y + y;
-            if (dy >= static_cast<std::uint32_t>(height_)) break;
-            const std::uint32_t copy_w =
-                std::min<std::uint32_t>(page.logical_w, static_cast<std::uint32_t>(width_) - page.src_x);
-            std::memcpy(
-                rgba.data() + (static_cast<std::size_t>(dy) * width_ + page.src_x) * 4U,
-                page_rgba.data() + static_cast<std::size_t>(y) * page.logical_w * 4U,
-                static_cast<std::size_t>(copy_w) * 4U);
+
+        // Decode one 8x8 tile at a time at the edges of the requested region.
+        std::uint8_t tile[8 * 8 * 4];
+        const auto first_x = x0 - (x0 - page.src_x) % 8U;
+        const auto first_y = y0 - (y0 - page.src_y) % 8U;
+        for (auto ty = first_y; ty < y1; ty += 8U) {
+            for (auto tx = first_x; tx < x1; tx += 8U) {
+                if (!decode_packed_tile(page, bytes, tx - page.src_x, ty - page.src_y, tile)) {
+                    return {};
+                }
+                const auto x = std::max(x0, tx);
+                const auto n = (std::min(x1, tx + 8U) - x) * 4U;
+                for (auto y = std::max(y0, ty); y < std::min(y1, ty + 8U); ++y) {
+                    const auto src = ((y - ty) * 8U + (x - tx)) * 4U;
+                    const auto dst = ((y - top) * stride + (x - left)) * 4U;
+                    std::memcpy(rgba.data() + dst, tile + src, n);
+                }
+            }
         }
     }
     return rgba;
@@ -811,9 +865,9 @@ bool Bitmap::ensure_mutable() {
     }
     // Copy-on-write promotion from static packed TEX_PICA pages to mutable linear RGBA8.
     std::vector<std::uint8_t> decoded = decode_all_to_rgba();
+    if (decoded.empty()) return false;
+    packed_page_loader_ = {};
     release_gpu_textures();
-    packed_page_loader_ = nullptr;
-    release_packed_pages_ = false;
     pixels_ = std::move(decoded);
     static_packed_ = false;
     for (auto& page : pages_) {
@@ -869,35 +923,22 @@ bool Bitmap::upload_page(BitmapPage& page, pal::IGraphicsBackend& backend) {
         attach_backend(&backend);
     }
 
-    // Backends with LRU texture pools can evict a live page handle behind our
-    // back; clear stale handles before the upload path checks so we reload and
-    // re-create the GPU texture instead of drawing blank.
-    if (page.handle && bound_backend_ && !bound_backend_->texture_alive(page.handle)) {
-        page.handle = {};
-    }
-
+    // A backend may evict an otherwise valid handle between frames.
+    if (page.handle && !backend.texture_alive(page.handle)) page.handle = {};
     if (static_packed_) {
         if (!page.handle) {
             const std::size_t page_index =
                 static_cast<std::size_t>(page.row) * page_cols_ + page.col;
-            // LRU eviction (or a backend release) may have dropped the GPU copy
-            // after we freed the CPU bytes; stream the page back on demand.
-            if (page.raw_bytes.empty() && !reload_packed_page(page_index)) {
-                return false;
-            }
+            PackedPageData scratch;
+            const auto* bytes = packed_page_bytes(page_index, scratch);
+            if (!bytes) return false;
             pal::BitmapDesc desc;
             desc.width = page.logical_w;
             desc.height = page.logical_h;
             desc.format = page.format;
             desc.pre_swizzled = true;
             desc.mutable_cpu = false;
-            page.handle = backend.create_texture(desc, page.raw_bytes.data(), page.raw_bytes.size());
-        }
-        if (page.handle.valid() && release_packed_pages_ && packed_page_loader_ &&
-            !page.raw_bytes.empty()) {
-            // GPU now owns the pixels: drop any CPU-side packed copy (including
-            // pages reloaded earlier by get_pixel/decode_all_to_rgba).
-            std::vector<std::uint8_t>().swap(page.raw_bytes);
+            page.handle = backend.create_texture(desc, bytes, page.payload_bytes);
         }
         page.dirty = false;
         page.dirty_rect.empty();
@@ -912,16 +953,21 @@ bool Bitmap::upload_page(BitmapPage& page, pal::IGraphicsBackend& backend) {
         desc.format = pal::PixelFormat::RGBA8888;
         desc.pre_swizzled = false;
         desc.mutable_cpu = true;
-        // Pack tight page slice for initial upload so backend doesn't assume full bitmap stride.
-        std::vector<std::uint8_t> tight(
-            static_cast<std::size_t>(page.logical_w) * page.logical_h * 4U);
-        const std::size_t tight_stride = static_cast<std::size_t>(page.logical_w) * 4U;
-        for (std::uint32_t y = 0; y < page.logical_h; ++y) {
-            const std::uint8_t* src =
-                pixels_.data() + (static_cast<std::size_t>(page.src_y + y) * width_ + page.src_x) * 4U;
-            std::memcpy(tight.data() + static_cast<std::size_t>(y) * tight_stride, src, tight_stride);
+        // A full-width page already has the stride required by create_texture.
+        // In particular, avoid duplicating a screen-sized RGBA buffer.
+        const std::size_t stride = static_cast<std::size_t>(page.logical_w) * 4U;
+        const std::size_t bytes = stride * page.logical_h;
+        const auto* start = pixels_.data() +
+            (static_cast<std::size_t>(page.src_y) * width_ + page.src_x) * 4U;
+        if (stride == full_stride) {
+            page.handle = backend.create_texture(desc, start, bytes);
+        } else {
+            std::vector<std::uint8_t> tight(bytes);
+            for (std::size_t y = 0; y < page.logical_h; ++y) {
+                std::memcpy(tight.data() + y * stride, start + y * full_stride, stride);
+            }
+            page.handle = backend.create_texture(desc, tight.data(), tight.size());
         }
-        page.handle = backend.create_texture(desc, tight.data(), tight.size());
         page.dirty = false;
         page.dirty_rect.empty();
         return page.handle.valid();
@@ -960,9 +1006,7 @@ void Bitmap::sync_to_backend(pal::IGraphicsBackend& backend, const Rect* region)
                 region->y < py0 + page.logical_h && region->y + region->height > py0;
             if (!overlaps) continue;
         }
-        if (!page.handle || page.dirty || !backend.texture_alive(page.handle)) {
-            upload_page(page, backend);
-        }
+        upload_page(page, backend);
     }
 }
 
@@ -1050,20 +1094,23 @@ bool Bitmap::blt(std::int32_t x,
 
     if (!ensure_mutable()) return false;
 
-    const std::int32_t copy_sx = sc.x + (dc.x - adj_dx);
-    const std::int32_t copy_sy = sc.y + (dc.y - adj_dy);
-
+    std::int32_t copy_sx = sc.x + (dc.x - adj_dx);
+    std::int32_t copy_sy = sc.y + (dc.y - adj_dy);
+    std::int32_t pitch = src.width_;
     std::vector<std::uint8_t> src_temp;
     const std::uint8_t* src_buf = src.pixels_.data();
     if (src.static_packed_ || this == &src) {
-        src_temp = src.decode_all_to_rgba();
+        src_temp = src.decode_region(Rect(copy_sx, copy_sy, dc.width, dc.height));
+        if (src_temp.empty()) return false;
         src_buf = src_temp.data();
+        pitch = dc.width;
+        copy_sx = copy_sy = 0;
     }
 
     const std::uint8_t op = static_cast<std::uint8_t>(std::clamp<std::int32_t>(opacity, 0, 255));
     for (std::int32_t row = 0; row < dc.height; ++row) {
         const std::uint8_t* srow =
-            src_buf + (static_cast<std::size_t>(copy_sy + row) * src.width_ + copy_sx) * 4U;
+            src_buf + (static_cast<std::size_t>(copy_sy + row) * pitch + copy_sx) * 4U;
         std::uint8_t* drow =
             pixels_.data() + (static_cast<std::size_t>(dc.y + row) * width_ + dc.x) * 4U;
         for (std::int32_t col = 0; col < dc.width; ++col) {
@@ -1090,28 +1137,40 @@ bool Bitmap::stretch_blt(const Rect& dest_rect,
 
     if (!ensure_mutable()) return false;
 
+    const double scale_x = static_cast<double>(src_rect.width) / dest_rect.width;
+    const double scale_y = static_cast<double>(src_rect.height) / dest_rect.height;
+    const auto sample_x = [&](std::int32_t dx) {
+        return std::clamp(
+            static_cast<std::int32_t>(std::floor(src_rect.x + (dx - dest_rect.x + 0.5) * scale_x)),
+            sc.x, sc.x + sc.width - 1);
+    };
+    const auto sample_y = [&](std::int32_t dy) {
+        return std::clamp(
+            static_cast<std::int32_t>(std::floor(src_rect.y + (dy - dest_rect.y + 0.5) * scale_y)),
+            sc.y, sc.y + sc.height - 1);
+    };
+    Rect window = src.rect();
     std::vector<std::uint8_t> src_temp;
     const std::uint8_t* src_buf = src.pixels_.data();
     if (src.static_packed_ || this == &src) {
-        src_temp = src.decode_all_to_rgba();
+        // Nearest-neighbor sampling is monotone. Compute the bounds after
+        // clipping without changing the original transform or rounding.
+        const auto x0 = sample_x(dc.x);
+        const auto y0 = sample_y(dc.y);
+        window = Rect(x0, y0, sample_x(dc.x + dc.width - 1) - x0 + 1,
+                      sample_y(dc.y + dc.height - 1) - y0 + 1);
+        src_temp = src.decode_region(window);
+        if (src_temp.empty()) return false;
         src_buf = src_temp.data();
     }
 
     const std::uint8_t op = static_cast<std::uint8_t>(std::clamp<std::int32_t>(opacity, 0, 255));
-    const double scale_x = static_cast<double>(src_rect.width) / dest_rect.width;
-    const double scale_y = static_cast<double>(src_rect.height) / dest_rect.height;
-
     for (std::int32_t dy = dc.y; dy < dc.y + dc.height; ++dy) {
-        const std::int32_t sy = std::clamp(
-            static_cast<std::int32_t>(std::floor(src_rect.y + (dy - dest_rect.y + 0.5) * scale_y)),
-            sc.y, sc.y + sc.height - 1);
+        const auto sy = static_cast<std::size_t>(sample_y(dy) - window.y);
         std::uint8_t* drow = pixels_.data() + static_cast<std::size_t>(dy) * width_ * 4U;
-        const std::uint8_t* srow = src_buf + static_cast<std::size_t>(sy) * src.width_ * 4U;
+        const std::uint8_t* srow = src_buf + sy * window.width * 4U;
         for (std::int32_t dx = dc.x; dx < dc.x + dc.width; ++dx) {
-            const std::int32_t sx = std::clamp(
-                static_cast<std::int32_t>(std::floor(src_rect.x + (dx - dest_rect.x + 0.5) * scale_x)),
-                sc.x, sc.x + sc.width - 1);
-            const std::size_t soff = static_cast<std::size_t>(sx) * 4U;
+            const std::size_t soff = static_cast<std::size_t>(sample_x(dx) - window.x) * 4U;
             const std::size_t doff = static_cast<std::size_t>(dx) * 4U;
             const std::uint8_t sa = static_cast<std::uint8_t>((srow[soff + 3] * op + 127) / 255);
             alpha_over(drow + doff, srow[soff], srow[soff + 1], srow[soff + 2], sa);
@@ -1200,21 +1259,18 @@ Color Bitmap::get_pixel(std::int32_t x, std::int32_t y) const {
                 x < static_cast<std::int32_t>(page.src_x + page.logical_w) &&
                 y >= static_cast<std::int32_t>(page.src_y) &&
                 y < static_cast<std::int32_t>(page.src_y + page.logical_h)) {
-                if (page.raw_bytes.empty() && !reload_packed_page(i)) {
+                PackedPageData scratch;
+                const auto* bytes = packed_page_bytes(i, scratch);
+                if (!bytes) return Color(0, 0, 0, 0);
+                // All PICA formats consist of independently decodable 8x8 tiles.
+                const std::uint32_t px = static_cast<std::uint32_t>(x) - page.src_x;
+                const std::uint32_t py = static_cast<std::uint32_t>(y) - page.src_y;
+                std::uint8_t rgba[8 * 8 * 4];
+                if (!decode_packed_tile(page, bytes, px, py, rgba)) {
                     return Color(0, 0, 0, 0);
                 }
-                std::vector<std::uint8_t> page_rgba(
-                    static_cast<std::size_t>(page.logical_w) * page.logical_h * 4U, 0);
-                if (!pica::unswizzle_pica_to_rgba(page.raw_bytes.data(), page.raw_bytes.size(),
-                                                  page.pot_w, page.pot_h, page.logical_w,
-                                                  page.logical_h, page.format, page_rgba.data())) {
-                    return Color(0, 0, 0, 0);
-                }
-                const std::size_t off =
-                    (static_cast<std::size_t>(y - page.src_y) * page.logical_w + (x - page.src_x)) *
-                    4U;
-                return Color(page_rgba[off], page_rgba[off + 1], page_rgba[off + 2],
-                             page_rgba[off + 3]);
+                const auto off = ((py % 8U) * 8U + px % 8U) * 4U;
+                return Color(rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]);
             }
         }
         return Color(0, 0, 0, 0);

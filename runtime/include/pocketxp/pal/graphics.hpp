@@ -142,6 +142,13 @@ public:
     // textures from an LRU pool override this so callers can detect stale handles.
     virtual bool texture_alive(TextureHandle handle) const { return handle.valid(); }
 
+    // Optional read-only view of original pre-swizzled bytes in CPU-visible
+    // texture memory. Valid only until the next backend mutation. Return null
+    // for a missing handle, mismatched byte size or inaccessible storage.
+    virtual const std::uint8_t* packed_texture_data(TextureHandle, std::size_t) const {
+        return nullptr;
+    }
+
     virtual void draw_quad(const SpriteDrawCmd& cmd) = 0;
     virtual void set_viewport(const ViewportRect& viewport) = 0;
     virtual void set_scissor(bool enabled, const ViewportRect& rect) = 0;

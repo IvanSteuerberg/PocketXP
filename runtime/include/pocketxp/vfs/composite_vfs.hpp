@@ -32,6 +32,8 @@ public:
 
     bool exists(const std::string& path) const override;
     VfsError stat(const std::string& path, VfsEntry& out) const override;
+    // Returns the winning mount so range reads respect the same overlay priority.
+    VfsError stat_with_source(const std::string& path, VfsEntry& out, const IVfs*& source) const;
     VfsError read_file(const std::string& path, std::vector<std::uint8_t>& out) const override;
     std::vector<VfsEntry> list_prefix(const std::string& prefix) const override;
     std::string find_with_extensions(const std::string& logical_path,

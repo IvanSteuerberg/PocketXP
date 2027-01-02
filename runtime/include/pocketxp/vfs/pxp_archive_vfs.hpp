@@ -126,9 +126,18 @@ public:
                         std::size_t& out_read) const;
     std::vector<VfsEntry> list_prefix(const std::string& prefix) const override;
 
+    // Load one range from a validated TEX_PICA descriptor. A compressed
+    // entry replays only the prefix through that page with bounded history.
+    VfsError read_tex_pica_page(const std::string& path, const TexPicaPage& page,
+                                std::uint8_t* dst, std::size_t capacity) const;
+
     // Parses the decompressed TEX_PICA payload of `path`.
     // Returns Unsupported when the entry is not TEX_PICA.
     VfsError read_tex_pica_meta(const std::string& path, TexPicaMeta& out) const;
+
+    // Same validation for callers that already inflated into a scratch buffer.
+    static VfsError parse_tex_pica_meta(const std::uint8_t* data, std::size_t size,
+                                        TexPicaMeta& out);
 
     // Parses the decompressed AUD_ADPCM payload of `path`.
     // Returns Unsupported when the entry is not AUD_ADPCM.

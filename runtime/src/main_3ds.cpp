@@ -26,11 +26,11 @@
 #include "pocketxp/ruby/engine.hpp"
 #include "sprite2d_embedded.h"
 
-// Restore 4 MiB main thread stack for deep CRuby recursion and Marshal.load;
-// releasing uploaded TEX_PICA packed pages reclaims far more FCRAM heap headroom.
-// Keep 16 MiB linear heap for swizzled textures, VBO, HUD, ndsp, and large transient buffers.
-u32 __stacksize__ = 4 * 1024 * 1024;
-u32 __ctru_linear_heap_size = 16 * 1024 * 1024;
+// Keep 2 MiB for CRuby recursion and Marshal.load on the main thread.
+// 22 MiB linear heap keeps large Marshal/TEX_PICA/script buffers out of newlib FCRAM
+// and gives ~19 MiB GPU texture pool so heavy animated scenes stay eviction-free.
+u32 __stacksize__ = 2 * 1024 * 1024;
+u32 __ctru_linear_heap_size = 22 * 1024 * 1024;
 extern "C" {
 const char* rb_sourcefile(void);
 int rb_sourceline(void);
@@ -660,9 +660,17 @@ int main(int argc, char* argv[]) {
 
     DeviceLogger logger;
     logger.open(kLogPath);
+    // Restore the previous handler before the stack-owned logger goes away.
     static DeviceLogger* s_term_logger = nullptr;
     s_term_logger = &logger;
-    std::set_terminate([]() {
+    struct RestoreTerminate {
+        std::terminate_handler old_handler;
+        ~RestoreTerminate() {
+            std::set_terminate(old_handler);
+            s_term_logger = nullptr;
+        }
+    };
+    const RestoreTerminate restore_terminate{std::set_terminate([]() {
         if (s_term_logger) {
             try {
                 const auto eptr = std::current_exception();
@@ -702,7 +710,7 @@ int main(int argc, char* argv[]) {
             }
         }
         std::abort();
-    });
+    })};
 
     bool is_new_3ds = false;
     const Result model_res = APT_CheckNew3DS(&is_new_3ds);

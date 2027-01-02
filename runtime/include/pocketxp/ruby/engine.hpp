@@ -176,6 +176,9 @@ public:
     // Subsystem accessors.
     EngineOptions& options() noexcept { return options_; }
     const EngineOptions& options() const noexcept { return options_; }
+    // Look up a range-readable archive without bypassing higher-priority loose files.
+    std::shared_ptr<const vfs::PxpArchiveVfs> packed_source(const std::string& path,
+                                                             vfs::VfsEntry& entry) const;
     vfs::CompositeVfs& vfs() noexcept { return vfs_; }
     const vfs::CompositeVfs& vfs() const noexcept { return vfs_; }
     config::MkxpConfig& mkxp_config() noexcept { return mkxp_config_; }
@@ -229,7 +232,7 @@ private:
 
     vfs::CompositeVfs vfs_;
     std::vector<std::unique_ptr<vfs::LooseDirVfs>> loose_mounts_;
-    std::vector<std::unique_ptr<vfs::PxpArchiveVfs>> pxp_mounts_;
+    std::vector<std::shared_ptr<vfs::PxpArchiveVfs>> pxp_mounts_;
     std::vector<std::unique_ptr<vfs::RgssadVfs>> rgssad_mounts_;
 
     config::MkxpConfig mkxp_config_{};

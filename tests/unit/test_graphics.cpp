@@ -8,7 +8,9 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "host/graphics_headless.hpp"
@@ -370,6 +372,49 @@ void test_bitmap_ops_and_text() {
     CHECK(text_bmp.disposed());
 }
 
+// Single-slot CPU-visible texture memory. A replacement invalidates the
+// previous handle, as in a full LRU cache.
+class SharedTextureBackend final : public pal::IGraphicsBackend {
+public:
+    bool init(std::uint32_t, std::uint32_t) override { return true; }
+    void shutdown() override {}
+    void begin_frame() override {}
+    void end_frame() override {}
+    void present() override {}
+    pal::TextureHandle create_texture(const pal::BitmapDesc& desc, const void* src,
+                                      std::size_t n) override {
+        if (!desc.pre_swizzled || !src || !n) return {};
+        const auto* bytes = static_cast<const std::uint8_t*>(src);
+        memory_.assign(bytes, bytes + n);
+        return pal::TextureHandle{++id_};
+    }
+    bool update_texture_region(pal::TextureHandle, const pal::ViewportRect&, const void*,
+                               std::size_t, std::uint32_t) override { return false; }
+    void destroy_texture(pal::TextureHandle h) override {
+        if (texture_alive(h)) memory_.clear();
+    }
+    bool texture_alive(pal::TextureHandle h) const override {
+        return h.id == id_ && !memory_.empty();
+    }
+    const std::uint8_t* packed_texture_data(pal::TextureHandle h, std::size_t n) const override {
+        return texture_alive(h) && n == memory_.size() ? memory_.data() : nullptr;
+    }
+    void draw_quad(const pal::SpriteDrawCmd&) override {}
+    void set_viewport(const pal::ViewportRect&) override {}
+    void set_scissor(bool, const pal::ViewportRect&) override {}
+    void freeze_screen() override {}
+    void draw_transition(pal::TextureHandle, float, std::uint32_t) override {}
+    bool snap_to_rgba(std::vector<std::uint8_t>&, std::uint32_t&, std::uint32_t&) override {
+        return false;
+    }
+    pal::GraphicsMetrics metrics() const override { return {}; }
+    void set_virtual_resolution(std::uint32_t, std::uint32_t) override {}
+
+private:
+    std::vector<std::uint8_t> memory_;
+    std::uint64_t id_ = 0;
+};
+
 void test_2d_paged_mega_and_cow() {
     platform::host::GraphicsHeadlessBackend backend;
     CHECK(backend.init(128, 128));
@@ -424,6 +469,145 @@ void test_2d_paged_mega_and_cow() {
     CHECK(!packed->is_static_packed());
     CHECK(near_color(packed->get_pixel(2, 2), 10, 20, 250, 255, 0));
     CHECK(packed->get_pixel(10, 2).green() > 200);  // page 1 decoded intact
+
+    // Simulate transient archive buffers. Neither upload nor get_pixel may
+    // retain the scratch owner, even when the backend evicts the texture.
+    std::weak_ptr<const std::uint8_t> last_read;
+    int reads = 0;
+    bool truncate = false;
+    auto loader = [&](std::size_t index) -> Bitmap::PackedPageData {
+        ++reads;
+        auto bytes = std::make_shared<std::vector<std::uint8_t>>(payloads.at(index));
+        std::shared_ptr<const std::uint8_t> view(bytes, bytes->data());
+        last_read = view;
+        return {view, bytes->size() - (truncate ? 1u : 0u)};
+    };
+    auto streamed = Bitmap::from_tex_pica(hdr, descs, {}, &backend, loader);
+    CHECK(streamed && streamed->resident_packed_bytes() == 0);
+    if (!streamed) return;
+    const Rect left(0, 0, 8, 8);
+    streamed->sync_to_backend(backend, &left);
+    const auto first = streamed->pages()[0].handle;
+    CHECK(backend.texture_alive(first) && !streamed->pages()[1].handle);
+    CHECK(reads == 1 && last_read.expired());
+    streamed->sync_to_backend(backend, &left);
+    CHECK(reads == 1);
+    backend.destroy_texture(first);
+    CHECK(!backend.texture_alive(first));
+    streamed->sync_to_backend(backend, &left);
+    CHECK(reads == 2 && backend.texture_alive(streamed->pages()[0].handle));
+    CHECK(streamed->get_pixel(10, 2).green() > 200);
+    CHECK(reads == 3 && last_read.expired() && streamed->resident_packed_bytes() == 0);
+
+    // A short read must not permanently replace a valid bitmap with blank pixels.
+    truncate = true;
+    streamed->set_pixel(0, 0, Color(1, 2, 3, 255));
+    CHECK(streamed->is_static_packed() && streamed->raw_data().empty());
+    truncate = false;
+    Bitmap moved(std::move(*streamed));
+    moved.set_pixel(0, 0, Color(1, 2, 3, 255));
+    CHECK(!moved.is_static_packed() && last_read.expired());
+    CHECK(near_color(moved.get_pixel(0, 0), 1, 2, 3, 255, 0));
+    CHECK(moved.get_pixel(0, 7).red() > 200 && moved.get_pixel(15, 7).green() > 200);
+    moved.sync_to_backend(backend, &left);
+    backend.destroy_texture(moved.pages()[0].handle);
+    moved.sync_to_backend(backend, &left);
+    CHECK(backend.texture_alive(moved.pages()[0].handle));
+
+    SharedTextureBackend shared;
+    auto visible = Bitmap::from_tex_pica(hdr, descs, {}, &shared, loader);
+    CHECK(visible != nullptr);
+    if (!visible) return;
+    reads = 0;
+    visible->sync_to_backend(shared, &left);
+    CHECK(visible->get_pixel(7, 7).red() > 200 && reads == 1);
+    const Rect right(8, 0, 8, 8);
+    visible->sync_to_backend(shared, &right);
+    CHECK(visible->get_pixel(15, 7).green() > 200 && reads == 2);
+    CHECK(visible->get_pixel(0, 0).red() > 200 && reads == 3);
+    visible->set_pixel(0, 0, Color(1, 2, 3, 255));
+    CHECK(reads == 4 && !visible->is_static_packed());
+    CHECK(visible->get_pixel(15, 7).green() > 200);
+
+    descs[0].byte_size -= 1;
+    CHECK(!Bitmap::from_tex_pica(hdr, descs, {}, &backend, loader));
+}
+
+void test_packed_blit_regions() {
+    // Uneven logical pages, each with a padded 16x16 PICA surface. The page
+    // seams deliberately do not line up with the global 8x8 tile boundaries.
+    const pal::TexPicaHeader hdr{23, 21, 4, 2, 2, 13, 11, pal::PixelFormat::RGBA8888, 0};
+    std::vector<pal::TexPageDesc> descs;
+    std::vector<std::vector<std::uint8_t>> payloads;
+    Bitmap reference(23, 21);
+    for (int i = 0; i < 4; ++i) {
+        const int ox = (i % 2) * 13, oy = (i / 2) * 11;
+        const std::uint16_t w = ox ? 10 : 13, h = oy ? 10 : 11;
+        descs.push_back({16, 16, w, h, 1024});
+        std::vector<std::uint8_t> rgba(w * h * 4);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                auto* pixel = rgba.data() + (y * w + x) * 4;
+                pixel[0] = static_cast<std::uint8_t>((ox + x) * 10);
+                pixel[1] = static_cast<std::uint8_t>((oy + y) * 11);
+                pixel[2] = static_cast<std::uint8_t>(i * 60);
+                pixel[3] = 255;
+                reference.set_pixel(ox + x, oy + y, Color(pixel[0], pixel[1], pixel[2], 255));
+            }
+        }
+        payloads.emplace_back(1024);
+        CHECK(pica::swizzle_rgba_region_to_pica(rgba.data(), w * 4, 0, 0, w, h,
+                                                payloads.back().data(), 16, 16, hdr.pixel_format));
+    }
+    std::vector<std::size_t> reads;
+    int fail = -1;
+    auto packed = Bitmap::from_tex_pica(hdr, descs, {}, nullptr,
+        [&](std::size_t index) -> Bitmap::PackedPageData {
+            reads.push_back(index);
+            if (static_cast<int>(index) == fail) return {};
+            auto bytes = std::make_shared<std::vector<std::uint8_t>>(payloads.at(index));
+            return {std::shared_ptr<const std::uint8_t>(bytes, bytes->data()), bytes->size()};
+        });
+    CHECK(packed != nullptr);
+    if (!packed) return;
+    CHECK(packed->raw_data() == reference.raw_data());
+    Bitmap actual(10, 9), expected(10, 9);
+    reads.clear();
+    CHECK(actual.blt(-13, -11, *packed, packed->rect()));
+    CHECK(expected.blt(-13, -11, reference, reference.rect()));
+    CHECK(actual.raw_data() == expected.raw_data());
+    CHECK(reads.size() == 1 && reads.front() == 3);
+
+    reads.clear();
+    const Rect seam(7, 6, 10, 9);
+    CHECK(actual.blt(0, 0, *packed, seam, 150));
+    CHECK(expected.blt(0, 0, reference, seam, 150));
+    CHECK(actual.raw_data() == expected.raw_data() && reads.size() == 4);
+
+    reads.clear();
+    const Rect scaled(-26, -22, 46, 42);
+    CHECK(actual.stretch_blt(scaled, *packed, packed->rect(), 215));
+    CHECK(expected.stretch_blt(scaled, reference, reference.rect(), 215));
+    CHECK(actual.raw_data() == expected.raw_data());
+    CHECK(reads.size() == 1 && reads.front() == 3);
+    const Rect reduced(-1, 0, 11, 9);
+    CHECK(actual.stretch_blt(reduced, *packed, Rect(-3, 0, 26, 22)));
+    CHECK(expected.stretch_blt(reduced, reference, Rect(-3, 0, 26, 22)));
+    CHECK(actual.raw_data() == expected.raw_data());
+
+    // A failed second page must leave the entire destination untouched.
+    fail = 1;
+    const auto before = actual.raw_data();
+    CHECK(!actual.blt(0, 0, *packed, seam));
+    CHECK(actual.raw_data() == before && packed->is_static_packed());
+
+    // Overlapping copies read the original pixels even while writing.
+    Bitmap snapshot(10, 9);
+    CHECK(snapshot.set_raw_data(before.data(), before.size()));
+    const Rect source(1, 1, 6, 6), target(2, 2, 8, 7);
+    CHECK(actual.stretch_blt(target, actual, source));
+    CHECK(expected.stretch_blt(target, snapshot, source));
+    CHECK(actual.raw_data() == expected.raw_data());
 }
 
 void test_scene_graph_pixels() {
@@ -729,27 +913,23 @@ void test_tex_pica_release_and_eviction_reload() {
         descs[i] = pal::TexPageDesc{8, 8, 8, 8, static_cast<std::uint32_t>(payloads[i].size())};
     }
 
-    auto packed = Bitmap::from_tex_pica(hdr, descs, payloads, &backend);
-    CHECK(packed && packed->is_static_packed());
-    CHECK(packed->resident_packed_bytes() == 512);
-
     std::size_t reload_calls[2] = {0, 0};
-    packed->set_packed_page_loader(
-        [&](std::size_t page_index, std::vector<std::uint8_t>& out_bytes) -> bool {
-            if (page_index >= 2) return false;
-            ++reload_calls[page_index];
-            out_bytes = payloads[page_index];
-            return true;
-        });
-    packed->release_packed_pages_after_upload(true);
-    CHECK(packed->packed_pages_released_after_upload());
+    auto loader = [&](std::size_t page_index) -> Bitmap::PackedPageData {
+        if (page_index >= 2) return {};
+        ++reload_calls[page_index];
+        auto buf = std::make_shared<std::vector<std::uint8_t>>(payloads[page_index]);
+        return {std::shared_ptr<const std::uint8_t>(buf, buf->data()), buf->size()};
+    };
+    auto packed = Bitmap::from_tex_pica(hdr, descs, {}, &backend, loader);
+    CHECK(packed && packed->is_static_packed());
+    CHECK(packed->resident_packed_bytes() == 0);
 
     Sprite sp(&gfx);
     sp.set_bitmap(packed.get());
     gfx.update();
-    // After GPU upload, CPU-side packed page bytes must be released immediately.
+    // Initial upload loads each page once on demand and keeps 0 CPU-resident bytes.
     CHECK(packed->resident_packed_bytes() == 0);
-    CHECK(reload_calls[0] == 0 && reload_calls[1] == 0);
+    CHECK(reload_calls[0] == 1 && reload_calls[1] == 1);
     auto snap1 = gfx.snap_to_bitmap();
     CHECK(near_color(snap1->get_pixel(2, 2), 220, 40, 60, 255, 0));
     CHECK(near_color(snap1->get_pixel(10, 2), 30, 180, 240, 255, 0));
@@ -766,7 +946,7 @@ void test_tex_pica_release_and_eviction_reload() {
     // Next frame must detect !texture_alive, invoke the loader callback for the
     // evicted page, re-upload it, free CPU bytes again, and render exact RGBA.
     gfx.update();
-    CHECK(reload_calls[0] >= 1);
+    CHECK(reload_calls[0] == 2);
     CHECK(packed->resident_packed_bytes() == 0);
     auto snap2 = gfx.snap_to_bitmap();
     CHECK(near_color(snap2->get_pixel(2, 2), 220, 40, 60, 255, 0));
@@ -1162,6 +1342,7 @@ int main() {
     test_image_decoders();
     test_bitmap_ops_and_text();
     test_2d_paged_mega_and_cow();
+    test_packed_blit_regions();
     test_scene_graph_pixels();
     test_lru_eviction();
     test_tex_pica_release_and_eviction_reload();
