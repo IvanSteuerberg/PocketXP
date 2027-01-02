@@ -75,6 +75,10 @@ void GraphicsHeadlessBackend::shutdown() {
     framebuffer_.clear();
     freeze_buffer_.clear();
     has_freeze_ = false;
+    bottom_screen_rgba_.clear();
+    bottom_screen_w_ = 0;
+    bottom_screen_h_ = 0;
+    bottom_screen_uploads_ = 0;
     metrics_.texture_count = 0;
     metrics_.texture_bytes_used = 0;
     initialized_ = false;
@@ -100,6 +104,20 @@ void GraphicsHeadlessBackend::set_clear_color(std::uint8_t r,
     clear_g_ = g;
     clear_b_ = b;
     clear_a_ = a;
+}
+
+bool GraphicsHeadlessBackend::present_bottom_screen_rgba(const std::uint8_t* rgba,
+                                                         std::uint32_t width,
+                                                         std::uint32_t height) {
+    if (!initialized_ || !bottom_screen_available_ || !rgba || width == 0 || height == 0) {
+        return false;
+    }
+    const std::size_t bytes = static_cast<std::size_t>(width) * height * 4U;
+    bottom_screen_rgba_.assign(rgba, rgba + bytes);
+    bottom_screen_w_ = width;
+    bottom_screen_h_ = height;
+    ++bottom_screen_uploads_;
+    return true;
 }
 
 void GraphicsHeadlessBackend::begin_frame() {

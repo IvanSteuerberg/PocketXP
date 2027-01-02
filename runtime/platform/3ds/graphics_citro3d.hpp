@@ -81,6 +81,19 @@ public:
     bool set_bottom_hud_rgba(const std::uint8_t* rgba, std::uint32_t width, std::uint32_t height);
     void clear_bottom_hud() noexcept;
 
+    bool supports_bottom_screen() const noexcept override {
+#ifdef __3DS__
+        return true;
+#else
+        return false;
+#endif
+    }
+    bool present_bottom_screen_rgba(const std::uint8_t* rgba,
+                                    std::uint32_t width,
+                                    std::uint32_t height) override {
+        return set_bottom_hud_rgba(rgba, width, height);
+    }
+
     std::uint64_t vbo_overflow_count() const noexcept { return vbo_overflows_; }
     std::size_t pending_delete_count() const noexcept;
     std::size_t texture_budget_bytes() const noexcept { return metrics_.texture_bytes_budget; }

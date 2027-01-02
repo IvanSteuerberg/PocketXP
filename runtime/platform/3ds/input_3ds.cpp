@@ -51,6 +51,8 @@ bool Input3ds::init() {
         return true;
     }
     core_.reset();
+    raw_touch_ = {};
+    pulsed_buttons_mask_ = 0;
     cstick_scroll_accum_ = 0;
     initialized_ = true;
     return true;
@@ -58,7 +60,16 @@ bool Input3ds::init() {
 
 void Input3ds::shutdown() {
     initialized_ = false;
+    raw_touch_ = {};
+    pulsed_buttons_mask_ = 0;
     core_.reset();
+}
+
+void Input3ds::inject_button_pulse(pal::Button button) {
+    const auto idx = static_cast<std::uint32_t>(button);
+    if (idx < input::InputCore::kMaxButtons) {
+        pulsed_buttons_mask_ |= (1u << idx);
+    }
 }
 
 void Input3ds::update() {
@@ -110,10 +121,17 @@ void Input3ds::update() {
         {pal::Button::F8, (held & profile_.btn_f8) != 0},
     }};
 
+    const std::uint32_t pulsed_mask = pulsed_buttons_mask_;
+    pulsed_buttons_mask_ = 0;
+
     for (const auto& m : mappings) {
-        core_.set_button_state(m.button, m.down);
+        const auto idx = static_cast<std::uint32_t>(m.button);
+        const bool pulsed = (idx < input::InputCore::kMaxButtons) &&
+                            ((pulsed_mask & (1u << idx)) != 0);
+        const bool effective_down = m.down || pulsed;
+        core_.set_button_state(m.button, effective_down);
         const std::uint32_t mapped_vk = input::button_to_default_vk(m.button);
-        if (mapped_vk != 0 && m.down) {
+        if (mapped_vk != 0 && effective_down) {
             core_.set_key_state(mapped_vk, true);
         }
     }
@@ -137,6 +155,15 @@ void Input3ds::update() {
     }
 
     const bool raw_touching = (held & KEY_TOUCH) != 0;
+    const bool prev_raw_pressed = raw_touch_.pressed;
+    raw_touch_.pressed = raw_touching;
+    raw_touch_.triggered = raw_touching && !prev_raw_pressed;
+    raw_touch_.released = !raw_touching && prev_raw_pressed;
+    if (raw_touching) {
+        raw_touch_.x = std::clamp<std::int32_t>(static_cast<std::int32_t>(touch.px), 0, 319);
+        raw_touch_.y = std::clamp<std::int32_t>(static_cast<std::int32_t>(touch.py), 0, 239);
+    }
+
     const bool in_blocked_hud =
         touch_block_enabled_ &&
         static_cast<std::int32_t>(touch.px) >= touch_block_x_ &&

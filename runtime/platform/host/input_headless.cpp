@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "input_headless.hpp"
 
+#include <algorithm>
 #include <array>
 
 namespace pocketxp::host {
@@ -20,11 +21,13 @@ bool InputHeadless::init() {
     core_.reset();
     clock_us_ = 0;
     pending_buttons_mask_ = 0;
+    pulsed_buttons_mask_ = 0;
     held_keys_.clear();
     touching_ = false;
     touch_x_ = 0;
     touch_y_ = 0;
     touch_right_mod_ = false;
+    raw_touch_ = {};
     pending_scroll_v_ = 0;
     time_advanced_manually_ = false;
     text_responses_.clear();
@@ -34,7 +37,16 @@ bool InputHeadless::init() {
 
 void InputHeadless::shutdown() {
     initialized_ = false;
+    pulsed_buttons_mask_ = 0;
+    raw_touch_ = {};
     core_.reset();
+}
+
+void InputHeadless::inject_button_pulse(pal::Button button) {
+    const auto idx = static_cast<std::uint32_t>(button);
+    if (idx < input::InputCore::kMaxButtons) {
+        pulsed_buttons_mask_ |= (1u << idx);
+    }
 }
 
 void InputHeadless::update() {
@@ -48,14 +60,26 @@ void InputHeadless::update() {
 
     core_.begin_frame(clock_us_);
 
+    const std::uint32_t combined_mask = pending_buttons_mask_ | pulsed_buttons_mask_;
+    pulsed_buttons_mask_ = 0;
+
     for (pal::Button button : kAllButtons) {
         const std::uint32_t bit = 1u << static_cast<std::uint32_t>(button);
-        const bool down = (pending_buttons_mask_ & bit) != 0;
+        const bool down = (combined_mask & bit) != 0;
         core_.set_button_state(button, down);
     }
 
     for (std::uint32_t vk_code : held_keys_) {
         core_.set_key_state(vk_code, true);
+    }
+
+    const bool prev_raw_pressed = raw_touch_.pressed;
+    raw_touch_.pressed = touching_;
+    raw_touch_.triggered = touching_ && !prev_raw_pressed;
+    raw_touch_.released = !touching_ && prev_raw_pressed;
+    if (touching_) {
+        raw_touch_.x = std::clamp<std::int32_t>(touch_x_, 0, 319);
+        raw_touch_.y = std::clamp<std::int32_t>(touch_y_, 0, 239);
     }
 
     core_.touch_mouse().update(

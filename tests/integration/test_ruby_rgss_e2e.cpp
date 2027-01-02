@@ -1834,6 +1834,176 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    // 2m. Verify PocketXP::BottomScreen dual-screen API (single-screen no-op, 320x240 RGBA upload,
+    //     revision dirty skip, raw touch edges, SELECT system-HUD override isolation, Watch pulse,
+    //     and disposed bitmap safety).
+    {
+        const fs::path bs_save_dir = temp_root / "bottom_screen_e2e";
+        fs::remove_all(bs_save_dir, ec);
+        fs::create_directories(bs_save_dir, ec);
+
+        // Part A: Single-screen default platform is a safe no-op.
+        {
+            pocketxp::platform::host::GraphicsHeadlessBackend gfx;
+            pocketxp::host::AudioHeadless audio;
+            pocketxp::host::InputHeadless input;
+            pocketxp::ruby::EngineOptions opts;
+            opts.game_path = pxp_path.string();
+            opts.save_dir = bs_save_dir.string();
+            opts.max_frames = 10;
+            pocketxp::ruby::EngineRuntime engine(gfx, audio, input, std::move(opts));
+            std::string init_err;
+            CHECK(engine.init(vm, &init_err), "bottom-screen(single): engine.init");
+            const auto ev = engine.eval(R"RUBY(
+              raise 'single screen should not be available' if PocketXP::BottomScreen.available?
+              raise 'width != 320' unless PocketXP::BottomScreen.width == 320
+              raise 'height != 240' unless PocketXP::BottomScreen.height == 240
+              raise 'active should be false' if PocketXP::BottomScreen.active?
+              raise 'system_hud_active should be true' unless PocketXP::BottomScreen.system_hud_active?
+              bmp = PocketXP::BottomScreen.create_bitmap
+              raise 'create_bitmap size mismatch' unless bmp.width == 320 && bmp.height == 240
+              raise 'single screen should remain inactive' if PocketXP::BottomScreen.active?
+              Graphics.update
+              raise 'touch should be false' if PocketXP::BottomScreen.touch_pressed?
+              PocketXP::BottomScreen.bitmap = nil
+              bmp.dispose
+              true
+            )RUBY", "(bottom_screen_single)", 1);
+            CHECK(ev.ok, "bottom-screen(single): safe no-op on single-screen platforms");
+            CHECK(gfx.bottom_screen_upload_count() == 0, "bottom-screen(single): zero uploads");
+            engine.shutdown();
+        }
+
+        // Part B: Simulated 3DS dual-screen mode with pixel upload, touch routing, SELECT override.
+        {
+            pocketxp::platform::host::GraphicsHeadlessBackend gfx;
+            gfx.set_bottom_screen_available(true);
+            pocketxp::host::AudioHeadless audio;
+            pocketxp::host::InputHeadless input;
+            pocketxp::ruby::EngineOptions opts;
+            opts.game_path = pxp_path.string();
+            opts.save_dir = bs_save_dir.string();
+            opts.max_frames = 30;
+            pocketxp::ruby::EngineRuntime engine(gfx, audio, input, std::move(opts));
+            std::string init_err;
+            CHECK(engine.init(vm, &init_err), "bottom-screen(dual): engine.init");
+
+            // Frame 1: create 320x240 bitmap, paint emerald color, upload on Graphics.update.
+            auto ev = engine.eval(R"RUBY(
+              raise 'dual screen should be available' unless PocketXP::BottomScreen.available?
+              raise 'inactive before bitmap' if PocketXP::BottomScreen.active?
+              $pxp_bs_bmp = PocketXP::BottomScreen.create_bitmap
+              raise 'active after create_bitmap' unless PocketXP::BottomScreen.active?
+              raise 'system_hud should be inactive' if PocketXP::BottomScreen.system_hud_active?
+              $pxp_bs_bmp.fill_rect(0, 0, 320, 240, Color.new(34, 204, 136, 255))
+              Graphics.update
+              true
+            )RUBY", "(bs_draw1)", 1);
+            CHECK(ev.ok, "bottom-screen(dual): initial draw & upload");
+            CHECK(gfx.bottom_screen_upload_count() == 1, "bottom-screen(dual): uploaded once");
+            CHECK(gfx.bottom_screen_width() == 320 && gfx.bottom_screen_height() == 240,
+                  "bottom-screen(dual): uploaded dimensions 320x240");
+            const std::size_t px_off = (10U * 320U + 10U) * 4U;
+            CHECK(gfx.bottom_screen_rgba().size() == 320U * 240U * 4U &&
+                      gfx.bottom_screen_rgba()[px_off + 0] == 34 &&
+                      gfx.bottom_screen_rgba()[px_off + 1] == 204 &&
+                      gfx.bottom_screen_rgba()[px_off + 2] == 136 &&
+                      gfx.bottom_screen_rgba()[px_off + 3] == 255,
+                  "bottom-screen(dual): pixel (10,10) matches drawn RGBA");
+
+            // Frame 2: static bitmap skips redundant upload; touch press delivers triggered + coords.
+            input.set_touch(true, 123, 77);
+            ev = engine.eval(R"RUBY(
+              Graphics.update
+              raise 'touch_pressed false' unless PocketXP::BottomScreen.touch_pressed?
+              raise 'touch_triggered false' unless PocketXP::BottomScreen.touch_triggered?
+              raise 'touch_released true' if PocketXP::BottomScreen.touch_released?
+              raise 'touch_x mismatch' unless PocketXP::BottomScreen.touch_x == 123
+              raise 'touch_y mismatch' unless PocketXP::BottomScreen.touch_y == 77
+              true
+            )RUBY", "(bs_touch1)", 1);
+            CHECK(ev.ok, "bottom-screen(dual): raw touch press/trigger/coords delivered");
+            CHECK(gfx.bottom_screen_upload_count() == 1, "bottom-screen(dual): static frame skipped re-upload");
+
+            // Frame 3: mutate bitmap + keep holding touch -> upload_count==2, triggered==false.
+            ev = engine.eval(R"RUBY(
+              $pxp_bs_bmp.fill_rect(0, 0, 320, 240, Color.new(250, 40, 60, 255))
+              Graphics.update
+              raise 'touch_pressed should remain true' unless PocketXP::BottomScreen.touch_pressed?
+              raise 'touch_triggered should clear on hold' if PocketXP::BottomScreen.touch_triggered?
+              true
+            )RUBY", "(bs_touch2)", 1);
+            CHECK(ev.ok, "bottom-screen(dual): mutated bitmap uploaded & touch hold verified");
+            CHECK(gfx.bottom_screen_upload_count() == 2, "bottom-screen(dual): mutated frame re-uploaded");
+            CHECK(gfx.bottom_screen_rgba()[px_off + 0] == 250 &&
+                      gfx.bottom_screen_rgba()[px_off + 1] == 40 &&
+                      gfx.bottom_screen_rgba()[px_off + 2] == 60,
+                  "bottom-screen(dual): updated pixel matches new color");
+
+            // Frame 4: release touch -> touch_released? == true.
+            input.set_touch(false, 123, 77);
+            ev = engine.eval(R"RUBY(
+              Graphics.update
+              raise 'touch_pressed should be false' if PocketXP::BottomScreen.touch_pressed?
+              raise 'touch_released should be true' unless PocketXP::BottomScreen.touch_released?
+              true
+            )RUBY", "(bs_touch3)", 1);
+            CHECK(ev.ok, "bottom-screen(dual): touch release edge delivered");
+
+            // Frame 5: SELECT system-HUD override suppresses BottomScreen touches and uploads.
+            engine.set_bottom_screen_system_hud_override(true);
+            input.set_touch(true, 50, 200);
+            ev = engine.eval(R"RUBY(
+              Graphics.update
+              raise 'active should be false under system HUD override' if PocketXP::BottomScreen.active?
+              raise 'system_hud_active should be true' unless PocketXP::BottomScreen.system_hud_active?
+              raise 'touch leaked during override' if PocketXP::BottomScreen.touch_pressed? || PocketXP::BottomScreen.touch_triggered?
+              raise 'touch_x leaked' unless PocketXP::BottomScreen.touch_x == 0 && PocketXP::BottomScreen.touch_y == 0
+              true
+            )RUBY", "(bs_override_on)", 1);
+            CHECK(ev.ok, "bottom-screen(dual): SELECT override suppresses BottomScreen touch & upload");
+            CHECK(gfx.bottom_screen_upload_count() == 2, "bottom-screen(dual): no upload during system HUD override");
+
+            // Frame 6: clearing SELECT override restores active? and triggers clean re-upload.
+            engine.set_bottom_screen_system_hud_override(false);
+            input.set_touch(false, 0, 0);
+            input.inject_button_pulse(pocketxp::pal::Button::X);
+            ev = engine.eval(R"RUBY(
+              Graphics.update
+              raise 'active should restore after override cleared' unless PocketXP::BottomScreen.active?
+              raise 'Watch MENU(X) pulse missed' unless Input.trigger?(Input::X)
+              Graphics.update
+              raise 'Watch MENU(X) pulse stuck' if Input.press?(Input::X)
+              true
+            )RUBY", "(bs_override_off)", 1);
+            CHECK(ev.ok, "bottom-screen(dual): clearing override restores canvas + 1-frame button pulse works");
+            CHECK(gfx.bottom_screen_upload_count() == 3, "bottom-screen(dual): re-uploaded after override cleared");
+
+            // C++ trigger_autosave_now + disposed bitmap auto-deactivation.
+            ev = engine.eval(R"RUBY(
+              $pxp_bs_auto_fired = 0
+              PocketXP::Autosave.register { $pxp_bs_auto_fired += 1; true }
+              true
+            )RUBY", "(bs_auto_setup)", 1);
+            CHECK(ev.ok && engine.trigger_autosave_now(true), "bottom-screen(dual): C++ trigger_autosave_now succeeded");
+            ev = engine.eval(R"RUBY(
+              raise 'autosave callback not called' unless $pxp_bs_auto_fired == 1
+              PocketXP::Autosave.clear_callback
+              $pxp_bs_bmp.dispose
+              Graphics.update
+              raise 'disposed bitmap must deactivate BottomScreen' if PocketXP::BottomScreen.active?
+              PocketXP::BottomScreen.bitmap = nil
+              true
+            )RUBY", "(bs_dispose)", 1);
+            if (!ev.ok) {
+                std::fprintf(stderr, "FAIL (bs_dispose): %s: %s\n",
+                             ev.error_class.c_str(), ev.error_message.c_str());
+            }
+            CHECK(ev.ok, "bottom-screen(dual): disposed bitmap safely deactivates BottomScreen");
+            engine.shutdown();
+        }
+    }
+
     vm.shutdown();
     fs::remove_all(temp_root, ec);
 

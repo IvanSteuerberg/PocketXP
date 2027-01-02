@@ -224,6 +224,9 @@ public:
     }
     Rect text_size(const std::string& text, FontManager* font_manager = nullptr) const;
 
+    // Monotonic revision counter incremented on every CPU pixel mutation.
+    std::uint64_t revision() const noexcept { return revision_; }
+
     // Marks a logical region dirty across overlapping pages.
     void mark_dirty(const Rect& region);
     // Ensures all pages intersecting the given rect (or all pages if nullptr) are uploaded.
@@ -266,6 +269,7 @@ private:
     std::uint16_t page_stride_y_ = 0;
     bool static_packed_ = false;
     bool disposed_ = true;
+    std::uint64_t revision_ = 1;
     Font font_{};
     PackedPageLoader packed_page_loader_;
     PackedPageBatchVisitor packed_page_batch_visitor_;

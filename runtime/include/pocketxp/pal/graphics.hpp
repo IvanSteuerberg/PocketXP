@@ -163,6 +163,18 @@ public:
 
     virtual GraphicsMetrics metrics() const = 0;
     virtual void set_virtual_resolution(std::uint32_t width, std::uint32_t height) = 0;
+
+    // Optional native dual-screen support (e.g. Nintendo 3DS 320x240 bottom screen).
+    // Single-screen platforms keep the default no-op implementation.
+    virtual bool supports_bottom_screen() const noexcept { return false; }
+    virtual bool present_bottom_screen_rgba(const std::uint8_t* rgba,
+                                            std::uint32_t width,
+                                            std::uint32_t height) {
+        (void)rgba;
+        (void)width;
+        (void)height;
+        return false;
+    }
 };
 
 }  // namespace pocketxp::pal

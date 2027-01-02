@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <exception>
 #include <string>
 #include <vector>
@@ -25,6 +26,7 @@
 #include "3ds/input_3ds.hpp"
 #include "pocketxp/config/user_config.hpp"
 #include "pocketxp/core/frame_timing.hpp"
+#include "pocketxp/core/hud_companion.hpp"
 #include "pocketxp/ruby/engine.hpp"
 #include "sprite2d_embedded.h"
 
@@ -473,43 +475,68 @@ struct HudSnapshot {
     bool expanded = true;
     bool autosave_badge = false;
     std::uint32_t autosave_minutes = 0;
+    pocketxp::core::HudTab active_tab = pocketxp::core::HudTab::System;
+    pocketxp::core::BatteryStatus battery{};
+    std::string clock_time = "00:00:00";
+    std::string clock_date = "2000-01-01";
+    std::string session_time = "00:00:00";
+    bool custom_bottom_attached = false;
 };
 
-struct HudButtonRect {
-    int x = 0;
-    int y = 0;
-    int w = 0;
-    int h = 0;
-    bool contains(int px, int py) const noexcept {
-        return px >= x && px < x + w && py >= y && py < y + h;
+class PtmuGuard {
+public:
+    PtmuGuard() : ok_(R_SUCCEEDED(ptmuInit())) {}
+    ~PtmuGuard() {
+        if (ok_) {
+            ptmuExit();
+            ok_ = false;
+        }
     }
-};
 
-// Six evenly spaced 48x40 buttons across the 320px bottom screen (6px margins, 4px gaps).
-constexpr HudButtonRect kBtnScale{6, 194, 48, 40};
-constexpr HudButtonRect kBtnFilter{58, 194, 48, 40};
-constexpr HudButtonRect kBtnTurbo{110, 194, 48, 40};
-constexpr HudButtonRect kBtnTouch{162, 194, 48, 40};
-constexpr HudButtonRect kBtnHide{214, 194, 48, 40};
-constexpr HudButtonRect kBtnExit{266, 194, 48, 40};
-constexpr int kHudDeckMinY = 192;
+    PtmuGuard(const PtmuGuard&) = delete;
+    PtmuGuard& operator=(const PtmuGuard&) = delete;
+
+    bool ok() const noexcept { return ok_; }
+
+    pocketxp::core::BatteryStatus poll() const noexcept {
+        pocketxp::core::BatteryStatus status{};
+        if (!ok_) {
+            return status;
+        }
+        u8 level = 0;
+        u8 charging = 0;
+        if (R_SUCCEEDED(PTMU_GetBatteryLevel(&level))) {
+            status.available = true;
+            status.level = std::min<std::uint8_t>(5, level);
+            if (R_SUCCEEDED(PTMU_GetBatteryChargeState(&charging))) {
+                status.charging = (charging != 0);
+            }
+        }
+        return status;
+    }
+
+private:
+    bool ok_ = false;
+};
 
 class BottomHudRenderer {
 public:
-    static constexpr int kW = 320;
-    static constexpr int kH = 240;
+    static constexpr int kW = pocketxp::core::hud_layout::kScreenW;
+    static constexpr int kH = pocketxp::core::hud_layout::kScreenH;
 
     BottomHudRenderer() : pixels_(static_cast<std::size_t>(kW) * kH * 4U, 0) {}
 
     const std::uint8_t* data() const noexcept { return pixels_.data(); }
 
     void render(const HudSnapshot& s) {
+        namespace layout = pocketxp::core::hud_layout;
         // Palette: RGBA8888 (clean dark slate + cyan/emerald/amber/crimson accents).
         const std::uint32_t c_bg = 0x0E1525FFU;
         const std::uint32_t c_hdr = 0x111E36FFU;
         const std::uint32_t c_card = 0x18243EFFU;
         const std::uint32_t c_border = 0x2A3D66FFU;
         const std::uint32_t c_cyan = 0x38BDF8FFU;
+        const std::uint32_t c_cyan_bg = 0x163A59FFU;
         const std::uint32_t c_green = 0x34D399FFU;
         const std::uint32_t c_green_bg = 0x114232FFU;
         const std::uint32_t c_amber = 0xFBBF24FFU;
@@ -544,22 +571,120 @@ public:
             return;
         }
 
-        // Header bar.
+        // Shared header bar with [SYS] and [WATCH] tabs.
         fill_rect(0, 0, kW, 24, c_hdr);
         fill_rect(0, 22, kW, 2, c_cyan);
         char title[48];
         std::snprintf(title, sizeof(title), "POCKETXP %s", pocketxp::kVersionString);
         draw_text(8, 8, title, 1, c_white);
-        if (s.autosave_badge) {
-            draw_box(196, 3, 72, 16, c_green_bg, c_green);
-            draw_text(205, 7, "AUTOSAVED", 1, c_green);
-        }
+
+        const bool is_watch = (s.active_tab == pocketxp::core::HudTab::Watch);
+        draw_button(layout::kTabSys, "SYS",
+                    !is_watch ? c_cyan_bg : c_btn_bg,
+                    !is_watch ? c_cyan : c_border,
+                    !is_watch ? c_white : c_dim);
+        draw_button(layout::kTabWatch, "WATCH",
+                    is_watch ? c_cyan_bg : c_btn_bg,
+                    is_watch ? c_cyan : c_border,
+                    is_watch ? c_white : c_dim);
         draw_text(276, 8, s.model_short, 1, c_green);
 
+        if (is_watch) {
+            // Card 1: Live 3DS system clock & session timer.
+            draw_box(6, 28, 308, 60, c_card, c_border);
+            draw_text(12, 34, "3DS SYSTEM CLOCK", 1, c_dim);
+            draw_text(12, 48, s.clock_time.c_str(), 2, c_white);
+            draw_text(12, 72, s.clock_date.c_str(), 1, c_cyan);
+
+            draw_text(182, 34, "SESSION TIMER", 1, c_dim);
+            draw_text(182, 48, s.session_time.c_str(), 1, c_green);
+            if (s.autosave_badge) {
+                draw_box(182, 64, 72, 16, c_green_bg, c_green);
+                draw_text(191, 68, "AUTOSAVED", 1, c_green);
+            } else if (s.custom_bottom_attached) {
+                draw_text(182, 68, "SEL: RETURN APP", 1, c_amber);
+            } else {
+                char fps_mini[32];
+                std::snprintf(fps_mini, sizeof(fps_mini), "FPS %.1f  %s",
+                              s.fps, s.turbo_mode ? "2X" : "1X");
+                draw_text(182, 68, fps_mini, 1, c_dim);
+            }
+
+            // Card 2: Real 3DS battery meter (PTMU) + Autosave status.
+            draw_box(6, 94, 308, 50, c_card, c_border);
+            const std::string bat_label = pocketxp::core::format_battery_label(s.battery);
+            const std::uint32_t bat_color =
+                !s.battery.available
+                    ? c_dim
+                    : (s.battery.charging
+                           ? c_cyan
+                           : (s.battery.level >= 3 ? c_green
+                                                   : (s.battery.level == 2 ? c_amber : c_red)));
+            draw_text(12, 102, bat_label.c_str(), 1, bat_color);
+
+            // 5-segment graphical battery bar.
+            draw_box(12, 116, 116, 18, c_bg, s.battery.charging ? c_cyan : c_border);
+            fill_rect(128, 121, 4, 8, s.battery.charging ? c_cyan : c_border);
+            if (s.battery.available) {
+                for (int seg = 0; seg < 5; ++seg) {
+                    if (seg < static_cast<int>(s.battery.level)) {
+                        fill_rect(16 + seg * 22, 120, 18, 10, bat_color);
+                    } else {
+                        fill_rect(16 + seg * 22, 120, 18, 10, c_hdr);
+                    }
+                }
+            } else {
+                draw_text(44, 121, "NO PTMU", 1, c_dim);
+            }
+
+            const std::string auto_lbl = pocketxp::core::format_autosave_label(s.autosave_minutes);
+            char auto_line[40];
+            std::snprintf(auto_line, sizeof(auto_line), "AUTOSAVE: %s", auto_lbl.c_str());
+            draw_text(152, 102, auto_line, 1, s.autosave_minutes > 0 ? c_green : c_dim);
+            draw_text(152, 118, s.audio_ready ? "AUDIO: NDSP OK" : "AUDIO: NO DSPFIRM", 1,
+                      s.audio_ready ? c_cyan : c_amber);
+            char slug_short[32];
+            std::snprintf(slug_short, sizeof(slug_short), "ID: %.20s", s.game_slug.c_str());
+            draw_text(152, 130, slug_short, 1, c_dim);
+
+            // Row 1: Companion quick controls.
+            char auto_btn[20];
+            std::snprintf(auto_btn, sizeof(auto_btn), "AUTO:%s", auto_lbl.c_str());
+            draw_button(layout::kWatchBtnAutosave, auto_btn,
+                        s.autosave_minutes > 0 ? c_green_bg : c_btn_bg,
+                        s.autosave_minutes > 0 ? c_green : c_btn_border,
+                        c_white);
+            draw_button(layout::kWatchBtnSaveNow, "SAVE NOW", c_btn_bg, c_cyan, c_white);
+            draw_button(layout::kWatchBtnMenuX, "MENU (X)", c_btn_bg, c_btn_border, c_white);
+            draw_button(layout::kWatchBtnQuickF5, "QUICK F5", c_btn_bg, c_btn_border, c_white);
+
+            // Row 2: Display & system deck.
+            draw_button(layout::kWatchBtnScale, s.stretch_top ? "FULL" : "FIT",
+                        c_btn_bg, c_btn_border, c_white);
+            draw_button(layout::kWatchBtnTurbo, s.turbo_mode ? "2X" : "1X",
+                        s.turbo_mode ? c_amber : c_btn_bg,
+                        s.turbo_mode ? c_cyan : c_btn_border,
+                        s.turbo_mode ? c_bg : c_white);
+            draw_button(layout::kWatchBtnFilter, s.smooth_scaling ? "SMOOTH" : "SHARP",
+                        c_btn_bg, c_btn_border, c_white);
+            draw_button(layout::kWatchBtnSys, "SYS", c_cyan_bg, c_cyan, c_white);
+            draw_button(layout::kWatchBtnHide, s.custom_bottom_attached ? "APP" : "HIDE",
+                        c_btn_bg, c_btn_border, c_cyan);
+            draw_button(layout::kWatchBtnExit, "EXIT", c_red_bg, c_red, c_white);
+            return;
+        }
+
+        // System telemetry tab.
         char slug_line[56];
-        std::string slug_disp = s.game_slug.substr(0, 32);
+        std::string slug_disp = s.game_slug.substr(0, s.autosave_badge ? 22 : 32);
         std::snprintf(slug_line, sizeof(slug_line), "GAME: %s", slug_disp.c_str());
         draw_text(8, 29, slug_line, 1, c_cyan);
+        if (s.autosave_badge) {
+            draw_box(240, 26, 74, 13, c_green_bg, c_green);
+            draw_text(250, 29, "AUTOSAVED", 1, c_green);
+        } else if (s.custom_bottom_attached) {
+            draw_text(250, 29, "SEL:APP", 1, c_amber);
+        }
 
         // Card 1: Frame timing.
         draw_box(6, 42, 150, 44, c_card, c_border);
@@ -633,17 +758,18 @@ public:
         draw_text(12, 168, frm_line, 1, c_dim);
 
         // Bottom control deck buttons.
-        draw_button(kBtnScale, s.stretch_top ? "FULL" : "FIT", c_btn_bg, c_btn_border, c_white);
-        draw_button(kBtnFilter, s.smooth_scaling ? "SMOOTH" : "SHARP", c_btn_bg, c_btn_border, c_white);
-        draw_button(kBtnTurbo, s.turbo_mode ? "2X" : "1X",
+        draw_button(layout::kSysBtnScale, s.stretch_top ? "FULL" : "FIT", c_btn_bg, c_btn_border, c_white);
+        draw_button(layout::kSysBtnFilter, s.smooth_scaling ? "SMOOTH" : "SHARP", c_btn_bg, c_btn_border, c_white);
+        draw_button(layout::kSysBtnTurbo, s.turbo_mode ? "2X" : "1X",
                     s.turbo_mode ? c_amber : c_btn_bg,
                     s.turbo_mode ? c_cyan : c_btn_border,
                     s.turbo_mode ? c_bg : c_white);
-        draw_button(kBtnTouch,
+        draw_button(layout::kSysBtnTouch,
                     s.touch_mode == pocketxp::pal::TouchMouseMode::Absolute ? "T:ABS" : "T:REL",
                     c_btn_bg, c_btn_border, c_white);
-        draw_button(kBtnHide, "HIDE", c_btn_bg, c_btn_border, c_cyan);
-        draw_button(kBtnExit, "EXIT", c_red_bg, c_red, c_white);
+        draw_button(layout::kSysBtnHide, s.custom_bottom_attached ? "APP" : "HIDE",
+                    c_btn_bg, c_btn_border, c_cyan);
+        draw_button(layout::kSysBtnExit, "EXIT", c_red_bg, c_red, c_white);
     }
 
 private:
@@ -694,7 +820,7 @@ private:
         }
     }
 
-    void draw_button(const HudButtonRect& r,
+    void draw_button(const pocketxp::core::HudRect& r,
                      const char* label,
                      std::uint32_t bg,
                      std::uint32_t border,
@@ -959,11 +1085,15 @@ int main(int argc, char* argv[]) {
     bool hud_expanded = (autorun.enabled && autorun.has_hud_expanded)
                             ? autorun.hud_expanded
                             : user_cfg.hud_expanded;
+    pocketxp::core::HudTab hud_tab = pocketxp::core::HudTab::System;
     bool hud_dirty = true;
     bool user_exit_requested = false;
     u32 prev_held = 0;
+    const u64 session_start_ms = osGetTime();
+    PtmuGuard ptmu_guard;
+    pocketxp::core::BatteryStatus cached_battery = ptmu_guard.poll();
     pocketxp::core::FrameTimingSmoother frame_smoother;
-    frame_smoother.reset_clock(osGetTime());
+    frame_smoother.reset_clock(session_start_ms);
     BottomHudRenderer hud_renderer;
 
     gfx.set_stretch_top_screen((autorun.enabled && autorun.has_stretch)
@@ -994,6 +1124,27 @@ int main(int argc, char* argv[]) {
                                          ? autorun.autosave_minutes
                                          : user_cfg.autosave_minutes;
     bool prev_autosave_badge = false;
+    bool prev_bottom_active = false;
+
+    auto update_touch_block = [&]() {
+        namespace layout = pocketxp::core::hud_layout;
+        if (engine_ptr && engine_ptr->bottom_screen_active()) {
+            // Custom BottomScreen canvas owns all 320x240 touches via raw_touch().
+            input.set_touch_blocked_rect(true, 0, 0, layout::kScreenW, layout::kScreenH);
+            return;
+        }
+        if (!hud_expanded) {
+            input.set_touch_blocked_rect(false, 0, 0, 0, 0);
+            return;
+        }
+        if (hud_tab == pocketxp::core::HudTab::Watch) {
+            input.set_touch_blocked_rect(true, 0, 0, layout::kScreenW, layout::kScreenH);
+        } else {
+            input.set_touch_blocked_rect(true, 0, layout::kSysDeckMinY,
+                                         layout::kScreenW,
+                                         layout::kScreenH - layout::kSysDeckMinY);
+        }
+    };
 
     auto persist_user_config = [&]() {
         if (autorun.enabled) {
@@ -1034,6 +1185,7 @@ int main(int argc, char* argv[]) {
             snap.virtual_h = engine_ptr->graphics_context().height();
             snap.autosave_badge = engine_ptr->autosave_badge_active();
             snap.autosave_minutes = engine_ptr->autosave_interval_minutes();
+            snap.custom_bottom_attached = engine_ptr->has_custom_bottom_screen();
         } else {
             snap.autosave_minutes = autosave_minutes;
         }
@@ -1055,6 +1207,21 @@ int main(int argc, char* argv[]) {
         snap.turbo_mode = turbo_mode;
         snap.touch_mode = input.touch_mouse_mode();
         snap.expanded = hud_expanded;
+        snap.active_tab = hud_tab;
+        snap.battery = cached_battery;
+
+        const u64 elapsed_ms = osGetTime() >= session_start_ms
+                                   ? (osGetTime() - session_start_ms)
+                                   : 0ULL;
+        snap.session_time = pocketxp::core::format_session_duration(elapsed_ms);
+        const std::time_t now_t = std::time(nullptr);
+        if (const std::tm* lt = std::localtime(&now_t)) {
+            snap.clock_time = pocketxp::core::format_clock_time(
+                lt->tm_hour, lt->tm_min, lt->tm_sec);
+            snap.clock_date = pocketxp::core::format_clock_date(
+                lt->tm_year + 1900, lt->tm_mon + 1, lt->tm_mday);
+        }
+
         hud_renderer.render(snap);
         gfx.set_bottom_hud_rgba(hud_renderer.data(),
                                 BottomHudRenderer::kW,
@@ -1115,6 +1282,7 @@ int main(int argc, char* argv[]) {
         logger.log_line(msg);
     };
     opts.on_frame = [&](std::uint64_t frame_idx) {
+        namespace layout = pocketxp::core::hud_layout;
         const u64 now_ms = osGetTime();
         if (frame_idx > 0) {
             frame_smoother.record_tick_ms(now_ms);
@@ -1128,6 +1296,10 @@ int main(int argc, char* argv[]) {
                 engine_ptr->options().max_frames = std::max<std::uint64_t>(1, frame_idx);
             }
             return;
+        }
+
+        if ((frame_idx % 60ULL) == 0ULL) {
+            cached_battery = ptmu_guard.poll();
         }
 
         hidScanInput();
@@ -1152,58 +1324,160 @@ int main(int argc, char* argv[]) {
             persist_user_config();
             hud_dirty = true;
         } else if (!(held & (KEY_L | KEY_R)) && (down & KEY_SELECT)) {
-            hud_expanded = !hud_expanded;
-            input.set_touch_blocked_rect(hud_expanded, 0, kHudDeckMinY, 320, 240 - kHudDeckMinY);
-            logger.logf("hotkey SELECT -> hud=%s", hud_expanded ? "expanded" : "collapsed");
-            persist_user_config();
-            hud_dirty = true;
+            // SELECT ALWAYS grants access to PocketXP's built-in system HUD even
+            // when a game/plugin has attached a custom PocketXP::BottomScreen canvas.
+            if (engine_ptr && engine_ptr->has_custom_bottom_screen()) {
+                const bool show_sys_hud = !engine_ptr->bottom_screen_system_hud_override();
+                engine_ptr->set_bottom_screen_system_hud_override(show_sys_hud);
+                if (show_sys_hud) {
+                    hud_expanded = true;
+                    hud_dirty = true;
+                }
+                update_touch_block();
+                logger.logf("hotkey SELECT -> bottom_screen=%s",
+                            show_sys_hud ? "system_hud" : "custom_app");
+            } else {
+                hud_expanded = !hud_expanded;
+                update_touch_block();
+                logger.logf("hotkey SELECT -> hud=%s", hud_expanded ? "expanded" : "collapsed");
+                persist_user_config();
+                hud_dirty = true;
+            }
         }
         if ((held & KEY_L) && (held & KEY_R) && (down & KEY_Y)) {
             apply_turbo_mode(!turbo_mode);
         }
 
-        // Bottom-screen control deck touch hit-testing.
-        if (hud_expanded && (down & KEY_TOUCH)) {
+        const bool cur_bottom_active =
+            (engine_ptr && engine_ptr->is_initialized() && engine_ptr->bottom_screen_active());
+        if (cur_bottom_active != prev_bottom_active) {
+            prev_bottom_active = cur_bottom_active;
+            update_touch_block();
+            if (!cur_bottom_active) {
+                hud_dirty = true;
+            }
+        }
+
+        // System / Watch HUD touch hit-testing (skipped while custom BottomScreen owns bottom LCD).
+        if (!cur_bottom_active && hud_expanded && (down & KEY_TOUCH)) {
             touchPosition tp{};
             hidTouchRead(&tp);
             const int tx = static_cast<int>(tp.px);
             const int ty = static_cast<int>(tp.py);
-            if (kBtnScale.contains(tx, ty)) {
-                gfx.set_stretch_top_screen(!gfx.stretch_top_screen());
-                logger.logf("hud_btn -> scaling=%s", gfx.stretch_top_screen() ? "Full" : "Aspect-Fit");
-                persist_user_config();
-                hud_dirty = true;
-            } else if (kBtnFilter.contains(tx, ty)) {
-                gfx.set_smooth_scaling(!gfx.smooth_scaling());
-                logger.logf("hud_btn -> filter=%s", gfx.smooth_scaling() ? "Smooth" : "Sharp");
-                persist_user_config();
-                hud_dirty = true;
-            } else if (kBtnTurbo.contains(tx, ty)) {
-                apply_turbo_mode(!turbo_mode);
-            } else if (kBtnTouch.contains(tx, ty)) {
-                const auto next_mode =
-                    (input.touch_mouse_mode() == pocketxp::pal::TouchMouseMode::Absolute)
-                        ? pocketxp::pal::TouchMouseMode::Relative
-                        : pocketxp::pal::TouchMouseMode::Absolute;
-                input.set_touch_mouse_mode(next_mode);
-                logger.logf("hud_btn -> touch=%s",
-                            next_mode == pocketxp::pal::TouchMouseMode::Absolute ? "Absolute" : "Relative");
-                persist_user_config();
-                hud_dirty = true;
-            } else if (kBtnHide.contains(tx, ty)) {
-                hud_expanded = false;
-                input.set_touch_blocked_rect(false, 0, 0, 0, 0);
-                logger.logf("hud_btn -> hud=collapsed");
-                persist_user_config();
-                hud_dirty = true;
-            } else if (kBtnExit.contains(tx, ty)) {
-                logger.logf("hud_btn -> EXIT requested at frame %llu",
-                            static_cast<unsigned long long>(frame_idx));
-                user_exit_requested = true;
-                if (engine_ptr) {
-                    engine_ptr->options().max_frames = std::max<std::uint64_t>(1, frame_idx);
+
+            // Header tab switches work from either tab.
+            if (layout::kTabSys.contains(tx, ty)) {
+                if (hud_tab != pocketxp::core::HudTab::System) {
+                    hud_tab = pocketxp::core::HudTab::System;
+                    update_touch_block();
+                    hud_dirty = true;
                 }
-                return;
+            } else if (layout::kTabWatch.contains(tx, ty)) {
+                if (hud_tab != pocketxp::core::HudTab::Watch) {
+                    hud_tab = pocketxp::core::HudTab::Watch;
+                    cached_battery = ptmu_guard.poll();
+                    update_touch_block();
+                    hud_dirty = true;
+                }
+            } else if (hud_tab == pocketxp::core::HudTab::Watch) {
+                if (layout::kWatchBtnAutosave.contains(tx, ty)) {
+                    autosave_minutes = pocketxp::config::next_autosave_minutes(autosave_minutes);
+                    if (engine_ptr && engine_ptr->is_initialized()) {
+                        engine_ptr->set_autosave_interval_minutes(autosave_minutes);
+                    }
+                    logger.logf("watch_btn -> autosave=%um",
+                                static_cast<unsigned int>(autosave_minutes));
+                    persist_user_config();
+                    hud_dirty = true;
+                } else if (layout::kWatchBtnSaveNow.contains(tx, ty)) {
+                    const bool saved = (engine_ptr && engine_ptr->is_initialized())
+                                           ? engine_ptr->trigger_autosave_now(false)
+                                           : false;
+                    logger.logf("watch_btn -> save_now ok=%d", saved ? 1 : 0);
+                    hud_dirty = true;
+                } else if (layout::kWatchBtnMenuX.contains(tx, ty)) {
+                    input.inject_button_pulse(pocketxp::pal::Button::X);
+                    logger.logf("watch_btn -> pulse Menu(X)");
+                } else if (layout::kWatchBtnQuickF5.contains(tx, ty)) {
+                    input.inject_button_pulse(pocketxp::pal::Button::F5);
+                    logger.logf("watch_btn -> pulse Quick(F5)");
+                } else if (layout::kWatchBtnScale.contains(tx, ty)) {
+                    gfx.set_stretch_top_screen(!gfx.stretch_top_screen());
+                    persist_user_config();
+                    hud_dirty = true;
+                } else if (layout::kWatchBtnTurbo.contains(tx, ty)) {
+                    apply_turbo_mode(!turbo_mode);
+                } else if (layout::kWatchBtnFilter.contains(tx, ty)) {
+                    gfx.set_smooth_scaling(!gfx.smooth_scaling());
+                    persist_user_config();
+                    hud_dirty = true;
+                } else if (layout::kWatchBtnSys.contains(tx, ty)) {
+                    hud_tab = pocketxp::core::HudTab::System;
+                    update_touch_block();
+                    hud_dirty = true;
+                } else if (layout::kWatchBtnHide.contains(tx, ty)) {
+                    if (engine_ptr && engine_ptr->has_custom_bottom_screen()) {
+                        engine_ptr->set_bottom_screen_system_hud_override(false);
+                        prev_bottom_active = engine_ptr->bottom_screen_active();
+                    } else {
+                        hud_expanded = false;
+                        persist_user_config();
+                        hud_dirty = true;
+                    }
+                    update_touch_block();
+                } else if (layout::kWatchBtnExit.contains(tx, ty)) {
+                    logger.logf("watch_btn -> EXIT requested at frame %llu",
+                                static_cast<unsigned long long>(frame_idx));
+                    user_exit_requested = true;
+                    if (engine_ptr) {
+                        engine_ptr->options().max_frames = std::max<std::uint64_t>(1, frame_idx);
+                    }
+                    return;
+                }
+            } else {
+                // System tab bottom 6-button deck.
+                if (layout::kSysBtnScale.contains(tx, ty)) {
+                    gfx.set_stretch_top_screen(!gfx.stretch_top_screen());
+                    logger.logf("hud_btn -> scaling=%s", gfx.stretch_top_screen() ? "Full" : "Aspect-Fit");
+                    persist_user_config();
+                    hud_dirty = true;
+                } else if (layout::kSysBtnFilter.contains(tx, ty)) {
+                    gfx.set_smooth_scaling(!gfx.smooth_scaling());
+                    logger.logf("hud_btn -> filter=%s", gfx.smooth_scaling() ? "Smooth" : "Sharp");
+                    persist_user_config();
+                    hud_dirty = true;
+                } else if (layout::kSysBtnTurbo.contains(tx, ty)) {
+                    apply_turbo_mode(!turbo_mode);
+                } else if (layout::kSysBtnTouch.contains(tx, ty)) {
+                    const auto next_mode =
+                        (input.touch_mouse_mode() == pocketxp::pal::TouchMouseMode::Absolute)
+                            ? pocketxp::pal::TouchMouseMode::Relative
+                            : pocketxp::pal::TouchMouseMode::Absolute;
+                    input.set_touch_mouse_mode(next_mode);
+                    logger.logf("hud_btn -> touch=%s",
+                                next_mode == pocketxp::pal::TouchMouseMode::Absolute ? "Absolute" : "Relative");
+                    persist_user_config();
+                    hud_dirty = true;
+                } else if (layout::kSysBtnHide.contains(tx, ty)) {
+                    if (engine_ptr && engine_ptr->has_custom_bottom_screen()) {
+                        engine_ptr->set_bottom_screen_system_hud_override(false);
+                        prev_bottom_active = engine_ptr->bottom_screen_active();
+                    } else {
+                        hud_expanded = false;
+                        persist_user_config();
+                        hud_dirty = true;
+                    }
+                    update_touch_block();
+                    logger.logf("hud_btn -> hud=%s", hud_expanded ? "app" : "collapsed");
+                } else if (layout::kSysBtnExit.contains(tx, ty)) {
+                    logger.logf("hud_btn -> EXIT requested at frame %llu",
+                                static_cast<unsigned long long>(frame_idx));
+                    user_exit_requested = true;
+                    if (engine_ptr) {
+                        engine_ptr->options().max_frames = std::max<std::uint64_t>(1, frame_idx);
+                    }
+                    return;
+                }
             }
         }
 
@@ -1214,7 +1488,8 @@ int main(int argc, char* argv[]) {
             hud_dirty = true;
         }
 
-        if (hud_dirty || frame_idx == 0 || (frame_idx % 15ULL) == 0ULL) {
+        if (!cur_bottom_active &&
+            (hud_dirty || frame_idx == 0 || (frame_idx % 15ULL) == 0ULL)) {
             push_hud(frame_idx);
         }
         if (frame_idx == 1 || frame_idx == 10 || frame_idx == 30 ||
@@ -1255,7 +1530,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    input.set_touch_blocked_rect(hud_expanded, 0, kHudDeckMinY, 320, 240 - kHudDeckMinY);
+    update_touch_block();
     if (turbo_mode) {
         engine.graphics_context().set_turbo_mode(true);
         logger.logf("[hud] turbo=1");

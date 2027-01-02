@@ -45,6 +45,15 @@ struct PointerState {
     bool in_window = false;
 };
 
+// Raw bottom-screen hardware touch coordinates (320x240 on 3DS) prior to mouse scaling.
+struct RawTouchState {
+    bool pressed = false;
+    bool triggered = false;
+    bool released = false;
+    std::int32_t x = 0;
+    std::int32_t y = 0;
+};
+
 class IInputBackend {
 public:
     virtual ~IInputBackend() = default;
@@ -70,6 +79,8 @@ public:
 
     // Unified pointer / bottom-screen touch-mouse interface.
     virtual PointerState pointer() const = 0;
+    virtual RawTouchState raw_touch() const { return {}; }
+    virtual void inject_button_pulse(Button button) { (void)button; }
     virtual void set_touch_mouse_mode(TouchMouseMode mode) = 0;
     virtual TouchMouseMode touch_mouse_mode() const = 0;
     virtual void set_virtual_resolution(std::uint32_t width, std::uint32_t height) = 0;

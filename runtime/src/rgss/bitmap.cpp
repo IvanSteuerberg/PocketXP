@@ -946,6 +946,7 @@ void Bitmap::mark_dirty(const Rect& region) {
     if (disposed_ || region.is_empty()) return;
     const Rect clipped = clip_rect(region, width_, height_);
     if (clipped.is_empty()) return;
+    ++revision_;
 
     for (auto& page : pages_) {
         const std::int32_t px0 = static_cast<std::int32_t>(page.src_x);

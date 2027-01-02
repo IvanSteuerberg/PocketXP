@@ -1498,6 +1498,114 @@ module PocketXP
 end
 )PXP_AUTOSAVE";
 
+VALUE pxp_bottom_available_p(VALUE) {
+    return detail::require_engine()->supports_bottom_screen() ? Qtrue : Qfalse;
+}
+
+VALUE pxp_bottom_width(VALUE) {
+    return INT2NUM(EngineRuntime::kBottomScreenWidth);
+}
+
+VALUE pxp_bottom_height(VALUE) {
+    return INT2NUM(EngineRuntime::kBottomScreenHeight);
+}
+
+VALUE pxp_bottom_bitmap_get(VALUE self) {
+    VALUE bmp = rb_ivar_get(self, rb_intern("@bitmap"));
+    return NIL_P(bmp) ? Qnil : bmp;
+}
+
+VALUE pxp_bottom_bitmap_set(VALUE self, VALUE val) {
+    EngineRuntime* eng = detail::require_engine();
+    if (NIL_P(val)) {
+        rb_ivar_set(self, rb_intern("@bitmap"), Qnil);
+        eng->set_has_custom_bottom_screen(false);
+        return Qnil;
+    }
+    // Validates TypeError on non-Bitmap and RGSSError on disposed Bitmap.
+    (void)detail::check_bitmap_not_disposed(val);
+    rb_ivar_set(self, rb_intern("@bitmap"), val);
+    eng->set_has_custom_bottom_screen(true);
+    return val;
+}
+
+bool bottom_screen_is_effectively_active(VALUE mBottom, EngineRuntime* eng) {
+    if (!eng || !eng->bottom_screen_active()) {
+        return false;
+    }
+    VALUE bmp = rb_ivar_get(mBottom, rb_intern("@bitmap"));
+    if (NIL_P(bmp) || !rb_obj_is_kind_of(bmp, detail::classes().cBitmap)) {
+        eng->set_has_custom_bottom_screen(false);
+        return false;
+    }
+    detail::BitmapWrap* wrap = detail::get_bitmap_wrap(bmp);
+    if (!wrap || !wrap->bmp || wrap->bmp->disposed()) {
+        eng->set_has_custom_bottom_screen(false);
+        return false;
+    }
+    return true;
+}
+
+VALUE pxp_bottom_active_p(VALUE self) {
+    EngineRuntime* eng = detail::require_engine();
+    return bottom_screen_is_effectively_active(self, eng) ? Qtrue : Qfalse;
+}
+
+VALUE pxp_bottom_system_hud_active_p(VALUE self) {
+    EngineRuntime* eng = detail::require_engine();
+    return bottom_screen_is_effectively_active(self, eng) ? Qfalse : Qtrue;
+}
+
+VALUE pxp_bottom_touch_x(VALUE self) {
+    EngineRuntime* eng = detail::require_engine();
+    if (!bottom_screen_is_effectively_active(self, eng)) {
+        return INT2NUM(0);
+    }
+    return INT2NUM(eng->input_backend().raw_touch().x);
+}
+
+VALUE pxp_bottom_touch_y(VALUE self) {
+    EngineRuntime* eng = detail::require_engine();
+    if (!bottom_screen_is_effectively_active(self, eng)) {
+        return INT2NUM(0);
+    }
+    return INT2NUM(eng->input_backend().raw_touch().y);
+}
+
+VALUE pxp_bottom_touch_pressed_p(VALUE self) {
+    EngineRuntime* eng = detail::require_engine();
+    if (!bottom_screen_is_effectively_active(self, eng)) {
+        return Qfalse;
+    }
+    return eng->input_backend().raw_touch().pressed ? Qtrue : Qfalse;
+}
+
+VALUE pxp_bottom_touch_triggered_p(VALUE self) {
+    EngineRuntime* eng = detail::require_engine();
+    if (!bottom_screen_is_effectively_active(self, eng)) {
+        return Qfalse;
+    }
+    return eng->input_backend().raw_touch().triggered ? Qtrue : Qfalse;
+}
+
+VALUE pxp_bottom_touch_released_p(VALUE self) {
+    EngineRuntime* eng = detail::require_engine();
+    if (!bottom_screen_is_effectively_active(self, eng)) {
+        return Qfalse;
+    }
+    return eng->input_backend().raw_touch().released ? Qtrue : Qfalse;
+}
+
+VALUE pxp_bottom_create_bitmap(VALUE self) {
+    VALUE args[2] = {
+        INT2NUM(EngineRuntime::kBottomScreenWidth),
+        INT2NUM(EngineRuntime::kBottomScreenHeight),
+    };
+    VALUE bmp = rb_class_new_instance(2, args, detail::classes().cBitmap);
+    pxp_bottom_bitmap_set(self, bmp);
+    return bmp;
+}
+
 const char* kVfsRubyShim = R"PXP_SHIM(
 unless defined?(PocketXP::VfsShimInstalled)
   PocketXP::VfsShimInstalled = true
@@ -2029,6 +2137,11 @@ bool EngineRuntime::init(CRubyVm& vm, std::string* out_error) {
     last_autosave_epoch_s_ = 0;
     autosave_badge_until_ms_ = 0;
     autosave_in_progress_ = false;
+    has_custom_bottom_screen_ = false;
+    bottom_screen_system_hud_override_ = false;
+    bottom_screen_dirty_ = false;
+    bottom_screen_last_bmp_ = nullptr;
+    bottom_screen_last_rev_ = 0;
     plugins_loaded_ = false;
     loaded_plugins_.clear();
     plugin_errors_.clear();
@@ -2038,6 +2151,7 @@ bool EngineRuntime::init(CRubyVm& vm, std::string* out_error) {
         if (!NIL_P(mPxp)) {
             pxp_define_module_function(mPxp, "loaded_plugins", pxp_loaded_plugins_rb, 0);
             pxp_define_module_function(mPxp, "plugin_errors", pxp_plugin_errors_rb, 0);
+
             VALUE mAuto = rb_define_module_under(mPxp, "Autosave");
             pxp_define_module_function(mAuto, "__pxp_interval_minutes", pxp_autosave_interval_minutes, 0);
             pxp_define_module_function(mAuto, "__pxp_set_interval_minutes", pxp_autosave_set_interval_minutes, 1);
@@ -2047,6 +2161,22 @@ bool EngineRuntime::init(CRubyVm& vm, std::string* out_error) {
             pxp_define_module_function(mAuto, "__pxp_notify_saved", pxp_autosave_notify_saved, 0);
             pxp_define_module_function(mAuto, "__pxp_badge_active?", pxp_autosave_badge_active_p, 0);
             pxp_define_module_function(mAuto, "__pxp_graphics_busy?", pxp_autosave_graphics_busy_p, 0);
+
+            VALUE mBottom = rb_define_module_under(mPxp, "BottomScreen");
+            rb_ivar_set(mBottom, rb_intern("@bitmap"), Qnil);
+            pxp_define_singleton_method(mBottom, "available?", pxp_bottom_available_p, 0);
+            pxp_define_singleton_method(mBottom, "width", pxp_bottom_width, 0);
+            pxp_define_singleton_method(mBottom, "height", pxp_bottom_height, 0);
+            pxp_define_singleton_method(mBottom, "bitmap", pxp_bottom_bitmap_get, 0);
+            pxp_define_singleton_method(mBottom, "bitmap=", pxp_bottom_bitmap_set, 1);
+            pxp_define_singleton_method(mBottom, "create_bitmap", pxp_bottom_create_bitmap, 0);
+            pxp_define_singleton_method(mBottom, "active?", pxp_bottom_active_p, 0);
+            pxp_define_singleton_method(mBottom, "system_hud_active?", pxp_bottom_system_hud_active_p, 0);
+            pxp_define_singleton_method(mBottom, "touch_x", pxp_bottom_touch_x, 0);
+            pxp_define_singleton_method(mBottom, "touch_y", pxp_bottom_touch_y, 0);
+            pxp_define_singleton_method(mBottom, "touch_pressed?", pxp_bottom_touch_pressed_p, 0);
+            pxp_define_singleton_method(mBottom, "touch_triggered?", pxp_bottom_touch_triggered_p, 0);
+            pxp_define_singleton_method(mBottom, "touch_released?", pxp_bottom_touch_released_p, 0);
         }
         const auto ares = vm_->eval(kAutosaveRubyModule, "(pocketxp_autosave)", 1);
         if (!ares.ok) {
@@ -2094,6 +2224,12 @@ void EngineRuntime::shutdown() {
     pxp_mounts_.clear();
     rgssad_mounts_.clear();
     autosave_in_progress_ = false;
+    has_custom_bottom_screen_ = false;
+    bottom_screen_system_hud_override_ = false;
+    bottom_screen_dirty_ = false;
+    bottom_screen_last_bmp_ = nullptr;
+    bottom_screen_last_rev_ = 0;
+    bottom_screen_scratch_rgba_.clear();
     plugins_loaded_ = false;
     initialized_ = false;
 }
@@ -2905,6 +3041,108 @@ void EngineRuntime::load_dropin_plugins() {
     }
 }
 
+bool EngineRuntime::trigger_autosave_now(bool force) {
+    if (!vm_ || autosave_in_progress_) {
+        return false;
+    }
+    autosave_in_progress_ = true;
+    int state = 0;
+    VALUE arg = force ? Qtrue : Qfalse;
+    VALUE res = rb_protect(
+        [](VALUE force_arg) -> VALUE {
+            VALUE mPxp = detail::classes().mPocketXP;
+            if (!NIL_P(mPxp) && rb_const_defined(mPxp, rb_intern("Autosave"))) {
+                VALUE mAuto = rb_const_get(mPxp, rb_intern("Autosave"));
+                return rb_funcall(mAuto, rb_intern("trigger_now"), 1, force_arg);
+            }
+            return Qfalse;
+        },
+        arg, &state);
+    if (state != 0) {
+        rb_set_errinfo(Qnil);
+        res = Qfalse;
+    }
+    autosave_in_progress_ = false;
+    return RTEST(res);
+}
+
+void EngineRuntime::sync_custom_bottom_screen() {
+    if (!vm_ || !bottom_screen_active()) {
+        return;
+    }
+    VALUE mPxp = detail::classes().mPocketXP;
+    if (NIL_P(mPxp) || !rb_const_defined(mPxp, rb_intern("BottomScreen"))) {
+        set_has_custom_bottom_screen(false);
+        return;
+    }
+    VALUE mBottom = rb_const_get(mPxp, rb_intern("BottomScreen"));
+    VALUE bmp_val = rb_ivar_get(mBottom, rb_intern("@bitmap"));
+    if (NIL_P(bmp_val) || !rb_obj_is_kind_of(bmp_val, detail::classes().cBitmap)) {
+        set_has_custom_bottom_screen(false);
+        return;
+    }
+    detail::BitmapWrap* wrap = detail::get_bitmap_wrap(bmp_val);
+    if (!wrap || !wrap->bmp || wrap->bmp->disposed()) {
+        set_has_custom_bottom_screen(false);
+        return;
+    }
+    const rgss::Bitmap* bmp = wrap->bmp.get();
+    const std::uint64_t rev = bmp->revision();
+    if (!bottom_screen_dirty_ && bottom_screen_last_bmp_ == bmp &&
+        bottom_screen_last_rev_ == rev) {
+        return;
+    }
+
+    const std::uint32_t bw = static_cast<std::uint32_t>(std::max<std::int32_t>(0, bmp->width()));
+    const std::uint32_t bh = static_cast<std::uint32_t>(std::max<std::int32_t>(0, bmp->height()));
+    if (bw == 0 || bh == 0) {
+        return;
+    }
+
+    bool ok = false;
+    const std::uint8_t* direct_rgba = bmp->mutable_pixels();
+    if (direct_rgba && bw == kBottomScreenWidth && bh == kBottomScreenHeight) {
+        ok = graphics_.present_bottom_screen_rgba(
+            direct_rgba, kBottomScreenWidth, kBottomScreenHeight);
+    } else {
+        std::vector<std::uint8_t> decoded;
+        const std::uint8_t* src_rgba = direct_rgba;
+        if (!src_rgba) {
+            decoded = bmp->raw_data();
+            src_rgba = decoded.empty() ? nullptr : decoded.data();
+        }
+        if (src_rgba) {
+            const std::size_t dst_bytes =
+                static_cast<std::size_t>(kBottomScreenWidth) * kBottomScreenHeight * 4U;
+            bottom_screen_scratch_rgba_.resize(dst_bytes);
+            // Fill dark slate background in case source bitmap is smaller than 320x240.
+            for (std::size_t i = 0; i < dst_bytes; i += 4U) {
+                bottom_screen_scratch_rgba_[i + 0] = 0x0E;
+                bottom_screen_scratch_rgba_[i + 1] = 0x15;
+                bottom_screen_scratch_rgba_[i + 2] = 0x25;
+                bottom_screen_scratch_rgba_[i + 3] = 0xFF;
+            }
+            const std::uint32_t copy_w = std::min<std::uint32_t>(bw, kBottomScreenWidth);
+            const std::uint32_t copy_h = std::min<std::uint32_t>(bh, kBottomScreenHeight);
+            for (std::uint32_t y = 0; y < copy_h; ++y) {
+                std::memcpy(
+                    bottom_screen_scratch_rgba_.data() +
+                        static_cast<std::size_t>(y) * kBottomScreenWidth * 4U,
+                    src_rgba + static_cast<std::size_t>(y) * bw * 4U,
+                    static_cast<std::size_t>(copy_w) * 4U);
+            }
+            ok = graphics_.present_bottom_screen_rgba(
+                bottom_screen_scratch_rgba_.data(), kBottomScreenWidth, kBottomScreenHeight);
+        }
+    }
+
+    if (ok) {
+        bottom_screen_last_bmp_ = bmp;
+        bottom_screen_last_rev_ = rev;
+        bottom_screen_dirty_ = false;
+    }
+}
+
 bool EngineRuntime::advance_frame() {
     if (options_.max_frames > 0 && frame_index_ >= options_.max_frames) {
         max_frames_reached_ = true;
@@ -2915,6 +3153,7 @@ bool EngineRuntime::advance_frame() {
     }
     input_.update();
     detail::mark_input_auto_updated();
+    sync_custom_bottom_screen();
     gfx_ctx_->update();
     const double dt = gfx_ctx_->delta();
     audio_.update(dt > 0.0 ? dt : (1.0 / static_cast<double>(std::max<std::uint32_t>(1, gfx_ctx_->frame_rate()))));

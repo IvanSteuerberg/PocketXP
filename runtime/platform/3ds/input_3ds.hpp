@@ -59,6 +59,8 @@ public:
     std::uint64_t time_us(std::uint32_t key_code) const override;
 
     pal::PointerState pointer() const override;
+    pal::RawTouchState raw_touch() const override { return raw_touch_; }
+    void inject_button_pulse(pal::Button button) override;
     void set_touch_mouse_mode(pal::TouchMouseMode mode) override;
     pal::TouchMouseMode touch_mouse_mode() const override;
     void set_virtual_resolution(std::uint32_t width, std::uint32_t height) override;
@@ -92,6 +94,8 @@ public:
 private:
     input::InputCore core_{};
     Input3dsProfile profile_{};
+    pal::RawTouchState raw_touch_{};
+    std::uint32_t pulsed_buttons_mask_ = 0;
     bool touch_block_enabled_ = false;
     std::int32_t touch_block_x_ = 0;
     std::int32_t touch_block_y_ = 0;

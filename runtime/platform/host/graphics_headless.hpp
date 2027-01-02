@@ -55,6 +55,23 @@ public:
 
     void set_clear_color(std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t a = 255);
 
+    // Optional simulated 3DS dual-screen mode for deterministic host tests (disabled by default).
+    void set_bottom_screen_available(bool available) noexcept {
+        bottom_screen_available_ = available;
+    }
+    bool supports_bottom_screen() const noexcept override { return bottom_screen_available_; }
+    bool present_bottom_screen_rgba(const std::uint8_t* rgba,
+                                    std::uint32_t width,
+                                    std::uint32_t height) override;
+    const std::vector<std::uint8_t>& bottom_screen_rgba() const noexcept {
+        return bottom_screen_rgba_;
+    }
+    std::uint32_t bottom_screen_width() const noexcept { return bottom_screen_w_; }
+    std::uint32_t bottom_screen_height() const noexcept { return bottom_screen_h_; }
+    std::uint64_t bottom_screen_upload_count() const noexcept {
+        return bottom_screen_uploads_;
+    }
+
 private:
     struct TextureEntry {
         std::uint32_t width = 0;
@@ -78,6 +95,12 @@ private:
     std::vector<std::uint8_t> framebuffer_;
     std::vector<std::uint8_t> freeze_buffer_;
     bool has_freeze_ = false;
+
+    bool bottom_screen_available_ = false;
+    std::vector<std::uint8_t> bottom_screen_rgba_;
+    std::uint32_t bottom_screen_w_ = 0;
+    std::uint32_t bottom_screen_h_ = 0;
+    std::uint64_t bottom_screen_uploads_ = 0;
 
     pal::ViewportRect viewport_{};
     bool scissor_enabled_ = false;

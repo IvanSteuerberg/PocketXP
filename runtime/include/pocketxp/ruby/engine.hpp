@@ -231,6 +231,35 @@ public:
     std::int64_t last_autosave_epoch_s() const noexcept { return last_autosave_epoch_s_; }
     bool autosave_badge_active() const noexcept;
     void notify_autosave_completed() noexcept;
+    bool trigger_autosave_now(bool force = false);
+
+    // Native dual-screen (PocketXP::BottomScreen) state and SELECT system-HUD override.
+    static constexpr std::uint32_t kBottomScreenWidth = 320;
+    static constexpr std::uint32_t kBottomScreenHeight = 240;
+    bool supports_bottom_screen() const noexcept { return graphics_.supports_bottom_screen(); }
+    bool has_custom_bottom_screen() const noexcept { return has_custom_bottom_screen_; }
+    void set_has_custom_bottom_screen(bool present) noexcept {
+        has_custom_bottom_screen_ = present;
+        bottom_screen_dirty_ = true;
+        if (!present) {
+            bottom_screen_last_bmp_ = nullptr;
+            bottom_screen_last_rev_ = 0;
+        }
+    }
+    bool bottom_screen_system_hud_override() const noexcept {
+        return bottom_screen_system_hud_override_;
+    }
+    void set_bottom_screen_system_hud_override(bool override_active) noexcept {
+        bottom_screen_system_hud_override_ = override_active;
+        if (!override_active) {
+            bottom_screen_dirty_ = true;
+        }
+    }
+    bool bottom_screen_active() const noexcept {
+        return supports_bottom_screen() && has_custom_bottom_screen_ &&
+               !bottom_screen_system_hud_override_;
+    }
+    void mark_bottom_screen_dirty() noexcept { bottom_screen_dirty_ = true; }
 
     // Opt-in drop-in Ruby plugin loader (<plugins_dir>/*.rb and <plugins_dir>/<slug>/*.rb).
     void load_dropin_plugins();
@@ -243,6 +272,7 @@ private:
     void register_fonts_from_vfs();
     bool install_vfs_ruby_shim();
     void poll_periodic_autosave();
+    void sync_custom_bottom_screen();
     bool run_single_script(const std::string& name,
                            const std::string& source,
                            ScriptRunResult& result);
@@ -292,6 +322,12 @@ private:
     std::int64_t last_autosave_epoch_s_ = 0;
     std::uint64_t autosave_badge_until_ms_ = 0;
     bool autosave_in_progress_ = false;
+    bool has_custom_bottom_screen_ = false;
+    bool bottom_screen_system_hud_override_ = false;
+    bool bottom_screen_dirty_ = false;
+    const rgss::Bitmap* bottom_screen_last_bmp_ = nullptr;
+    std::uint64_t bottom_screen_last_rev_ = 0;
+    std::vector<std::uint8_t> bottom_screen_scratch_rgba_;
     bool plugins_loaded_ = false;
     std::vector<std::string> loaded_plugins_;
     std::vector<std::string> plugin_errors_;

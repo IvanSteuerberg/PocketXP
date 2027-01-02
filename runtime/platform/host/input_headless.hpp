@@ -36,6 +36,8 @@ public:
     std::uint64_t time_us(std::uint32_t key_code) const override;
 
     pal::PointerState pointer() const override;
+    pal::RawTouchState raw_touch() const override { return raw_touch_; }
+    void inject_button_pulse(pal::Button button) override;
     void set_touch_mouse_mode(pal::TouchMouseMode mode) override;
     pal::TouchMouseMode touch_mouse_mode() const override;
     void set_virtual_resolution(std::uint32_t width, std::uint32_t height) override;
@@ -82,11 +84,13 @@ private:
     std::uint64_t frame_step_us_ = 16667;  // ~60 Hz default step when clock not manually advanced
 
     std::uint32_t pending_buttons_mask_ = 0;
+    std::uint32_t pulsed_buttons_mask_ = 0;
     std::unordered_set<std::uint32_t> held_keys_;
     bool touching_ = false;
     std::int32_t touch_x_ = 0;
     std::int32_t touch_y_ = 0;
     bool touch_right_mod_ = false;
+    pal::RawTouchState raw_touch_{};
     std::int32_t pending_scroll_v_ = 0;
     bool time_advanced_manually_ = false;
     std::deque<PendingTextResponse> text_responses_;
