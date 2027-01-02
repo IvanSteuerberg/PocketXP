@@ -9,7 +9,7 @@
 #include <fstream>
 #include <sstream>
 
-#if defined(__unix__) || defined(__APPLE__) || defined(__3DS__)
+#if (defined(__unix__) || defined(__APPLE__)) && !defined(__3DS__)
 #include <unistd.h>
 #endif
 
@@ -505,7 +505,7 @@ bool stage_and_swap_3dsx(const std::string& target_3dsx_path,
     }
     const std::size_t written = std::fwrite(new_bytes, 1, new_size, fp);
     const bool flush_ok = (std::fflush(fp) == 0);
-#if defined(__unix__) || defined(__APPLE__) || defined(__3DS__)
+#if (defined(__unix__) || defined(__APPLE__)) && !defined(__3DS__)
     const int fd = fileno(fp);
     if (fd >= 0) {
         (void)::fsync(fd);
