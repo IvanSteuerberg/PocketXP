@@ -431,9 +431,11 @@ void Sprite::collect_draw_commands(GraphicsContext& ctx,
         emit_strip(src_rect_, 0.0f, 0.0f, opacity_);
     }
 
+    // Axis-aligned scissor clipping cannot mask rotated or sine-wave sprites without
+    // bleeding into corners; skip pattern overlay in those transform modes.
     if (!pattern_ || pattern_->disposed() || pattern_opacity_ == 0 || pattern_->width() <= 0 ||
-        pattern_->height() <= 0 || zoom_x_ == 0.0f || zoom_y_ == 0.0f ||
-        pattern_zoom_x_ <= 0.0f || pattern_zoom_y_ <= 0.0f) {
+        pattern_->height() <= 0 || zoom_x_ == 0.0f || zoom_y_ == 0.0f || angle_deg_ != 0.0f ||
+        (wave_amp_ != 0.0f && wave_length_ > 0.0f)) {
         return;
     }
 
@@ -447,25 +449,10 @@ void Sprite::collect_draw_commands(GraphicsContext& ctx,
     const float ly0 = -oy_ * zoom_y_;
     const float lx1 = (static_cast<float>(src_rect_.width) - ox_) * zoom_x_;
     const float ly1 = (static_cast<float>(src_rect_.height) - oy_) * zoom_y_;
-    float dst_left = anchor_x + std::min(lx0, lx1);
-    float dst_top = anchor_y + std::min(ly0, ly1);
-    float dst_right = anchor_x + std::max(lx0, lx1);
-    float dst_bottom = anchor_y + std::max(ly0, ly1);
-    if (angle_deg_ != 0.0f) {
-        const float rad = angle_deg_ * static_cast<float>(kPi / 180.0);
-        const float cos_a = std::cos(rad);
-        const float sin_a = std::sin(rad);
-        const auto rot_x = [&](float lx, float ly) { return anchor_x + lx * cos_a + ly * sin_a; };
-        const auto rot_y = [&](float lx, float ly) { return anchor_y - lx * sin_a + ly * cos_a; };
-        const float rx0 = rot_x(lx0, ly0), ry0 = rot_y(lx0, ly0);
-        const float rx1 = rot_x(lx1, ly0), ry1 = rot_y(lx1, ly0);
-        const float rx2 = rot_x(lx0, ly1), ry2 = rot_y(lx0, ly1);
-        const float rx3 = rot_x(lx1, ly1), ry3 = rot_y(lx1, ly1);
-        dst_left = std::min({rx0, rx1, rx2, rx3});
-        dst_top = std::min({ry0, ry1, ry2, ry3});
-        dst_right = std::max({rx0, rx1, rx2, rx3});
-        dst_bottom = std::max({ry0, ry1, ry2, ry3});
-    }
+    const float dst_left = anchor_x + std::min(lx0, lx1);
+    const float dst_top = anchor_y + std::min(ly0, ly1);
+    const float dst_right = anchor_x + std::max(lx0, lx1);
+    const float dst_bottom = anchor_y + std::max(ly0, ly1);
     const float dst_w = dst_right - dst_left;
     const float dst_h = dst_bottom - dst_top;
     if (dst_w <= 0.0f || dst_h <= 0.0f) {
@@ -483,11 +470,14 @@ void Sprite::collect_draw_commands(GraphicsContext& ctx,
     }
 
     const Rect pat_src = pattern_->rect();
+    std::vector<pal::SpriteDrawCmd> pat_cmds;
+    pat_cmds.reserve(4);
     auto push_pat_quad = [&](float dx, float dy, float zx, float zy) {
-        std::vector<pal::SpriteDrawCmd> cmds;
+        pat_cmds.clear();
         pattern_->emit_paged_quads(pat_src, dx, dy, 0.0f, 0.0f, zx, zy, 0.0f, false, pat_op,
-                                   pattern_blend_type_, vp_color, vp_tone, z_, ctx.backend(), cmds);
-        for (auto& cmd : cmds) {
+                                   pattern_blend_type_, vp_color, vp_tone, z_, ctx.backend(),
+                                   pat_cmds);
+        for (auto& cmd : pat_cmds) {
             RenderItem item;
             // Same (sort_z, sort_rank, order) emitted right after the sprite quads so
             // stable_sort keeps the pattern immediately above this sprite without
@@ -508,9 +498,12 @@ void Sprite::collect_draw_commands(GraphicsContext& ctx,
         return;
     }
 
+    if (pattern_zoom_x_ <= 0.0f || pattern_zoom_y_ <= 0.0f) {
+        return;
+    }
     const float tile_w = static_cast<float>(pattern_->width()) * pattern_zoom_x_;
     const float tile_h = static_cast<float>(pattern_->height()) * pattern_zoom_y_;
-    if (tile_w <= 0.5f || tile_h <= 0.5f) {
+    if (tile_w < 4.0f || tile_h < 4.0f) {
         return;
     }
 

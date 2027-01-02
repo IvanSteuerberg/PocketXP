@@ -488,7 +488,8 @@ VALUE sprite_pattern(VALUE self) { SpriteWrap* w = nullptr; check_sprite(self, &
 VALUE sprite_set_pattern(VALUE self, VALUE v) {
     SpriteWrap* w = nullptr;
     auto* s = check_sprite(self, &w);
-    s->set_pattern(get_optional_bitmap(v));
+    rgss::Bitmap* pat = NIL_P(v) ? nullptr : check_bitmap_not_disposed(v);
+    s->set_pattern(pat);
     w->pattern_val = v;
     return v;
 }
