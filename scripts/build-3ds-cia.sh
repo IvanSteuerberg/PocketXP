@@ -2,24 +2,35 @@
 # SPDX-License-Identifier: MIT
 # Packages PocketXP as an SDMC Home Menu .cia archive using makerom + bannertool.
 # Usage:
-#   scripts/build-3ds-cia.sh [--elf <path>] [--smdh <path>] [--banner <path>]
-#                            [--audio <path>] [--rsf <path>] [--out <path>]
-#                            [--check-only] [--help]
+#   scripts/build-3ds-cia.sh [--elf <path>] [--smdh <path>] [--icon <path>]
+#                            [--banner <path>] [--audio <path>] [--rsf <path>]
+#                            [--out <path>] [--no-auto-assets] [--check-only] [--help]
 
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEFAULT_BUILD_DIR="${REPO_ROOT}/build-3ds-full"
+ASSET_GEN="${REPO_ROOT}/packaging/3ds/generate_assets.py"
 
 ELF=""
 SMDH=""
+ICON=""
 BANNER=""
 AUDIO=""
 RSF="${REPO_ROOT}/packaging/3ds/pocketxp.rsf"
 OUT="${DEFAULT_BUILD_DIR}/pocketxp.cia"
 ELF_EXPLICIT=0
 SMDH_EXPLICIT=0
+AUTO_ASSETS=1
 CHECK_ONLY=0
+
+STAGING_DIR=""
+cleanup() {
+    if [[ -n "${STAGING_DIR}" && -d "${STAGING_DIR}" ]]; then
+        rm -rf "${STAGING_DIR}"
+    fi
+}
+trap cleanup EXIT
 
 usage() {
     cat <<'EOF'
@@ -29,19 +40,23 @@ Package a PocketXP 3DS ELF into an installable SDMC .cia archive.
 
 Options:
   --elf <path>      Input ELF (default: build-3ds-full/pocketxp.elf)
-  --smdh <path>     Input SMDH metadata/icon (default: build-3ds-full/pocketxp.smdh)
-  --banner <path>   Banner image for bannertool makebanner
-  --audio <path>    Banner audio (required together with --banner)
+  --smdh <path>     Input SMDH metadata/icon (default: build-3ds-full/pocketxp.smdh;
+                    auto-generated via bannertool makesmdh if absent)
+  --icon <path>     48x48 PNG icon (auto-generated when building SMDH)
+  --banner <path>   256x128 PNG banner image for bannertool makebanner
+  --audio <path>    Banner WAV/OGG audio (required together with --banner)
   --rsf <path>      makerom RSF profile (default: packaging/3ds/pocketxp.rsf)
   --out <path>      Output .cia path (default: build-3ds-full/pocketxp.cia)
-  --check-only      Validate the RSF profile and inputs without invoking tools
+  --no-auto-assets  Disable clean-room procedural icon/banner/audio generation
+  --check-only      Validate RSF profile, procedural asset generator, and inputs
   --help, -h        Show this help and exit
 
-Requires the open-source makerom and bannertool binaries on PATH when
-building. If they are missing, install them and add their directory to PATH,
-for example:
+When --banner/--audio are omitted (and --no-auto-assets is not set), clean-room
+procedural icon, banner, and chime audio are generated into a temporary staging
+directory via packaging/3ds/generate_assets.py.
 
-    export PATH="$HOME/tools/3ds:$PATH"
+Requires open-source makerom and bannertool binaries on PATH when building
+(preinstalled in docker/Dockerfile.3ds as /usr/local/bin/{makerom,bannertool}).
 EOF
 }
 
@@ -64,6 +79,11 @@ while [[ $# -gt 0 ]]; do
             SMDH_EXPLICIT=1
             shift 2
             ;;
+        --icon)
+            [[ $# -ge 2 ]] || die "--icon requires a path"
+            ICON="$2"
+            shift 2
+            ;;
         --banner)
             [[ $# -ge 2 ]] || die "--banner requires a path"
             BANNER="$2"
@@ -83,6 +103,10 @@ while [[ $# -gt 0 ]]; do
             [[ $# -ge 2 ]] || die "--out requires a path"
             OUT="$2"
             shift 2
+            ;;
+        --no-auto-assets)
+            AUTO_ASSETS=0
+            shift
             ;;
         --check-only)
             CHECK_ONLY=1
@@ -218,6 +242,9 @@ fi
 if [[ -z "${BANNER}" && -n "${AUDIO}" ]]; then
     die "--audio requires --banner"
 fi
+if [[ -n "${ICON}" && ! -s "${ICON}" ]]; then
+    die "missing or empty icon image: ${ICON}"
+fi
 if [[ -n "${BANNER}" && ! -s "${BANNER}" ]]; then
     die "missing or empty banner image: ${BANNER}"
 fi
@@ -240,13 +267,27 @@ if [[ -s "${SMDH}" ]]; then
 elif [[ "${SMDH_EXPLICIT}" == "1" ]]; then
     die "missing or empty SMDH: ${SMDH}"
 elif [[ "${CHECK_ONLY}" == "1" ]]; then
-    echo "    note: default SMDH not built yet: ${SMDH}"
-else
-    die "missing or empty SMDH: ${SMDH} (build it first with scripts/build-3ds-full.sh)"
+    echo "    note: default SMDH not built yet: ${SMDH} (auto-generated on build if needed)"
 fi
 
 MAKEROM="$(command -v makerom || true)"
 BANNERTOOL="$(command -v bannertool || true)"
+PYTHON3="$(command -v python3 || true)"
+
+if [[ "${AUTO_ASSETS}" == "1" ]]; then
+    [[ -f "${ASSET_GEN}" ]] || die "procedural asset generator missing: ${ASSET_GEN}"
+    [[ -n "${PYTHON3}" ]] || die "python3 is required for procedural 3DS asset generation"
+    STAGING_DIR="$(mktemp -d)"
+    echo "==> Generating & verifying clean-room procedural 3DS assets..."
+    "${PYTHON3}" "${ASSET_GEN}" --out-dir "${STAGING_DIR}" --check
+    if [[ -z "${ICON}" ]]; then
+        ICON="${STAGING_DIR}/icon.png"
+    fi
+    if [[ -z "${BANNER}" && -z "${AUDIO}" ]]; then
+        BANNER="${STAGING_DIR}/banner.png"
+        AUDIO="${STAGING_DIR}/banner.wav"
+    fi
+fi
 
 if [[ "${CHECK_ONLY}" == "1" ]]; then
     if [[ -n "${MAKEROM}" ]]; then
@@ -256,6 +297,23 @@ if [[ "${CHECK_ONLY}" == "1" ]]; then
     fi
     if [[ -n "${BANNERTOOL}" ]]; then
         echo "==> bannertool: ${BANNERTOOL}"
+        if [[ -n "${BANNER}" && -n "${AUDIO}" ]]; then
+            check_bnr="${STAGING_DIR}/check.bnr"
+            "${BANNERTOOL}" makebanner -i "${BANNER}" -a "${AUDIO}" -o "${check_bnr}"
+            [[ -s "${check_bnr}" ]] || die "bannertool makebanner check produced empty output"
+            echo "==> bannertool makebanner self-test passed ($(wc -c < "${check_bnr}" | tr -d '[:space:]') bytes)"
+        fi
+        if [[ -n "${ICON}" ]]; then
+            check_smdh="${STAGING_DIR}/check.smdh"
+            "${BANNERTOOL}" makesmdh \
+                -s "PocketXP" \
+                -l "PocketXP Open-Source RGSS1 Runtime" \
+                -p "PocketXP Contributors" \
+                -i "${ICON}" \
+                -o "${check_smdh}"
+            [[ -s "${check_smdh}" ]] || die "bannertool makesmdh check produced empty output"
+            echo "==> bannertool makesmdh self-test passed ($(wc -c < "${check_smdh}" | tr -d '[:space:]') bytes)"
+        fi
     else
         echo "    note: bannertool not found on PATH (not required for --check-only)"
     fi
@@ -268,14 +326,14 @@ if [[ -z "${MAKEROM}" || -z "${BANNERTOOL}" ]]; then
     {
         echo "ERROR: required 3DS packaging tool(s) not found on PATH:"
         if [[ -z "${MAKEROM}" ]]; then
-            echo "  - makerom"
+            echo "  - makerom (MIT: https://github.com/3DSGuy/Project_CTR)"
         fi
         if [[ -z "${BANNERTOOL}" ]]; then
-            echo "  - bannertool"
+            echo "  - bannertool (MIT: https://github.com/carstene1ns/3ds-bannertool)"
         fi
         echo ""
-        echo "Install the open-source makerom and bannertool binaries for your"
-        echo "host platform, make them executable, and add them to PATH, e.g.:"
+        echo "Either run inside the pocketxp-dev:latest container built from"
+        echo "docker/Dockerfile.3ds, or install makerom + bannertool onto PATH:"
         echo ""
         echo "    export PATH=\"\$HOME/tools/3ds:\$PATH\""
         echo ""
@@ -285,6 +343,20 @@ if [[ -z "${MAKEROM}" || -z "${BANNERTOOL}" ]]; then
 fi
 
 mkdir -p "$(dirname "${OUT}")"
+
+if [[ ! -s "${SMDH}" ]]; then
+    if [[ -z "${ICON}" ]]; then
+        die "missing SMDH (${SMDH}) and no icon available to generate one"
+    fi
+    SMDH="${OUT%.cia}.smdh"
+    echo "==> Generating SMDH icon: ${SMDH}"
+    "${BANNERTOOL}" makesmdh \
+        -s "PocketXP" \
+        -l "PocketXP Open-Source RGSS1 Runtime" \
+        -p "PocketXP Contributors" \
+        -i "${ICON}" \
+        -o "${SMDH}"
+fi
 
 BANNER_BIN=""
 if [[ -n "${BANNER}" && -n "${AUDIO}" ]]; then
@@ -313,6 +385,21 @@ if [[ ! -s "${OUT}" ]]; then
     die "makerom did not produce output: ${OUT}"
 fi
 
+# Verify standard CTR CIA archive header size (0x2020 little-endian at offset 0).
+if [[ -n "${PYTHON3}" ]]; then
+    "${PYTHON3}" - "${OUT}" <<'PY'
+import struct, sys
+path = sys.argv[1]
+with open(path, "rb") as f:
+    hdr = f.read(32)
+if len(hdr) < 32:
+    raise SystemExit(f"ERROR: CIA file too small ({len(hdr)} bytes): {path}")
+hdr_size, cia_type, cia_ver = struct.unpack_from("<IHH", hdr, 0)
+if hdr_size != 0x2020:
+    raise SystemExit(f"ERROR: unexpected CIA header size 0x{hdr_size:x} (expected 0x2020): {path}")
+PY
+fi
+
 size_bytes="$(wc -c < "${OUT}" | tr -d '[:space:]')"
 size_kib=$(( (size_bytes + 1023) / 1024 ))
-echo "==> Built ${OUT} (${size_bytes} bytes, ${size_kib} KiB)"
+echo "==> Built valid CIA: ${OUT} (${size_bytes} bytes, ${size_kib} KiB)"
