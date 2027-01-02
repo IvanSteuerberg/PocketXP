@@ -398,7 +398,7 @@ main_src = <<~'MAIN'
   RPG::Cache.clear
   raise 'RPG::Cache.clear did not reset @cache' unless RPG::Cache.instance_variable_get(:@cache).empty?
 
-  # mkxp-z compatibility surface: Input aliases, HTTPLite, MKXPError, Bitmap anim, Sprite pattern, Audio 5-arg
+  # Extended RGSS1 runtime API surface: Input aliases, HTTPLite, MKXPError, Bitmap anim, Sprite pattern, Audio 5-arg
   raise 'Input::ACTION mismatch' unless Input::ACTION == Input::A && Input::BACK == Input::B && Input::USE == Input::C
   raise 'Input::JUMP/SPECIAL/AUX mismatch' unless Input::JUMPUP == Input::X && Input::JUMPDOWN == Input::Y && Input::SPECIAL == Input::Z && Input::AUX1 == Input::L && Input::AUX2 == Input::R
   raise 'Input::MOUSE constants missing' unless Input::MOUSELEFT == 38 && Input::MOUSEMIDDLE == 39 && Input::MOUSERIGHT == 40
@@ -737,6 +737,46 @@ void run_game_e2e(pocketxp::ruby::CRubyVm& vm,
           obj1 = PocketXP::VfsReadStream.open(mpath, 'rb') { |io| Marshal.load(io) }
           obj2 = File.open(mpath, 'rb') { |io| Marshal.load(io) }
           raise 'marshal mismatch' unless obj1 == obj2 && obj1['tag'] == 'pxp-stream' && obj1['items'].length == 16
+
+          # VfsReadStream#seek unknown whence must raise Errno::EINVAL.
+          einval_ok = false
+          PocketXP::VfsReadStream.open(path, 'rb') do |io|
+            begin
+              io.seek(0, 99)
+            rescue Errno::EINVAL
+              einval_ok = true
+            end
+          end
+          raise 'expected Errno::EINVAL on invalid whence' unless einval_ok
+
+          # VfsReadStream#gets: multi-byte sep across 256B chunk boundary, chomp:, limit, paragraph mode, nil.
+          PocketXP::VfsReadStream.open('Data/gets_test.txt', 'rb') do |io|
+            l1 = io.gets("\r\n")
+            raise "expected 257-byte CRLF line, got #{l1.bytesize}" unless l1.bytesize == 257 && l1.end_with?("\r\n")
+            io.rewind
+            l1_chomp = io.gets("\r\n", chomp: true)
+            raise 'CRLF chomp failed' unless l1_chomp == ('A' * 255)
+            l2 = io.gets('::', chomp: true)
+            raise "multi-byte sep failed: #{l2.inspect}" unless l2 == 'BETA'
+            l3 = io.gets('::', 4, chomp: true)
+            raise "limit sep failed: #{l3.inspect}" unless l3 == 'GAMM'
+            rest_gamma = io.gets('::', chomp: true)
+            raise "post-limit read failed: #{rest_gamma.inspect}" unless rest_gamma == 'A'
+            l4 = io.gets(chomp: true)
+            raise "default chomp failed: #{l4.inspect}" unless l4 == 'LINE4'
+            p1 = io.gets('', chomp: true)
+            raise "paragraph mode failed: #{p1.inspect}" unless p1 == 'PARA1'
+            tail = io.gets(nil)
+            raise "nil slurp failed: #{tail.inspect}" unless tail == 'END'
+            raise 'expected nil at EOF' unless io.gets.nil?
+          end
+
+          # Deeply nested load_data graph (> kMaxRetagDepth = 64) must not overflow C stack.
+          deep = load_data('Data/deep_nested.rxdata')
+          raise 'depth-1 string should be UTF-8' unless deep[0].encoding == Encoding::UTF_8
+          cur = deep[1]
+          149.times { cur = cur[0] }
+          raise 'depth-150 string should remain intact ASCII-8BIT' unless cur.encoding == Encoding::ASCII_8BIT && cur.bytesize == 6
           true
         )RUBY", "(vfs_stream_regression)", 1);
         if (!stream_ev.ok) {
@@ -841,6 +881,13 @@ int main(int argc, char* argv[]) {
                   static_cast<std::streamsize>(stream_bytes.size()));
     }
 
+    // Multi-byte separator fixture with CRLF straddling the 256-byte chunk boundary.
+    {
+        std::string gets_data(255, 'A');
+        gets_data += "\r\nBETA::GAMMA::LINE4\r\n\n\nPARA1\n\nEND";
+        write_text_file(game_dir / "Data" / "gets_test.txt", gets_data);
+    }
+
     pocketxp::ruby::CRubyVm vm;
     char arg0[] = "test_ruby_rgss_e2e";
     char* vm_argv[2] = {arg0, nullptr};
@@ -852,6 +899,14 @@ int main(int argc, char* argv[]) {
             "File.binwrite('" + mpath +
             "', Marshal.dump({ 'tag' => 'pxp-stream', 'items' => (1..16).map { |i| i * 3 } }))";
         CHECK(vm.eval(mscript, "(build_stream_marshal)", 1).ok, "build stream_marshal.rxdata");
+
+        const std::string dpath = (game_dir / "Data" / "deep_nested.rxdata").string();
+        const std::string dscript =
+            "s1 = \"pidi\\xC3\\xB3\".dup.force_encoding(Encoding::ASCII_8BIT); "
+            "s2 = \"ni\\xC3\\xB1o!\".dup.force_encoding(Encoding::ASCII_8BIT); "
+            "inner = s2; 149.times { inner = [inner] }; "
+            "File.binwrite('" + dpath + "', Marshal.dump([s1, inner]))";
+        CHECK(vm.eval(dscript, "(build_deep_nested)", 1).ok, "build deep_nested.rxdata");
     }
 
     // 1. Run from loose game directory.
@@ -936,6 +991,51 @@ int main(int argc, char* argv[]) {
                          ev.error_class.c_str(), ev.error_message.c_str());
         }
         CHECK(ev.ok, "screen-sync: overridden Graphics.width/height resized framebuffer to 512x384");
+        engine.shutdown();
+    }
+
+    // 2d. Verify Graphics.snap_to_bitmap called BEFORE Graphics.update also syncs
+    // Ruby-overridden Graphics.width / Graphics.height.
+    {
+        pocketxp::platform::host::GraphicsHeadlessBackend gfx;
+        pocketxp::host::AudioHeadless audio;
+        pocketxp::host::InputHeadless input;
+        pocketxp::ruby::EngineOptions opts;
+        opts.virtual_width = 640;
+        opts.virtual_height = 480;
+        opts.max_frames = 5;
+        pocketxp::ruby::EngineRuntime engine(gfx, audio, input, std::move(opts));
+        std::string init_err;
+        CHECK(engine.init(vm, &init_err), "snap-sync: engine.init");
+        const auto ev = engine.eval(R"RUBY(
+          module Graphics
+            class << self
+              alias __pxp_test_orig_width width
+              alias __pxp_test_orig_height height
+              def width; 512; end
+              def height; 384; end
+            end
+          end
+          begin
+            snap = Graphics.snap_to_bitmap
+            raise "expected 512x384 snap before update, got #{snap.width}x#{snap.height}" unless snap.width == 512 && snap.height == 384
+            snap.dispose
+          ensure
+            module Graphics
+              class << self
+                alias width __pxp_test_orig_width
+                alias height __pxp_test_orig_height
+                remove_method :__pxp_test_orig_width, :__pxp_test_orig_height
+              end
+            end
+          end
+          true
+        )RUBY", "(snap_sync)", 1);
+        if (!ev.ok) {
+            std::fprintf(stderr, "FAIL (snap-sync): %s: %s\n",
+                         ev.error_class.c_str(), ev.error_message.c_str());
+        }
+        CHECK(ev.ok, "snap-sync: Graphics.snap_to_bitmap before update resized framebuffer to 512x384");
         engine.shutdown();
     }
 

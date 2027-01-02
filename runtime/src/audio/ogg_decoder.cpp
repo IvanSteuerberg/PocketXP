@@ -422,14 +422,20 @@ bool OggDecoder::open_file(const std::string& path) {
         std::uint32_t loop_start = 0;
         std::uint32_t loop_length = 0;
         bool has_loop = false;
-        if (parse_vorbis_comment_loop_tags(comments, loop_start, loop_length, has_loop)) {
+        if (parse_vorbis_comment_loop_tags(comments, loop_start, loop_length, has_loop) && has_loop) {
             if (loop_length == 0 && info_.total_frames > loop_start) {
                 loop_length = static_cast<std::uint32_t>(info_.total_frames - loop_start);
+            } else if (info_.total_frames > 0 &&
+                       static_cast<std::uint64_t>(loop_start) + loop_length > info_.total_frames) {
+                loop_length = (loop_start < info_.total_frames)
+                                  ? static_cast<std::uint32_t>(info_.total_frames - loop_start)
+                                  : 0;
             }
-            if (info_.total_frames == 0 || loop_start < info_.total_frames) {
+            if (info_.total_frames == 0 ||
+                (loop_start < info_.total_frames && loop_length > 0)) {
                 info_.loop_start = loop_start;
                 info_.loop_length = loop_length;
-                info_.has_loop = has_loop && (loop_length > 0 || info_.total_frames == 0);
+                info_.has_loop = true;
             }
         }
     }
@@ -509,14 +515,20 @@ bool OggDecoder::open_memory(const std::uint8_t* data, std::size_t size) {
         std::uint32_t loop_start = 0;
         std::uint32_t loop_length = 0;
         bool has_loop = false;
-        if (parse_vorbis_comment_loop_tags(comments, loop_start, loop_length, has_loop)) {
+        if (parse_vorbis_comment_loop_tags(comments, loop_start, loop_length, has_loop) && has_loop) {
             if (loop_length == 0 && info_.total_frames > loop_start) {
                 loop_length = static_cast<std::uint32_t>(info_.total_frames - loop_start);
+            } else if (info_.total_frames > 0 &&
+                       static_cast<std::uint64_t>(loop_start) + loop_length > info_.total_frames) {
+                loop_length = (loop_start < info_.total_frames)
+                                  ? static_cast<std::uint32_t>(info_.total_frames - loop_start)
+                                  : 0;
             }
-            if (info_.total_frames == 0 || loop_start < info_.total_frames) {
+            if (info_.total_frames == 0 ||
+                (loop_start < info_.total_frames && loop_length > 0)) {
                 info_.loop_start = loop_start;
                 info_.loop_length = loop_length;
-                info_.has_loop = has_loop && (loop_length > 0 || info_.total_frames == 0);
+                info_.has_loop = true;
             }
         }
     }
@@ -544,10 +556,10 @@ bool OggDecoder::open_memory(const std::uint8_t* data, std::size_t size) {
     std::uint32_t loop_start = 0;
     std::uint32_t loop_length = 0;
     bool has_loop = false;
-    if (parse_vorbis_comment_loop_tags(comments, loop_start, loop_length, has_loop)) {
+    if (parse_vorbis_comment_loop_tags(comments, loop_start, loop_length, has_loop) && has_loop) {
         info_.loop_start = loop_start;
         info_.loop_length = loop_length;
-        info_.has_loop = has_loop;
+        info_.has_loop = true;
     }
     current_frame_ = 0;
     open_ = true;
@@ -569,7 +581,9 @@ void OggDecoder::set_loop_points(std::uint32_t loop_start, std::uint32_t loop_le
         return;
     }
     info_.loop_start = loop_start;
-    if (info_.total_frames > 0 && loop_start + loop_length > info_.total_frames) {
+    if (info_.total_frames > 0 &&
+        static_cast<std::uint64_t>(loop_start) + static_cast<std::uint64_t>(loop_length) >
+            info_.total_frames) {
         info_.loop_length = static_cast<std::uint32_t>(info_.total_frames - loop_start);
     } else {
         info_.loop_length = loop_length;
@@ -610,6 +624,7 @@ std::size_t OggDecoder::read_pcm16(std::int16_t* dst, std::size_t max_frames, bo
 
     std::size_t written = 0;
     int bitstream = 0;
+    int hole_retries = 0;
     while (written < max_frames) {
         if (use_loop && current_frame_ >= loop_end) {
             if (!seek_frame(info_.loop_start)) {
@@ -638,9 +653,13 @@ std::size_t OggDecoder::read_pcm16(std::int16_t* dst, std::size_t max_frames, bo
             break;
         }
         if (ret < 0) {
-            // OV_HOLE or transient corrupt packet: retry cleanly unless fatal.
-            continue;
+            if (ret == OV_HOLE && ++hole_retries <= 8) {
+                continue;
+            }
+            last_error_ = "ov_read failed";
+            break;
         }
+        hole_retries = 0;
         const std::size_t frames_got = static_cast<std::size_t>(ret) / frame_bytes;
         written += frames_got;
         current_frame_ += frames_got;

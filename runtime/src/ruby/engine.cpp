@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <vector>
 
 #include "pocketxp/audio/adpcm_stream.hpp"
@@ -674,7 +675,12 @@ void vfs_stream_free(void* ptr) {
 
 std::size_t vfs_stream_memsize(const void* ptr) {
     const auto* st = static_cast<const VfsStreamState*>(ptr);
-    return sizeof(VfsStreamState) + (st ? (st->data.capacity() + st->buf_data.capacity()) : 0);
+    if (!st) return sizeof(VfsStreamState);
+    std::size_t total = sizeof(VfsStreamState) + st->data.capacity() + st->buf_data.capacity();
+#ifdef __3DS__
+    total += st->linear_size;
+#endif
+    return total;
 }
 
 const rb_data_type_t kStreamType = {
@@ -912,35 +918,124 @@ VALUE vfs_stream_readchar(VALUE self) {
 
 VALUE vfs_stream_gets(int argc, VALUE* argv, VALUE self) {
     VfsStreamState* st = get_stream_open(self);
+    VALUE sep_arg = Qnil;
+    VALUE limit_arg = Qnil;
+    VALUE kw_hash = Qnil;
+    const int n_pos = rb_scan_args(argc, argv, "02:", &sep_arg, &limit_arg, &kw_hash);
+
+    bool chomp = false;
+    if (!NIL_P(kw_hash)) {
+        const ID id_chomp = rb_intern("chomp");
+        VALUE chomp_val = Qundef;
+        rb_get_kwargs(kw_hash, &id_chomp, 0, 1, &chomp_val);
+        if (chomp_val != Qundef) {
+            chomp = RTEST(chomp_val);
+        }
+    }
+
+    bool has_sep = true;
+    bool paragraph_mode = false;
+    bool default_sep = true;
+    std::string sep = "\n";
+    bool has_limit = false;
+    std::size_t limit = 0;
+
+    if (n_pos >= 1) {
+        if (NIL_P(sep_arg)) {
+            has_sep = false;
+            default_sep = false;
+        } else if (RB_INTEGER_TYPE_P(sep_arg)) {
+            const long lim = NUM2LONG(sep_arg);
+            if (lim < 0) rb_raise(rb_eArgError, "negative limit %ld given", lim);
+            has_limit = true;
+            limit = static_cast<std::size_t>(lim);
+        } else {
+            sep = detail::rb_value_to_bytes(sep_arg);
+            default_sep = (sep == "\n");
+            if (sep.empty()) {
+                paragraph_mode = true;
+                sep = "\n\n";
+            }
+        }
+    }
+
+    if (n_pos >= 2 && !NIL_P(limit_arg)) {
+        const long lim = NUM2LONG(limit_arg);
+        if (lim < 0) rb_raise(rb_eArgError, "negative limit %ld given", lim);
+        has_limit = true;
+        limit = static_cast<std::size_t>(lim);
+    }
+
+    if (has_limit && limit == 0) {
+        return rb_str_new(nullptr, 0);
+    }
     if (st->pos >= st->size()) {
         return Qnil;
     }
-    std::uint8_t sep = '\n';
-    bool has_sep = true;
-    if (argc >= 1) {
-        if (NIL_P(argv[0])) {
-            has_sep = false;
-        } else {
-            const std::string s = detail::rb_value_to_bytes(argv[0]);
-            if (!s.empty()) sep = static_cast<std::uint8_t>(s.back());
+
+    if (paragraph_mode) {
+        std::uint8_t b = 0;
+        while (st->pos < st->size()) {
+            std::size_t got = 0;
+            if (!st->read_bytes(st->pos, &b, 1, got) || got == 0) break;
+            if (b != '\n') break;
+            ++st->pos;
+        }
+        if (st->pos >= st->size()) {
+            return Qnil;
         }
     }
+
     std::string line;
     std::uint8_t chunk[256];
+    bool matched_sep = false;
     while (st->pos < st->size()) {
+        std::size_t req = sizeof(chunk);
+        if (has_limit) {
+            const std::size_t rem = limit - line.size();
+            if (rem == 0) break;
+            req = std::min(req, rem);
+        }
         std::size_t got = 0;
-        if (!st->read_bytes(st->pos, chunk, sizeof(chunk), got) || got == 0) break;
+        if (!st->read_bytes(st->pos, chunk, req, got) || got == 0) break;
+        const std::size_t prev_len = line.size();
+        line.append(reinterpret_cast<const char*>(chunk), got);
         if (has_sep) {
-            const void* hit = std::memchr(chunk, sep, got);
-            if (hit != nullptr) {
-                const std::size_t take = static_cast<const std::uint8_t*>(hit) - chunk + 1;
-                line.append(reinterpret_cast<const char*>(chunk), take);
-                st->pos += take;
+            const std::size_t search_from =
+                (prev_len >= sep.size() - 1) ? (prev_len - (sep.size() - 1)) : 0;
+            const std::size_t found = line.find(sep, search_from);
+            if (found != std::string::npos) {
+                const std::size_t end_pos = found + sep.size();
+                const std::size_t consumed = end_pos - prev_len;
+                line.resize(end_pos);
+                st->pos += consumed;
+                matched_sep = true;
                 break;
             }
         }
-        line.append(reinterpret_cast<const char*>(chunk), got);
         st->pos += got;
+    }
+
+    if (chomp && !line.empty()) {
+        if (paragraph_mode) {
+            while (!line.empty() && line.back() == '\n') {
+                line.pop_back();
+            }
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+        } else if (default_sep) {
+            if (line.back() == '\n') {
+                line.pop_back();
+                if (!line.empty() && line.back() == '\r') {
+                    line.pop_back();
+                }
+            } else if (!matched_sep && line.back() == '\r') {
+                line.pop_back();
+            }
+        } else if (has_sep && matched_sep && line.size() >= sep.size()) {
+            line.resize(line.size() - sep.size());
+        }
     }
     return rb_str_new(line.data(), static_cast<long>(line.size()));
 }
@@ -966,12 +1061,23 @@ VALUE vfs_stream_set_pos(VALUE self, VALUE val) {
 
 VALUE vfs_stream_seek(int argc, VALUE* argv, VALUE self) {
     VfsStreamState* st = get_stream_open(self);
-    if (argc < 1) rb_raise(rb_eArgError, "wrong number of arguments");
+    rb_check_arity(argc, 1, 2);
     const long long off = NUM2LL(argv[0]);
     const int whence = (argc >= 2 && !NIL_P(argv[1])) ? NUM2INT(argv[1]) : SEEK_SET;
     long long base = 0;
-    if (whence == SEEK_CUR) base = static_cast<long long>(st->pos);
-    else if (whence == SEEK_END) base = static_cast<long long>(st->size());
+    if (whence == SEEK_SET) {
+        base = 0;
+    } else if (whence == SEEK_CUR) {
+        base = static_cast<long long>(st->pos);
+    } else if (whence == SEEK_END) {
+        base = static_cast<long long>(st->size());
+    } else {
+        rb_syserr_fail(EINVAL, "invalid whence");
+    }
+    if ((base > 0 && off > std::numeric_limits<long long>::max() - base) ||
+        (base < 0 && off < std::numeric_limits<long long>::min() - base)) {
+        rb_syserr_fail(EINVAL, "seek");
+    }
     const long long target = base + off;
     if (target < 0) rb_syserr_fail(EINVAL, "seek");
     st->pos = static_cast<std::uint64_t>(target);

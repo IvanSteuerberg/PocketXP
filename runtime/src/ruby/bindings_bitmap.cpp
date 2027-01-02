@@ -341,7 +341,7 @@ VALUE bitmap_max_size(VALUE) {
     return INT2NUM(4096);
 }
 
-// mkxp-z animated-bitmap interface (static bitmaps report a single frame).
+// Extended RGSS1 runtime API animated-bitmap interface (static bitmaps report a single frame).
 VALUE bitmap_false(VALUE self) {
     (void)check_bitmap_not_disposed(self);
     return Qfalse;

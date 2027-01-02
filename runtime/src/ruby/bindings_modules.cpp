@@ -26,9 +26,13 @@ bool g_input_auto_updated = false;
 bool g_explicit_resize_screen = false;
 bool g_ruby_screen_sync_done = false;
 
+struct GfxDimCallArg {
+    ID method_id;
+};
+
 VALUE call_gfx_dim(VALUE arg) {
-    const ID method_id = static_cast<ID>(arg);
-    return rb_funcall(classes().mGraphics, method_id, 0);
+    const auto* call = reinterpret_cast<const GfxDimCallArg*>(arg);
+    return rb_funcall(classes().mGraphics, call->method_id, 0);
 }
 
 // Legacy RGSS1 resize shims often override Graphics.width / Graphics.height in
@@ -42,13 +46,15 @@ void sync_screen_size_from_ruby(EngineRuntime& eng) {
     g_ruby_screen_sync_done = true;
 
     int state_w = 0;
-    const VALUE rw = rb_protect(call_gfx_dim, static_cast<VALUE>(rb_intern("width")), &state_w);
+    GfxDimCallArg call_w{rb_intern("width")};
+    const VALUE rw = rb_protect(call_gfx_dim, reinterpret_cast<VALUE>(&call_w), &state_w);
     if (state_w != 0) {
         rb_set_errinfo(Qnil);
         return;
     }
     int state_h = 0;
-    const VALUE rh = rb_protect(call_gfx_dim, static_cast<VALUE>(rb_intern("height")), &state_h);
+    GfxDimCallArg call_h{rb_intern("height")};
+    const VALUE rh = rb_protect(call_gfx_dim, reinterpret_cast<VALUE>(&call_h), &state_h);
     if (state_h != 0) {
         rb_set_errinfo(Qnil);
         return;
@@ -209,7 +215,9 @@ VALUE gfx_transition(int argc, VALUE* argv, VALUE) {
 }
 
 VALUE gfx_snap_to_bitmap(VALUE) {
-    auto bmp = require_engine()->graphics_context().snap_to_bitmap();
+    EngineRuntime* eng = require_engine();
+    sync_screen_size_from_ruby(*eng);
+    auto bmp = eng->graphics_context().snap_to_bitmap();
     if (!bmp) {
         rb_raise(classes().eRGSSError, "snap_to_bitmap failed");
     }
@@ -288,7 +296,7 @@ VALUE audio_play_impl(pal::AudioTrackKind track, int argc, VALUE* argv) {
     const int vol = (argc >= 2 && !NIL_P(argv[1])) ? rb_to_i32(argv[1]) : 100;
     const int pitch = (argc >= 3 && !NIL_P(argv[2])) ? rb_to_i32(argv[2]) : 100;
     const std::int64_t pos = (argc >= 4 && !NIL_P(argv[3])) ? static_cast<std::int64_t>(NUM2LL(argv[3])) : 0;
-    // Optional 5th arg (mkxp-z track index) is accepted cleanly.
+    // Optional 5th arg (extended RGSS1 runtime API track index) is accepted cleanly.
     require_engine()->play_audio(track, file, vol, pitch, pos);
     return Qnil;
 }
@@ -812,18 +820,31 @@ bool is_non_ascii_valid_utf8(const char* data, long len) noexcept {
     return has_non_ascii;
 }
 
-void retag_valid_utf8_strings_impl(VALUE val, std::unordered_set<VALUE>& visited);
+constexpr std::size_t kMaxRetagDepth = 64;
+
+struct RetagContext {
+    std::unordered_set<VALUE> visited;
+    std::size_t depth = 0;
+};
+
+void retag_valid_utf8_strings_impl(VALUE val, RetagContext& ctx);
 
 int retag_hash_cb(VALUE key, VALUE value, VALUE arg) {
-    auto* visited = reinterpret_cast<std::unordered_set<VALUE>*>(arg);
-    retag_valid_utf8_strings_impl(key, *visited);
-    retag_valid_utf8_strings_impl(value, *visited);
+    auto* ctx = reinterpret_cast<RetagContext*>(arg);
+    const std::size_t prev_depth = ctx->depth;
+    ctx->depth = prev_depth + 1;
+    retag_valid_utf8_strings_impl(key, *ctx);
+    retag_valid_utf8_strings_impl(value, *ctx);
+    ctx->depth = prev_depth;
     return ST_CONTINUE;
 }
 
 int retag_ivar_cb(ID, VALUE value, VALUE arg) {
-    auto* visited = reinterpret_cast<std::unordered_set<VALUE>*>(arg);
-    retag_valid_utf8_strings_impl(value, *visited);
+    auto* ctx = reinterpret_cast<RetagContext*>(arg);
+    const std::size_t prev_depth = ctx->depth;
+    ctx->depth = prev_depth + 1;
+    retag_valid_utf8_strings_impl(value, *ctx);
+    ctx->depth = prev_depth;
     return ST_CONTINUE;
 }
 
@@ -833,7 +854,7 @@ int retag_ivar_cb(ID, VALUE value, VALUE arg) {
 // into invalid single bytes rendered as "??". Re-tag only non-frozen ASCII-8BIT
 // strings containing valid multi-byte UTF-8 sequences; invalid binary blobs and
 // Table/Color/Tone/Rect TypedData payloads stay untouched.
-void retag_valid_utf8_strings_impl(VALUE val, std::unordered_set<VALUE>& visited) {
+void retag_valid_utf8_strings_impl(VALUE val, RetagContext& ctx) {
     if (SPECIAL_CONST_P(val)) return;
     const int t = TYPE(val);
     if (t == T_STRING) {
@@ -846,26 +867,34 @@ void retag_valid_utf8_strings_impl(VALUE val, std::unordered_set<VALUE>& visited
         }
         return;
     }
+    if (ctx.depth >= kMaxRetagDepth) {
+        return;
+    }
     if (t != T_ARRAY && t != T_HASH && t != T_OBJECT && t != T_STRUCT) {
         return;
     }
-    if (!visited.insert(val).second) {
+    if (!ctx.visited.insert(val).second) {
         return;
     }
+    const std::size_t prev_depth = ctx.depth;
     if (t == T_ARRAY) {
+        ctx.depth = prev_depth + 1;
         const long n = RARRAY_LEN(val);
         for (long i = 0; i < n; ++i) {
-            retag_valid_utf8_strings_impl(rb_ary_entry(val, i), visited);
+            retag_valid_utf8_strings_impl(rb_ary_entry(val, i), ctx);
         }
+        ctx.depth = prev_depth;
     } else if (t == T_HASH) {
-        rb_hash_foreach(val, retag_hash_cb, reinterpret_cast<VALUE>(&visited));
+        rb_hash_foreach(val, retag_hash_cb, reinterpret_cast<VALUE>(&ctx));
     } else if (t == T_STRUCT) {
+        ctx.depth = prev_depth + 1;
         const long n = RSTRUCT_LEN(val);
         for (long i = 0; i < n; ++i) {
-            retag_valid_utf8_strings_impl(RSTRUCT_GET(val, i), visited);
+            retag_valid_utf8_strings_impl(RSTRUCT_GET(val, i), ctx);
         }
+        ctx.depth = prev_depth;
     } else if (t == T_OBJECT) {
-        rb_ivar_foreach(val, retag_ivar_cb, reinterpret_cast<VALUE>(&visited));
+        rb_ivar_foreach(val, retag_ivar_cb, reinterpret_cast<VALUE>(&ctx));
     }
 }
 
@@ -961,8 +990,8 @@ VALUE rgss_msgbox_fn(int argc, VALUE* argv, VALUE) {
 void detach_all_live_bitmaps();
 
 void retag_valid_utf8_strings(VALUE val) {
-    std::unordered_set<VALUE> visited;
-    retag_valid_utf8_strings_impl(val, visited);
+    RetagContext ctx;
+    retag_valid_utf8_strings_impl(val, ctx);
 }
 
 void reset_module_bindings_state() {
@@ -1046,7 +1075,7 @@ void init_module_bindings() {
     rb_define_const(cls.mInput, "F7", INT2NUM(27));
     rb_define_const(cls.mInput, "F8", INT2NUM(28));
     rb_define_const(cls.mInput, "F9", INT2NUM(29));
-    // mkxp-z semantic action & mouse button constants
+    // Extended RGSS1 runtime API semantic action & mouse button constants
     rb_define_const(cls.mInput, "ACTION", INT2NUM(11));
     rb_define_const(cls.mInput, "BACK", INT2NUM(12));
     rb_define_const(cls.mInput, "USE", INT2NUM(13));
@@ -1114,7 +1143,7 @@ void init_module_bindings() {
     pxp_define_module_function(cls.mSystem, "reload_cache", sys_reload_cache, 0);
     pxp_define_module_function(cls.mSystem, "launch", sys_launch, -1);
 
-    // MKXP compatibility module (mkxp-z exposes MKXP as a Module, not a boolean)
+    // MKXP compatibility module (extended RGSS1 runtime API exposes MKXP as a Module, not a boolean)
     // and legacy $MKXP global flag expected by older extended-runtime scripts.
     rb_gv_set("$MKXP", Qtrue);
     VALUE mMKXP = rb_define_module("MKXP");

@@ -365,6 +365,84 @@ void test_ogg_loop_tags() {
     // Invalid OGG capture rejected.
     const std::uint8_t bad[32]{'B', 'A', 'D', '!'};
     CHECK(!ogg.open_memory(bad, sizeof(bad)));
+
+    // LOOPSTART without LOOPLENGTH enables loop-to-end (length=0 sentinel).
+    const auto ogg_start_only = build_synthetic_ogg_headers(
+        44100, 2, {"LOOPSTART=2048"});
+    CHECK(ogg.open_memory(ogg_start_only.data(), ogg_start_only.size()));
+    CHECK(ogg.info().has_loop);
+    CHECK(ogg.info().loop_start == 2048);
+    CHECK(ogg.info().loop_length == 0);
+
+    // Explicit LOOPLENGTH=0 disables loop and must leave start/length zeroed.
+    const auto ogg_zero_len = build_synthetic_ogg_headers(
+        44100, 2, {"LOOPSTART=2048", "LOOPLENGTH=0"});
+    CHECK(ogg.open_memory(ogg_zero_len.data(), ogg_zero_len.size()));
+    CHECK(!ogg.info().has_loop);
+    CHECK(ogg.info().loop_start == 0);
+    CHECK(ogg.info().loop_length == 0);
+
+    // set_loop_points must handle uint32 overflow safely (loop_start + loop_length wraps).
+    ogg.set_loop_points(1000, 0xFFFFFFFFu);
+    CHECK(ogg.info().has_loop);
+    CHECK(ogg.info().loop_start == 1000);
+    CHECK(ogg.info().loop_length == 0xFFFFFFFFu);
+
+    // Multi-page Vorbis comment packet (>255 bytes spanning OggS continuation page)
+    // plus an interleaved page from a different logical serial number.
+    std::vector<std::uint8_t> id_pkt;
+    id_pkt.push_back(0x01);
+    id_pkt.insert(id_pkt.end(), {'v', 'o', 'r', 'b', 'i', 's'});
+    push_u32_le(id_pkt, 0);
+    id_pkt.push_back(1);
+    push_u32_le(id_pkt, 32000);
+    push_u32_le(id_pkt, 0);
+    push_u32_le(id_pkt, 96000);
+    push_u32_le(id_pkt, 0);
+    id_pkt.push_back(0xB8);
+    id_pkt.push_back(0x01);
+
+    const std::string long_pad = "COMMENT=" + std::string(300, 'A');
+    const std::vector<std::string> mp_comments = {long_pad, "LOOPSTART=512", "LOOPLENGTH=1024"};
+    std::vector<std::uint8_t> cm_pkt;
+    cm_pkt.push_back(0x03);
+    cm_pkt.insert(cm_pkt.end(), {'v', 'o', 'r', 'b', 'i', 's'});
+    const std::string vendor = "PocketXP-MultiPage";
+    push_u32_le(cm_pkt, static_cast<std::uint32_t>(vendor.size()));
+    cm_pkt.insert(cm_pkt.end(), vendor.begin(), vendor.end());
+    push_u32_le(cm_pkt, static_cast<std::uint32_t>(mp_comments.size()));
+    for (const auto& c : mp_comments) {
+        push_u32_le(cm_pkt, static_cast<std::uint32_t>(c.size()));
+        cm_pkt.insert(cm_pkt.end(), c.begin(), c.end());
+    }
+    cm_pkt.push_back(0x01);
+
+    // Split cm_pkt across two OggS pages with lacing=255 on page 1 and continuation flag=0x01 on page 2.
+    std::vector<std::uint8_t> mp_ogg;
+    append_ogg_page(mp_ogg, 0xCAFEBABEu, 0, 0x02, id_pkt);
+    // Interleaved unrelated serial page (must be ignored).
+    append_ogg_page(mp_ogg, 0xDEADBEEFu, 0, 0x02, {0x01, 'o', 't', 'h', 'e', 'r'});
+
+    push_fourcc(mp_ogg, "OggS");
+    mp_ogg.push_back(0);
+    mp_ogg.push_back(0x00);
+    push_u64_le(mp_ogg, 0);
+    push_u32_le(mp_ogg, 0xCAFEBABEu);
+    push_u32_le(mp_ogg, 1);
+    push_u32_le(mp_ogg, 0);
+    mp_ogg.push_back(1);    // 1 segment of 255 bytes (continues on next page)
+    mp_ogg.push_back(255);
+    mp_ogg.insert(mp_ogg.end(), cm_pkt.begin(), cm_pkt.begin() + 255);
+
+    const std::vector<std::uint8_t> cm_tail(cm_pkt.begin() + 255, cm_pkt.end());
+    append_ogg_page(mp_ogg, 0xCAFEBABEu, 2, 0x01, cm_tail);
+
+    CHECK(ogg.open_memory(mp_ogg.data(), mp_ogg.size()));
+    CHECK(ogg.info().sample_rate == 32000);
+    CHECK(ogg.info().channels == 1);
+    CHECK(ogg.info().has_loop);
+    CHECK(ogg.info().loop_start == 512);
+    CHECK(ogg.info().loop_length == 1024);
 }
 
 void test_adpcm_round_trip_and_streaming() {

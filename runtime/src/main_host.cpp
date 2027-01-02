@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: MIT
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/resource.h>
+#endif
 
 #include "pocketxp/input/input_manager.hpp"
 #include "pocketxp/ruby/engine.hpp"
@@ -89,15 +93,30 @@ void print_usage(const char* argv0) {
     std::fprintf(stderr,
                  "Usage: %s [--smoke-test | --help]\n"
                  "       %s --game <dir_or_pxp> [--max-frames N] [--dump-frame out.png]\n"
-                 "              [--eval \"ruby_code\"] [--press frame:btn]\n",
+                 "              [--eval \"ruby_code\"] [--press frame:btn] [--profile]\n",
                  argv0 ? argv0 : "pocketxp",
                  argv0 ? argv0 : "pocketxp");
+}
+
+long query_peak_rss_kb() {
+#if defined(__unix__) || defined(__APPLE__)
+    struct rusage ru{};
+    if (::getrusage(RUSAGE_SELF, &ru) == 0) {
+#if defined(__APPLE__)
+        return static_cast<long>(ru.ru_maxrss / 1024L);
+#else
+        return static_cast<long>(ru.ru_maxrss);
+#endif
+    }
+#endif
+    return 0L;
 }
 
 }  // namespace
 
 int main(int argc, char* argv[]) {
     bool smoke_test = false;
+    bool profile = false;
     std::string game_path;
     std::string dump_frame_path;
     std::string eval_code;
@@ -108,6 +127,8 @@ int main(int argc, char* argv[]) {
         const char* arg = argv[i];
         if (std::strcmp(arg, "--smoke-test") == 0) {
             smoke_test = true;
+        } else if (std::strcmp(arg, "--profile") == 0) {
+            profile = true;
         } else if (std::strcmp(arg, "--help") == 0 || std::strcmp(arg, "-h") == 0) {
             print_banner();
             print_usage(argv[0]);
@@ -146,11 +167,30 @@ int main(int argc, char* argv[]) {
     pocketxp::host::AudioHeadless audio;
     pocketxp::host::InputHeadless input;
 
+    const auto t_start = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point t_first_frame{};
+    std::chrono::steady_clock::time_point t_last_frame{};
+    bool saw_frame = false;
+
     pocketxp::ruby::EngineOptions opts;
     opts.game_path = game_path;
     opts.max_frames = max_frames;
     opts.argv0 = (argc > 0 && argv[0]) ? argv[0] : "pocketxp";
-    opts.on_frame = [&input, &presses](std::uint64_t frame_idx) {
+    if (profile) {
+        opts.on_log = [](const std::string& msg) {
+            std::fprintf(stderr, "%s\n", msg.c_str());
+        };
+    }
+    opts.on_frame = [&input, &presses, profile, &t_first_frame, &t_last_frame, &saw_frame](
+                        std::uint64_t frame_idx) {
+        if (profile) {
+            const auto now = std::chrono::steady_clock::now();
+            if (!saw_frame) {
+                t_first_frame = now;
+                saw_frame = true;
+            }
+            t_last_frame = now;
+        }
         for (const auto& ev : presses) {
             input.set_button(ev.button, false);
             const std::uint32_t vk = pocketxp::input::button_to_default_vk(ev.button);
@@ -176,6 +216,7 @@ int main(int argc, char* argv[]) {
         std::fprintf(stderr, "Engine init failed: %s\n", init_err.c_str());
         return 1;
     }
+    const auto t_after_init = std::chrono::steady_clock::now();
 
     int exit_code = 0;
     if (!game_path.empty()) {
@@ -213,6 +254,37 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    const std::uint64_t frames = engine.frame_index();
     engine.shutdown();
+
+    if (profile) {
+        const auto t_end = std::chrono::steady_clock::now();
+        const double total_ms =
+            std::chrono::duration<double, std::milli>(t_end - t_start).count();
+        const double init_ms =
+            std::chrono::duration<double, std::milli>(t_after_init - t_start).count();
+        const double boot_to_first_ms =
+            saw_frame ? std::chrono::duration<double, std::milli>(t_first_frame - t_start).count()
+                      : total_ms;
+        const double frame_span_ms =
+            saw_frame ? std::chrono::duration<double, std::milli>(t_last_frame - t_first_frame).count()
+                      : 0.0;
+        const double avg_frame_ms =
+            (frames > 1 && saw_frame) ? (frame_span_ms / static_cast<double>(frames - 1)) : 0.0;
+        const long rss_kb = query_peak_rss_kb();
+        std::fprintf(stderr,
+                     "[prof] host summary: frames=%llu init_ms=%.2f boot_ms=%.2f "
+                     "frame_span_ms=%.2f total_ms=%.2f avg_frame_ms=%.3f "
+                     "peak_rss_mb=%.2f peak_rss_kb=%ld exit=%d\n",
+                     static_cast<unsigned long long>(frames),
+                     init_ms,
+                     boot_to_first_ms,
+                     frame_span_ms,
+                     total_ms,
+                     avg_frame_ms,
+                     static_cast<double>(rss_kb) / 1024.0,
+                     rss_kb,
+                     exit_code);
+    }
     return exit_code;
 }
