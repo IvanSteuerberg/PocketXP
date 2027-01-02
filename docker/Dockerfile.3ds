@@ -45,15 +45,25 @@ RUN git clone --depth 1 --branch makerom-v0.19.0 https://github.com/3DSGuy/Proje
     && install -m 0755 /tmp/3ds-bannertool/build/bannertool /usr/local/bin/bannertool \
     && rm -rf /tmp/3ds-bannertool
 
-# Install Nintendo 3DS portlibs and CMake toolchain helpers
-RUN dkp-pacman -Syu --noconfirm --needed \
+# Ensure Nintendo 3DS portlibs and CMake toolchain helpers are installed
+RUN if dkp-pacman -Q \
         3ds-cmake \
         3ds-freetype \
         3ds-libpng \
         3ds-libvorbisidec \
         3ds-pkg-config \
-        3ds-zlib \
-    && yes | dkp-pacman -Scc || true
+        3ds-zlib >/dev/null 2>&1; then \
+        echo "All required 3DS portlibs already present in base image."; \
+    else \
+        dkp-pacman -Syu --noconfirm --needed \
+            3ds-cmake \
+            3ds-freetype \
+            3ds-libpng \
+            3ds-libvorbisidec \
+            3ds-pkg-config \
+            3ds-zlib \
+        && (yes | dkp-pacman -Scc || true); \
+    fi
 
 WORKDIR /workspace
 

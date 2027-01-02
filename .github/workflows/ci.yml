@@ -100,27 +100,39 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Install 3DS portlibs and build tools
+      - name: Ensure 3DS portlibs and build tools are installed
         run: |
-          apt-get update
-          apt-get install -y --no-install-recommends cmake ninja-build
-          for attempt in 1 2 3 4; do
-            if dkp-pacman -Syu --noconfirm --needed \
-              3ds-cmake \
-              3ds-freetype \
-              3ds-libpng \
-              3ds-libvorbisidec \
-              3ds-pkg-config \
-              3ds-zlib; then
-              break
-            fi
-            if [ "$attempt" -eq 4 ]; then
-              echo "dkp-pacman failed after 4 attempts" >&2
-              exit 1
-            fi
-            echo "dkp-pacman attempt $attempt failed; retrying in 15s..." >&2
-            sleep 15
-          done
+          if ! command -v cmake >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1; then
+            apt-get update
+            apt-get install -y --no-install-recommends cmake ninja-build
+          fi
+          if dkp-pacman -Q \
+            3ds-cmake \
+            3ds-freetype \
+            3ds-libpng \
+            3ds-libvorbisidec \
+            3ds-pkg-config \
+            3ds-zlib >/dev/null 2>&1; then
+            echo "All required 3DS portlibs are already preinstalled in image; skipping dkp-pacman."
+          else
+            for attempt in 1 2 3 4; do
+              if dkp-pacman -Syu --noconfirm --needed \
+                3ds-cmake \
+                3ds-freetype \
+                3ds-libpng \
+                3ds-libvorbisidec \
+                3ds-pkg-config \
+                3ds-zlib; then
+                break
+              fi
+              if [ "$attempt" -eq 4 ]; then
+                echo "dkp-pacman failed after 4 attempts" >&2
+                exit 1
+              fi
+              echo "dkp-pacman attempt $attempt failed; retrying in 15s..." >&2
+              sleep 15
+            done
+          fi
 
       - name: Configure 3DS build
         run: |
