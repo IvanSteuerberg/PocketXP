@@ -1118,6 +1118,56 @@ VALUE vfs_stream_closed_p(VALUE self) {
     return (!st || st->closed) ? Qtrue : Qfalse;
 }
 
+VALUE vfs_stream_each_byte(VALUE self) {
+    RETURN_ENUMERATOR(self, 0, 0);
+    while (true) {
+        VfsStreamState* st = get_stream_open(self);
+        if (st->pos >= st->size()) {
+            break;
+        }
+        std::uint8_t b = 0;
+        std::size_t got = 0;
+        if (!st->read_bytes(st->pos, &b, 1, got) || got == 0) {
+            break;
+        }
+        ++st->pos;
+        rb_yield(INT2FIX(b));
+    }
+    return self;
+}
+
+VALUE vfs_stream_each_line(int argc, VALUE* argv, VALUE self) {
+    RETURN_ENUMERATOR(self, argc, argv);
+    while (true) {
+        VALUE line = vfs_stream_gets(argc, argv, self);
+        if (NIL_P(line)) {
+            break;
+        }
+        rb_yield(line);
+    }
+    return self;
+}
+
+VALUE vfs_stream_readline(int argc, VALUE* argv, VALUE self) {
+    VALUE line = vfs_stream_gets(argc, argv, self);
+    if (NIL_P(line)) {
+        rb_raise(rb_eEOFError, "end of file reached");
+    }
+    return line;
+}
+
+VALUE vfs_stream_readlines(int argc, VALUE* argv, VALUE self) {
+    VALUE arr = rb_ary_new();
+    while (true) {
+        VALUE line = vfs_stream_gets(argc, argv, self);
+        if (NIL_P(line)) {
+            break;
+        }
+        rb_ary_push(arr, line);
+    }
+    return arr;
+}
+
 VALUE streaming_load_data(VALUE, VALUE path) {
     EngineRuntime* eng = detail::require_engine();
     const std::string p = detail::rb_value_to_utf8_string(path);
@@ -1290,10 +1340,92 @@ bool parse_tex_pica_buffer(const std::uint8_t* data,
     return true;
 }
 
+bool is_safe_relative_overlay_path(const std::string& raw, const std::string& save_dir, std::string& normalized_out) {
+    if (raw.empty() || save_dir.empty()) {
+        return false;
+    }
+    std::string p = raw;
+    for (char& ch : p) {
+        if (ch == '\\') ch = '/';
+    }
+    if (p[0] == '/') {
+        return false;
+    }
+    if (p.size() >= 2 && std::isalpha(static_cast<unsigned char>(p[0])) && p[1] == ':') {
+        return false;
+    }
+    while (p.size() >= 2 && p[0] == '.' && p[1] == '/') {
+        p.erase(0, 2);
+    }
+    if (p.empty() || p == ".") {
+        return false;
+    }
+    std::size_t i = 0;
+    while (i <= p.size()) {
+        std::size_t j = p.find('/', i);
+        if (j == std::string::npos) j = p.size();
+        if (j - i == 2 && p[i] == '.' && p[i + 1] == '.') {
+            return false;
+        }
+        if (j == p.size()) break;
+        i = j + 1;
+    }
+    std::string sd = save_dir;
+    for (char& ch : sd) {
+        if (ch == '\\') ch = '/';
+    }
+    while (sd.size() > 1 && sd.back() == '/') {
+        sd.pop_back();
+    }
+    if (sd != "." &&
+        (p == sd ||
+         (p.size() > sd.size() && p.compare(0, sd.size(), sd) == 0 && p[sd.size()] == '/'))) {
+        return false;
+    }
+    normalized_out = std::move(p);
+    return true;
+}
+
+VALUE pxp_vfs_archive_mode_p(VALUE) {
+    EngineRuntime* eng = detail::require_engine();
+    return eng->is_archive_mode() ? Qtrue : Qfalse;
+}
+
+VALUE pxp_vfs_save_overlay_path(VALUE, VALUE path) {
+    EngineRuntime* eng = detail::require_engine();
+    if (!eng->is_archive_mode()) {
+        return Qnil;
+    }
+    const std::string raw = detail::rb_value_to_utf8_string(path);
+    std::string rel;
+    if (!is_safe_relative_overlay_path(raw, eng->save_directory(), rel)) {
+        return Qnil;
+    }
+    const std::string full = join_path(eng->save_directory(), rel);
+    return rb_str_new(full.data(), static_cast<long>(full.size()));
+}
+
+VALUE pxp_vfs_ensure_parent_dirs(VALUE, VALUE path) {
+    const std::string full = detail::rb_value_to_utf8_string(path);
+    if (!full.empty()) {
+        ensure_parent_dirs(full);
+    }
+    return Qnil;
+}
+
 const char* kVfsRubyShim = R"PXP_SHIM(
 unless defined?(PocketXP::VfsShimInstalled)
   PocketXP::VfsShimInstalled = true
   require 'stringio'
+
+  module PocketXP::Vfs
+    def self.__pxp_overlay(path)
+      return nil unless path.is_a?(String) || path.respond_to?(:to_path)
+      p = path.to_s
+      return nil if p.empty?
+      save_overlay_path(p)
+    end
+  end
 
   module FileTest
     class << self
@@ -1302,14 +1434,41 @@ unless defined?(PocketXP::VfsShimInstalled)
 
       def exist?(path)
         return true if __pxp_orig_exist?(path)
+        ov = PocketXP::Vfs.__pxp_overlay(path)
+        return true if ov && __pxp_orig_exist?(ov)
         p = path.to_s
         return PocketXP::Vfs.exist?(p)
       end
 
       def file?(path)
         return true if __pxp_orig_file?(path)
+        ov = PocketXP::Vfs.__pxp_overlay(path)
+        return true if ov && __pxp_orig_file?(ov)
         p = path.to_s
         return PocketXP::Vfs.exist?(p)
+      end
+    end
+  end
+
+  class Dir
+    class << self
+      alias_method :__pxp_orig_exist?, :exist? unless method_defined?(:__pxp_orig_exist?)
+      alias_method :__pxp_orig_mkdir, :mkdir unless method_defined?(:__pxp_orig_mkdir)
+
+      def exist?(path)
+        return true if __pxp_orig_exist?(path)
+        ov = PocketXP::Vfs.__pxp_overlay(path)
+        return true if ov && __pxp_orig_exist?(ov)
+        false
+      end
+
+      def mkdir(path, *args)
+        ov = PocketXP::Vfs.__pxp_overlay(path)
+        if ov && !__pxp_orig_exist?(path)
+          PocketXP::Vfs.ensure_parent_dirs(ov)
+          return __pxp_orig_mkdir(ov, *args)
+        end
+        __pxp_orig_mkdir(path, *args)
       end
     end
   end
@@ -1321,19 +1480,27 @@ unless defined?(PocketXP::VfsShimInstalled)
       alias_method :__pxp_orig_read, :read unless method_defined?(:__pxp_orig_read)
       alias_method :__pxp_orig_binread, :binread unless method_defined?(:__pxp_orig_binread)
       alias_method :__pxp_orig_open, :open unless method_defined?(:__pxp_orig_open)
+      alias_method :__pxp_orig_delete, :delete unless method_defined?(:__pxp_orig_delete)
+      alias_method :__pxp_orig_rename, :rename unless method_defined?(:__pxp_orig_rename)
 
       def exist?(path)
         return true if __pxp_orig_exist?(path)
+        ov = PocketXP::Vfs.__pxp_overlay(path)
+        return true if ov && __pxp_orig_exist?(ov)
         return PocketXP::Vfs.exist?(path.to_s)
       end
 
       def file?(path)
         return true if __pxp_orig_file?(path)
+        ov = PocketXP::Vfs.__pxp_overlay(path)
+        return true if ov && __pxp_orig_file?(ov)
         return PocketXP::Vfs.exist?(path.to_s)
       end
 
       def read(path, *args)
         return __pxp_orig_read(path, *args) if __pxp_orig_exist?(path)
+        ov = PocketXP::Vfs.__pxp_overlay(path)
+        return __pxp_orig_read(ov, *args) if ov && __pxp_orig_exist?(ov)
         p = path.to_s
         if PocketXP::Vfs.exist?(p)
           io = PocketXP::VfsReadStream.open(p)
@@ -1351,6 +1518,8 @@ unless defined?(PocketXP::VfsShimInstalled)
 
       def binread(path, *args)
         return __pxp_orig_binread(path, *args) if __pxp_orig_exist?(path)
+        ov = PocketXP::Vfs.__pxp_overlay(path)
+        return __pxp_orig_binread(ov, *args) if ov && __pxp_orig_exist?(ov)
         p = path.to_s
         if PocketXP::Vfs.exist?(p)
           io = PocketXP::VfsReadStream.open(p)
@@ -1368,25 +1537,60 @@ unless defined?(PocketXP::VfsShimInstalled)
 
       def open(path, *args, &block)
         p = path.is_a?(String) || path.respond_to?(:to_path) ? path.to_s : nil
-        mode = args[0].is_a?(String) ? args[0] : 'r'
-        is_read = mode.start_with?('r') && !mode.include?('+')
-        if p && is_read && !__pxp_orig_exist?(p) && PocketXP::Vfs.exist?(p)
-          io = PocketXP::VfsReadStream.open(p)
-          if io.size < 65_536
-            data = io.read
-            io.close
-            io = StringIO.new(data)
+        mode = args[0]
+        is_read = if mode.is_a?(Integer)
+                    (mode & File::WRONLY) == 0 && (mode & File::RDWR) == 0
+                  elsif mode.is_a?(String)
+                    mode.start_with?('r') && !mode.include?('+')
+                  else
+                    true
+                  end
+        if p
+          ov = PocketXP::Vfs.__pxp_overlay(p)
+          if !is_read && ov
+            PocketXP::Vfs.ensure_parent_dirs(ov)
+            return __pxp_orig_open(ov, *args, &block)
           end
-          if block
-            begin
-              return block.call(io)
-            ensure
-              io.close unless io.closed?
+          if is_read && !__pxp_orig_exist?(p)
+            if ov && __pxp_orig_exist?(ov)
+              return __pxp_orig_open(ov, *args, &block)
+            end
+            if PocketXP::Vfs.exist?(p)
+              io = PocketXP::VfsReadStream.open(p)
+              if io.size < 65_536
+                data = io.read
+                io.close
+                io = StringIO.new(data)
+              end
+              if block
+                begin
+                  return block.call(io)
+                ensure
+                  io.close unless io.closed?
+                end
+              end
+              return io
             end
           end
-          return io
         end
         __pxp_orig_open(path, *args, &block)
+      end
+
+      def delete(*paths)
+        mapped = paths.map do |path|
+          ov = PocketXP::Vfs.__pxp_overlay(path)
+          (ov && !__pxp_orig_exist?(path) && __pxp_orig_exist?(ov)) ? ov : path
+        end
+        __pxp_orig_delete(*mapped)
+      end
+
+      def rename(old_path, new_path)
+        ov_old = PocketXP::Vfs.__pxp_overlay(old_path)
+        ov_new = PocketXP::Vfs.__pxp_overlay(new_path)
+        src = (ov_old && !__pxp_orig_exist?(old_path) && __pxp_orig_exist?(ov_old)) ? ov_old : old_path
+        dst = (ov_new && !__pxp_orig_exist?(new_path)) ? ov_new : new_path
+        PocketXP::Vfs.ensure_parent_dirs(dst) if ov_new && dst == ov_new
+        __pxp_orig_rename(src, dst)
       end
     end
   end
@@ -1397,6 +1601,8 @@ unless defined?(PocketXP::VfsShimInstalled)
 
       def binread(path, *args)
         return __pxp_orig_binread(path, *args) if File.__pxp_orig_exist?(path)
+        ov = PocketXP::Vfs.__pxp_overlay(path)
+        return __pxp_orig_binread(ov, *args) if ov && File.__pxp_orig_exist?(ov)
         p = path.to_s
         if PocketXP::Vfs.exist?(p)
           io = PocketXP::VfsReadStream.open(p)
@@ -1416,6 +1622,9 @@ unless defined?(PocketXP::VfsShimInstalled)
 
   if File.respond_to?(:exist?) && !File.respond_to?(:exists?)
     File.singleton_class.send(:alias_method, :exists?, :exist?)
+  end
+  if Dir.respond_to?(:exist?) && !Dir.respond_to?(:exists?)
+    Dir.singleton_class.send(:alias_method, :exists?, :exist?)
   end
 
   # Mirror modules included into IO (e.g., fgetw/fgetdw binary helpers) onto
@@ -1498,6 +1707,14 @@ bool EngineRuntime::init(CRubyVm& vm, std::string* out_error) {
         save_directory_ = game_directory_;
     } else {
         save_directory_ = ".";
+    }
+    while (save_directory_.size() > 1 &&
+           (save_directory_.back() == '/' || save_directory_.back() == '\\') &&
+           save_directory_[save_directory_.size() - 2] != ':') {
+        save_directory_.pop_back();
+    }
+    if (!save_directory_.empty() && save_directory_ != ".") {
+        ensure_parent_dirs(save_directory_ + "/.");
     }
 
     {
@@ -1841,8 +2058,14 @@ bool EngineRuntime::install_vfs_ruby_shim() {
             pxp_define_method(cStream, "readpartial", vfs_stream_readpartial, -1);
             pxp_define_method(cStream, "getbyte", vfs_stream_getbyte, 0);
             pxp_define_method(cStream, "getc", vfs_stream_getbyte, 0);
+            pxp_define_method(cStream, "readbyte", vfs_stream_readchar, 0);
             pxp_define_method(cStream, "readchar", vfs_stream_readchar, 0);
+            pxp_define_method(cStream, "each_byte", vfs_stream_each_byte, 0);
             pxp_define_method(cStream, "gets", vfs_stream_gets, -1);
+            pxp_define_method(cStream, "readline", vfs_stream_readline, -1);
+            pxp_define_method(cStream, "readlines", vfs_stream_readlines, -1);
+            pxp_define_method(cStream, "each_line", vfs_stream_each_line, -1);
+            pxp_define_method(cStream, "each", vfs_stream_each_line, -1);
             pxp_define_method(cStream, "eof?", vfs_stream_eof, 0);
             pxp_define_method(cStream, "eof", vfs_stream_eof, 0);
             pxp_define_method(cStream, "pos", vfs_stream_pos, 0);
@@ -1853,10 +2076,18 @@ bool EngineRuntime::install_vfs_ruby_shim() {
             pxp_define_method(cStream, "size", vfs_stream_size, 0);
             pxp_define_method(cStream, "binmode", vfs_stream_self, 0);
             pxp_define_method(cStream, "binmode?", vfs_stream_true, 0);
+            pxp_define_method(cStream, "flush", vfs_stream_self, 0);
+            pxp_define_method(cStream, "to_io", vfs_stream_self, 0);
             pxp_define_method(cStream, "close", vfs_stream_close, 0);
             pxp_define_method(cStream, "closed?", vfs_stream_closed_p, 0);
         }
         pxp_define_global_function("load_data", streaming_load_data, 1);
+        VALUE mVfs = detail::classes().mPxpVfs;
+        if (!NIL_P(mVfs)) {
+            pxp_define_module_function(mVfs, "archive_mode?", pxp_vfs_archive_mode_p, 0);
+            pxp_define_module_function(mVfs, "save_overlay_path", pxp_vfs_save_overlay_path, 1);
+            pxp_define_module_function(mVfs, "ensure_parent_dirs", pxp_vfs_ensure_parent_dirs, 1);
+        }
     }
     const auto res = vm_->eval(kVfsRubyShim, "(pocketxp_vfs_shim)", 1);
     if (!res.ok) {
@@ -1876,6 +2107,26 @@ bool EngineRuntime::run_single_script(const std::string& name,
 
     std::string script = normalize_script_source(source);
     int eval_line = 1;
+    // Top-level `proc { ... return ... }` is syntactically valid in CRuby 3.1
+    // yet unconditionally raises LocalJumpError when called at runtime (Ruby 1.8
+    // treated Kernel#proc as lambda). Apply just that pass up front when both
+    // keywords appear so legacy DSL definitions work without slowing boot.
+    if (options_.auto_rewrite_ruby18 &&
+        script.find("proc") != std::string::npos &&
+        script.find("return") != std::string::npos) {
+        compat::RewriteOptions proc_opts;
+        proc_opts.rewrite_header_colons = false;
+        proc_opts.rewrite_block_ivars = false;
+        proc_opts.warn_legacy_string_index = false;
+        proc_opts.rewrite_toplevel_proc_return = true;
+        compat::Ruby18Rewriter proc_rewriter(proc_opts);
+        const auto pre = proc_rewriter.rewrite(script);
+        if (pre.modified) {
+            script = pre.code;
+            ++result.scripts_rewritten;
+        }
+    }
+
     pal::RubyEvalResult ev = eval_once(script, eval_line);
     bool rewrite_applied = false;
     bool encoding_applied = false;

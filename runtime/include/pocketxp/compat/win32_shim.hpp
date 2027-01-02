@@ -79,8 +79,15 @@ public:
                              const std::vector<Win32Arg>& args);
 
 private:
+    struct SyntheticAlloc {
+        std::uint32_t base = 0;
+        std::string bytes;
+    };
+
     Win32ShimHost* host_;
     std::set<std::string> warned_keys_;
+    std::vector<SyntheticAlloc> synthetic_allocs_;
+    std::uint32_t next_synthetic_alloc_ = 0x00040000u;
 };
 
 }  // namespace pocketxp::compat

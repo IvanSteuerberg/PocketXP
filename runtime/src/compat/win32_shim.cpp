@@ -15,6 +15,11 @@ namespace {
 
 constexpr std::int64_t kSyntheticWindowHandle = 0x00010001;
 constexpr std::int64_t kSyntheticRegistryHandle = 0x00030001;
+constexpr std::uint32_t kSyntheticAllocBase = 0x00040000u;
+constexpr std::uint32_t kSyntheticAllocLimit = 0x70000000u;
+constexpr std::size_t kMaxSyntheticAllocs = 64u;
+constexpr std::int64_t kHResultFail = -2147467259LL;        // 0x80004005 (E_FAIL)
+constexpr std::int64_t kHResultInvalidArg = -2147024809LL;  // 0x80070057 (E_INVALIDARG)
 constexpr std::int64_t kDefaultLangId = 0x0409;
 constexpr std::int64_t kErrorSuccess = 0;
 constexpr std::int64_t kErrorFileNotFound = 2;
@@ -631,6 +636,7 @@ Win32CallResult Win32ShimDispatcher::dispatch(
             "GetUserDefaultUILanguage", "GetSystemDefaultUILanguage",
             "RegOpenKey",           "RegOpenKeyEx",
             "RegQueryValueEx",      "RegCloseKey",
+            "GetUserName",          "GetUserNameA",
             "GetModuleHandle",      "LoadLibrary",
             "AllocConsole",
             "CreateConsoleScreenBuffer", "SetConsoleActiveScreenBuffer",
@@ -659,9 +665,11 @@ Win32CallResult Win32ShimDispatcher::dispatch(
         }
         return false;
     };
+    bool is_wide_call = false;
     if (func.size() > 1 && (func.back() == 'A' || func.back() == 'W')) {
         const std::string base = func.substr(0, func.size() - 1);
         if (is_known_function(base)) {
+            is_wide_call = (func.back() == 'W');
             func = base;
         }
     }
@@ -686,12 +694,14 @@ Win32CallResult Win32ShimDispatcher::dispatch(
         }
         if (func == "GetCursorPos") {
             std::string* buffer = buffer_arg(args, 0);
-            std::int32_t x = 0;
-            std::int32_t y = 0;
+            std::int32_t x = -1;
+            std::int32_t y = -1;
             if (host_->input != nullptr) {
                 const auto pointer = host_->input->pointer();
-                x = pointer.x;
-                y = pointer.y;
+                if (pointer.in_window) {
+                    x = pointer.x;
+                    y = pointer.y;
+                }
             }
             if (buffer != nullptr) {
                 buffer->assign(8, '\0');
@@ -826,8 +836,19 @@ Win32CallResult Win32ShimDispatcher::dispatch(
             if (args.size() > 1) {
                 if (args[1].mutable_buffer != nullptr) {
                     source = *args[1].mutable_buffer;
-                } else {
+                } else if (!args[1].const_string.empty()) {
                     source = args[1].const_string;
+                } else if (args[1].integer > 0 && args[1].integer <= 0xFFFFFFFFLL) {
+                    const auto src_addr = static_cast<std::uint64_t>(args[1].integer);
+                    for (const auto& alloc : synthetic_allocs_) {
+                        const auto start = static_cast<std::uint64_t>(alloc.base);
+                        const auto end = start + alloc.bytes.size();
+                        if (src_addr >= start && src_addr < end) {
+                            source = std::string_view(alloc.bytes).substr(
+                                static_cast<std::size_t>(src_addr - start));
+                            break;
+                        }
+                    }
                 }
             }
             const std::int64_t raw_length = arg_int(args, 2);
@@ -1031,20 +1052,71 @@ Win32CallResult Win32ShimDispatcher::dispatch(
         if (func == "SHGetFolderPath") {
             std::string* buffer = buffer_arg(args, 4);
             if (buffer != nullptr) {
-                buffer->assign(host_->save_directory);
-                buffer->push_back('\0');
+                if (is_wide_call) {
+                    std::vector<std::uint16_t> units =
+                        utf8_to_utf16_units(host_->save_directory);
+                    units.push_back(0);
+                    buffer->assign(units.size() * 2, '\0');
+                    for (std::size_t i = 0; i < units.size(); ++i) {
+                        write_le16(buffer, i * 2, units[i]);
+                    }
+                } else {
+                    buffer->assign(host_->save_directory);
+                    buffer->push_back('\0');
+                }
             }
             return make_result(0, true);
         }
         if (func == "SHGetKnownFolderPath") {
             std::string* out_ptr = buffer_arg(args, 3);
-            if (out_ptr != nullptr && out_ptr->size() >= 4) {
-                std::fill(out_ptr->begin(), out_ptr->end(), '\0');
+            if (out_ptr == nullptr) {
+                return make_result(kHResultInvalidArg, true);
             }
+            if (out_ptr->size() >= 8) {
+                std::fill(out_ptr->begin(), out_ptr->begin() + 8, '\0');
+            } else if (out_ptr->size() >= 4) {
+                std::fill(out_ptr->begin(), out_ptr->begin() + 4, '\0');
+            }
+            if (host_->save_directory.empty()) {
+                return make_result(kHResultFail, true);
+            }
+            std::vector<std::uint16_t> units =
+                utf8_to_utf16_units(host_->save_directory);
+            units.push_back(0);
+            std::string wide_bytes(units.size() * 2, '\0');
+            for (std::size_t i = 0; i < units.size(); ++i) {
+                write_le16(&wide_bytes, i * 2, units[i]);
+            }
+            const std::uint32_t stride = std::max<std::uint32_t>(
+                4u, (static_cast<std::uint32_t>(wide_bytes.size()) + 3u) & ~3u);
+            if (synthetic_allocs_.size() >= kMaxSyntheticAllocs) {
+                synthetic_allocs_.erase(synthetic_allocs_.begin());
+            }
+            if (next_synthetic_alloc_ < kSyntheticAllocBase ||
+                stride >= kSyntheticAllocLimit ||
+                next_synthetic_alloc_ > kSyntheticAllocLimit - stride) {
+                synthetic_allocs_.clear();
+                next_synthetic_alloc_ = kSyntheticAllocBase;
+            }
+            const std::uint32_t handle = next_synthetic_alloc_;
+            next_synthetic_alloc_ += stride;
+            synthetic_allocs_.push_back(SyntheticAlloc{handle, std::move(wide_bytes)});
+            write_le32(out_ptr, 0, handle);
             return make_result(0, true);
         }
     } else if (dll == "ole32") {
         if (func == "CoTaskMemFree") {
+            const std::int64_t addr = arg_int(args, 0);
+            if (addr > 0 && addr <= 0xFFFFFFFFLL) {
+                const auto handle = static_cast<std::uint32_t>(addr);
+                synthetic_allocs_.erase(
+                    std::remove_if(synthetic_allocs_.begin(),
+                                   synthetic_allocs_.end(),
+                                   [handle](const SyntheticAlloc& a) {
+                                       return a.base == handle;
+                                   }),
+                    synthetic_allocs_.end());
+            }
             return make_result(0, true);
         }
     } else if (dll == "advapi32") {
@@ -1064,6 +1136,36 @@ Win32CallResult Win32ShimDispatcher::dispatch(
         }
         if (func == "RegCloseKey") {
             return make_result(kErrorSuccess, true);
+        }
+        if (func == "GetUserName") {
+            static constexpr const char kUser[] = "Player";
+            std::string* out_buf = buffer_arg(args, 0);
+            std::string* out_len = buffer_arg(args, 1);
+            std::uint32_t cap = 0;
+            if (out_len != nullptr && out_len->size() >= 4) {
+                cap = static_cast<std::uint32_t>(static_cast<std::uint8_t>((*out_len)[0])) |
+                      (static_cast<std::uint32_t>(static_cast<std::uint8_t>((*out_len)[1])) << 8) |
+                      (static_cast<std::uint32_t>(static_cast<std::uint8_t>((*out_len)[2])) << 16) |
+                      (static_cast<std::uint32_t>(static_cast<std::uint8_t>((*out_len)[3])) << 24);
+            }
+            const std::uint32_t needed = static_cast<std::uint32_t>(sizeof(kUser));  // includes NUL
+            if (out_len != nullptr) {
+                write_le32(out_len, 0, needed);
+            }
+            if (out_buf == nullptr || (cap > 0 && cap < needed)) {
+                return make_result(0, true);
+            }
+            if (is_wide_call) {
+                std::vector<std::uint16_t> units = utf8_to_utf16_units(kUser);
+                units.push_back(0);
+                out_buf->assign(units.size() * 2, '\0');
+                for (std::size_t i = 0; i < units.size(); ++i) {
+                    write_le16(out_buf, i * 2, units[i]);
+                }
+            } else {
+                out_buf->assign(kUser, sizeof(kUser));
+            }
+            return make_result(1, true);
         }
     } else if (dll == "msvcrt") {
         if (func == "_read" || func == "_write") {

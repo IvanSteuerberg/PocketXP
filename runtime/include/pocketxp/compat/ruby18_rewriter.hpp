@@ -24,6 +24,7 @@ struct RewriteOptions {
     bool rewrite_header_colons = true;
     bool rewrite_block_ivars = true;
     bool warn_legacy_string_index = true;
+    bool rewrite_toplevel_proc_return = true;
 };
 
 struct RewriteResult {

@@ -1129,6 +1129,16 @@ void test_tilemap_flash_and_sprite_pattern() {
     gfx.update();
     auto sp_add = gfx.snap_to_bitmap();
     CHECK(near_color(sp_add->get_pixel(25, 25), 100, 100, 200, 255, 3));
+
+    // Reassigning the same Bitmap must preserve src_rect; a different Bitmap resets it.
+    sp.set_pattern(nullptr);
+    sp.set_src_rect(Rect(4, 5, 8, 9));
+    sp.set_bitmap(&base_bmp);
+    CHECK(sp.src_rect().x == 4 && sp.src_rect().y == 5 &&
+          sp.src_rect().width == 8 && sp.src_rect().height == 9);
+    sp.set_bitmap(&pat_bmp);
+    CHECK(sp.src_rect().x == 0 && sp.src_rect().y == 0 &&
+          sp.src_rect().width == 8 && sp.src_rect().height == 8);
     sp.dispose();
 }
 

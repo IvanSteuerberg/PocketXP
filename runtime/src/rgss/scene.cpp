@@ -347,6 +347,9 @@ std::array<float, 4> Viewport::effective_tone() const noexcept { return tone_to_
 Sprite::Sprite(GraphicsContext* ctx, Viewport* vp) : Drawable(ctx, vp) {}
 
 void Sprite::set_bitmap(Bitmap* bmp) noexcept {
+    if (bitmap_ == bmp) {
+        return;
+    }
     bitmap_ = bmp;
     if (bitmap_ && !bitmap_->disposed()) {
         src_rect_ = bitmap_->rect();
