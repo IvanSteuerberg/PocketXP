@@ -231,6 +231,9 @@ struct PackOptions {
     CompressionType compress_raw = CompressionType::Lz4;
     CompressionType compress_tex = CompressionType::Lz4;
     std::uint32_t audio_max_rate = 0;  // 0 = keep original sample rate
+    // Optional .sf2 SoundFont used for offline MIDI rendering via fluidsynth.
+    // Empty = auto-detect from mkxp.json (loose directory input) or skip rendering.
+    std::string soundfont_path;
     bool rewrite_ruby18 = false;
     std::string report_json_path;
 };
@@ -256,6 +259,7 @@ struct PackStats {
     std::uint64_t tex_compressed_count = 0;
     std::uint64_t aud_adpcm_count = 0;
     std::uint64_t aud_raw_fallback_count = 0;
+    std::size_t aud_midi_rendered_count = 0;
     std::uint64_t aud_output_bytes = 0;
     std::uint64_t raw_output_bytes = 0;
     std::uint64_t script_patch_count = 0;

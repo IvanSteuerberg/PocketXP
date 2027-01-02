@@ -523,6 +523,58 @@ bool run_ffmpeg_mp3_to_ogg(const std::filesystem::path& in_path,
 #endif
 }
 
+bool run_fluidsynth_to_wav(const std::filesystem::path& in_path,
+                           const std::filesystem::path& out_path,
+                           const std::string& soundfont_path,
+                           std::uint32_t sample_rate) {
+    const std::string in_str = in_path.string();
+    const std::string out_str = out_path.string();
+    const std::string rate_str = std::to_string(sample_rate);
+#if defined(_WIN32)
+    const char* args[] = {
+        "fluidsynth", "-ni",
+        "-F", out_str.c_str(),
+        "-r", rate_str.c_str(),
+        soundfont_path.c_str(),
+        in_str.c_str(),
+        nullptr,
+    };
+    const intptr_t rc = _spawnvp(_P_WAIT, "fluidsynth", args);
+    return rc == 0;
+#else
+    const pid_t pid = fork();
+    if (pid < 0) {
+        return false;
+    }
+    if (pid == 0) {
+        const int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        char* const args[] = {
+            const_cast<char*>("fluidsynth"),
+            const_cast<char*>("-ni"),
+            const_cast<char*>("-F"),
+            const_cast<char*>(out_str.c_str()),
+            const_cast<char*>("-r"),
+            const_cast<char*>(rate_str.c_str()),
+            const_cast<char*>(soundfont_path.c_str()),
+            const_cast<char*>(in_str.c_str()),
+            nullptr,
+        };
+        execvp("fluidsynth", args);
+        _exit(127);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) {
+        return false;
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+#endif
+}
+
 bool decode_via_ffmpeg(const std::uint8_t* data,
                        std::size_t size,
                        std::string_view ext,
@@ -759,7 +811,8 @@ bool pack_audio_asset(const std::uint8_t* data,
                       AudioModeOption mode,
                       AudioPackResult& out,
                       std::string* out_error,
-                      std::uint32_t max_sample_rate) {
+                      std::uint32_t max_sample_rate,
+                      const std::string& soundfont_path) {
     out = {};
     if (data == nullptr || size == 0) {
         if (out_error) {
@@ -769,6 +822,7 @@ bool pack_audio_asset(const std::uint8_t* data,
     }
 
     const std::string ext_l = to_lower_ascii(ext);
+    const bool is_midi = (ext_l == ".mid" || ext_l == ".midi");
     std::uint32_t ogg_loop_start = 0;
     std::uint32_t ogg_loop_len = 0;
     bool ogg_has_loop = false;
@@ -797,6 +851,7 @@ bool pack_audio_asset(const std::uint8_t* data,
     PcmAudio pcm;
     bool decoded = false;
     std::string decode_err;
+    std::string midi_err;
 
     if (ext_l == ".wav") {
         decoded = decode_wav_to_pcm(data, size, pcm, &decode_err);
@@ -814,14 +869,42 @@ bool pack_audio_asset(const std::uint8_t* data,
                                       : std::min(ogg_loop_len, pcm.total_frames - ogg_loop_start);
             }
         }
-    } else if (ext_l == ".mp3" || ext_l == ".mid" || ext_l == ".midi") {
+    } else if (ext_l == ".mp3") {
         decoded = decode_via_ffmpeg(data, size, ext_l, pcm);
+    } else if (is_midi) {
+        if (!soundfont_path.empty()) {
+            const std::uint32_t render_rate = (max_sample_rate > 0) ? max_sample_rate : 44100u;
+            std::vector<std::uint8_t> wav_bytes;
+            std::string render_err;
+            if (render_midi_to_wav_fluidsynth(
+                    data, size, soundfont_path, render_rate, wav_bytes, &render_err)) {
+                std::string wav_err;
+                if (decode_wav_to_pcm(wav_bytes.data(), wav_bytes.size(), pcm, &wav_err)) {
+                    decoded = true;
+                } else {
+                    midi_err = "rendered WAV decode failed: " + wav_err;
+                }
+            } else {
+                midi_err = render_err;
+            }
+        } else {
+            midi_err = "no SoundFont configured (pass --soundfont <path.sf2>)";
+        }
+        if (!decoded) {
+            decoded = decode_via_ffmpeg(data, size, ext_l, pcm);
+        }
     }
 
     if (!decoded) {
         out.payload.assign(data, data + size);
-        out.warning = "kept raw audio (" + ext_l + "): decoder unavailable" +
-                      (decode_err.empty() ? "" : (" [" + decode_err + "]"));
+        if (is_midi) {
+            out.warning = "kept raw audio (" + ext_l + "): MIDI decoder unavailable" +
+                          (midi_err.empty() ? "" : (" [" + midi_err + "]")) +
+                          "; pass --soundfont <path.sf2> with fluidsynth on PATH to render MIDI to AUD_ADPCM";
+        } else {
+            out.warning = "kept raw audio (" + ext_l + "): decoder unavailable" +
+                          (decode_err.empty() ? "" : (" [" + decode_err + "]"));
+        }
         return true;
     }
 
@@ -833,10 +916,119 @@ bool pack_audio_asset(const std::uint8_t* data,
         return false;
     }
     out.converted_to_adpcm = true;
+    out.midi_rendered = is_midi;
     out.sample_rate = pcm.sample_rate;
     out.channels = pcm.channels;
     out.loop_start = pcm.loop_start;
     out.loop_length = pcm.loop_length;
+    return true;
+}
+
+bool render_midi_to_wav_fluidsynth(const std::uint8_t* data,
+                                   std::size_t size,
+                                   const std::string& soundfont_path,
+                                   std::uint32_t sample_rate,
+                                   std::vector<std::uint8_t>& out_wav,
+                                   std::string* out_error) {
+    out_wav.clear();
+    if (data == nullptr || size == 0) {
+        if (out_error) {
+            *out_error = "empty MIDI buffer";
+        }
+        return false;
+    }
+    if (soundfont_path.empty()) {
+        if (out_error) {
+            *out_error = "no SoundFont configured (pass --soundfont <path.sf2>)";
+        }
+        return false;
+    }
+    std::error_code sf_ec;
+    if (!std::filesystem::is_regular_file(std::filesystem::path(soundfont_path), sf_ec)) {
+        if (out_error) {
+            *out_error = "SoundFont file not found: " + soundfont_path;
+        }
+        return false;
+    }
+    if (sample_rate == 0) {
+        sample_rate = 44100;
+    }
+
+    static std::atomic<std::uint64_t> counter{0};
+    const std::uint64_t id = ++counter;
+#if defined(_WIN32)
+    const unsigned long pid_part = static_cast<unsigned long>(_getpid());
+#else
+    const unsigned long pid_part = static_cast<unsigned long>(getpid());
+#endif
+    const std::string suffix = std::to_string(pid_part) + "_" + std::to_string(id);
+    const auto tmp_dir = std::filesystem::temp_directory_path();
+    const auto in_path = tmp_dir / ("pxp_pack_midi_in_" + suffix + ".mid");
+    const auto out_path = tmp_dir / ("pxp_pack_midi_out_" + suffix + ".wav");
+
+    struct Cleanup {
+        std::filesystem::path a, b;
+        ~Cleanup() {
+            std::error_code ec;
+            std::filesystem::remove(a, ec);
+            std::filesystem::remove(b, ec);
+        }
+    } cleanup{in_path, out_path};
+
+    {
+        std::ofstream ofs(in_path, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            if (out_error) {
+                *out_error = "failed to create temporary MIDI input file";
+            }
+            return false;
+        }
+        ofs.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
+        if (!ofs) {
+            if (out_error) {
+                *out_error = "failed to write temporary MIDI input file";
+            }
+            return false;
+        }
+    }
+
+    if (!run_fluidsynth_to_wav(in_path, out_path, soundfont_path, sample_rate)) {
+        if (out_error) {
+            *out_error = "fluidsynth failed to render MIDI (is fluidsynth installed on PATH and the SoundFont valid?)";
+        }
+        return false;
+    }
+
+    std::ifstream ifs(out_path, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+        if (out_error) {
+            *out_error = "fluidsynth did not produce a WAV output file";
+        }
+        return false;
+    }
+    const auto out_size = ifs.tellg();
+    if (out_size <= 0) {
+        if (out_error) {
+            *out_error = "fluidsynth produced an empty WAV file";
+        }
+        return false;
+    }
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(out_size));
+    ifs.seekg(0, std::ios::beg);
+    ifs.read(reinterpret_cast<char*>(bytes.data()), out_size);
+    if (!ifs) {
+        if (out_error) {
+            *out_error = "failed to read fluidsynth WAV output";
+        }
+        return false;
+    }
+    if (bytes.size() < 4 || std::memcmp(bytes.data(), "RIFF", 4) != 0) {
+        if (out_error) {
+            *out_error = "fluidsynth output is not a valid RIFF WAV stream";
+        }
+        return false;
+    }
+    out_wav = std::move(bytes);
     return true;
 }
 
