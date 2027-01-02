@@ -4,7 +4,7 @@ title: Audio and Input Specification
 description: Core 2 ndsp DSP-ADPCM/Tremor audio streaming, unified SE LRU cache, archive audio temp-file safety, 3DS HID mapping, bottom HUD 2x turbo deck, touch-to-mouse, and swkbd integration.
 tags: [audio, ndsp, adpcm, input, touch, mouse, 3ds]
 status: active
-generated: { by: "antigravity/pocketxp-architect", at: "2027-01-02T04:30:00Z" }
+generated: { by: "antigravity/pocketxp-architect", at: "2027-01-02T12:05:00Z" }
 sources:
   - id: hardware-3ds
     resource: ./hardware-3ds.md
@@ -25,7 +25,7 @@ To avoid stealing ARM11 cycles from the CRuby VM on Core 0, PocketXP runs audio 
 | :--- | :---: | :--- |
 | **BGM** | 2 (L/R stereo) | Double-buffered `ndspWaveBuf` streaming in `linearAlloc`. Supports `fade`, `volume`, `pitch` (`ndspChnSetRate`), and `LOOPSTART`/`LOOPLENGTH`. |
 | **BGS** | 2 (L/R stereo) | Independent ambient loop stream with identical loop/fade controls. |
-| **ME** | 2 (L/R stereo) | One-shot fanfare; temporarily pauses/ducks BGM and resumes cleanly on completion. |
+| **ME** | 2 (L/R stereo) | One-shot fanfare; temporarily pauses/ducks BGM and resumes cleanly on completion (including unducking BGM safely if an ME open fails). |
 | **SE** | 18 (ch `6..23`) | Short clips cached in a unified `linearAlloc` LRU pool (PCM16 or mono DSP-ADPCM) for zero-latency polyphonic playback; LRU voice steal when all 18 are busy. |
 
 ## Supported Formats
@@ -33,9 +33,14 @@ To avoid stealing ARM11 cycles from the CRuby VM on Core 0, PocketXP runs audio 
 1. **DSP-ADPCM (`AUD_ADPCM` in `.pxp`, primary):** Hardware-decoded directly by the 3DS DSP (`NDSP_FORMAT_MONO_ADPCM` paired for stereo, supplying 16 predictor coefficients via `ndspChnSetAdpcmCoefs`) at near-zero ARM11 CPU cost.[^libctru-ndsp] See [PXP Archive Format (v1)](../specs/pxp-archive-format.md).
 2. **OGG Vorbis (direct mode & hybrid fallback):** Decoded on Core 2 via integer-only `libvorbisidec` (Tremor) from `3ds-portlibs` (or `libvorbisfile` on host), honoring Vorbis comment tags `LOOPSTART` and `LOOPLENGTH` with 64-bit loop-boundary clamping and a bounded `OV_HOLE` retry cap (max 8 consecutive holes) to prevent stalls on corrupt streams.
 3. **WAV PCM:** Streamed or cached directly as `NDSP_FORMAT_MONO_PCM16` / `NDSP_FORMAT_STEREO_PCM16`.
-4. **MIDI:** Not synthesized in real time on 3DS (SoundFont RAM/CPU cost is prohibitive); offline pre-rendering prior to `.pxp` packing is recommended.
+4. **MIDI (offline SoundFont pre-render):** Not synthesized in real time on 3DS (SoundFont RAM/CPU cost is prohibitive). `pxp-pack` optionally renders `.mid`/`.midi` assets offline to `AUD_ADPCM` via `fluidsynth` when `--soundfont <path.sf2>` is supplied (or auto-detected from `mkxp.json`'s `midiSoundFont` field), skipping `.sf2` files from the output `.pxp`.
 
 All `ndspWaveBuf` payloads MUST be allocated via `linearAlloc` and flushed with `DSP_FlushDataCache` (rounded to full frame/cache bounds for ADPCM streams) prior to `ndspChnWaveBufAdd`.[^libctru-ndsp] Both cached SE buffers (`borrowed_linear_buf`) and per-voice ADPCM SE buffers (`owned_linear_buf`) defer `linearFree` by 15 ms after `ndspChnWaveBufClear` whenever a DSP voice may still be performing DMA, eliminating DSP DMA use-after-free races; `AUD_ADPCM` streams honor `start_pos_samples` via frame-aligned `AdpcmBlockStreamer::seek_sample`, and live audio metrics are exposed via atomic telemetry getters.
+
+## 3DS Hardware Lifecycle (`aptHook` & `dspfirm.cdc`)
+
+* **Sleep / Lid-Close / HOME Menu Safety:** `runtime/src/main_3ds.cpp` registers a scoped `aptHook` (`AptHookGuard`) that pauses all active DSP streams on `APTHOOK_ONSUSPEND` / `APTHOOK_ONSLEEP` (`audio.pause_all()`) and resumes cleanly on `APTHOOK_ONRESTORE` / `APTHOOK_ONWAKEUP` (`audio.resume_all()`, `engine.graphics_context().frame_reset()`, and `FrameTimingSmoother::reset_clock(osGetTime())`), preventing DSP audio glitches and delta-time spikes across suspend/resume cycles.
+* **Missing DSP Firmware Hint (`sdmc:/3ds/dspfirm.cdc`):** When `ndspInit()` fails or `sdmc:/3ds/dspfirm.cdc` is absent (`audio_hw == 0`), PocketXP continues running silently and displays an explicit hint in both the game picker and the bottom HUD (`AUD OFF (NO DSPFIRM) /3DS/DSPFIRM.CDC`, or `NO DSP` in the collapsed status bar).
 
 ## Unified `AUD_ADPCM` SE LRU Cache
 
