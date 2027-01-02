@@ -1626,6 +1626,19 @@ VALUE pxp_bottom_touch_released_p(VALUE self) {
     return eng->input_backend().raw_touch().released ? Qtrue : Qfalse;
 }
 
+VALUE pxp_bottom_pulse_button(VALUE self, VALUE btn_val) {
+    EngineRuntime* eng = detail::require_engine();
+    if (!bottom_screen_is_effectively_active(self, eng)) {
+        return Qfalse;
+    }
+    const std::int32_t raw = detail::rb_to_i32(btn_val);
+    if (raw < 0 || raw > 31) {
+        return Qfalse;
+    }
+    eng->input_backend().inject_button_pulse(static_cast<pal::Button>(raw));
+    return Qtrue;
+}
+
 VALUE pxp_bottom_create_bitmap(VALUE self) {
     VALUE args[2] = {
         INT2NUM(EngineRuntime::kBottomScreenWidth),
@@ -2508,6 +2521,7 @@ bool EngineRuntime::init(CRubyVm& vm, std::string* out_error) {
             pxp_define_singleton_method(mBottom, "touch_pressed?", pxp_bottom_touch_pressed_p, 0);
             pxp_define_singleton_method(mBottom, "touch_triggered?", pxp_bottom_touch_triggered_p, 0);
             pxp_define_singleton_method(mBottom, "touch_released?", pxp_bottom_touch_released_p, 0);
+            pxp_define_singleton_method(mBottom, "pulse_button", pxp_bottom_pulse_button, 1);
         }
         const auto ares = vm_->eval(kAutosaveRubyModule, "(pocketxp_autosave)", 1);
         if (!ares.ok) {

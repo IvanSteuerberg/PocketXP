@@ -2253,6 +2253,158 @@ $pxp_fx_e2e_ok = true
         eng.shutdown();
     }
 
+    // 2p. Official Dual-Screen Plugin SDK Example Plugins E2E:
+    // Loads the real MIT example plugins from examples/plugins/ plus a broken plugin to verify
+    // BottomScreen rendering, dirty-signature caching, touch shortcuts, custom autosave guard,
+    // and error isolation.
+#ifdef POCKETXP_SOURCE_DIR
+    {
+        const fs::path ex_src_dir = fs::path(POCKETXP_SOURCE_DIR) / "examples" / "plugins";
+        const fs::path ex_proj = temp_root / "example_plugins_e2e";
+        const fs::path ex_plugins_dir = ex_proj / "sd_plugins";
+        const fs::path ex_save_dir = ex_proj / "saves";
+        fs::create_directories(ex_proj / "Data", ec);
+        fs::create_directories(ex_plugins_dir, ec);
+        fs::create_directories(ex_save_dir, ec);
+
+        // Copy all 3 official example plugins + 1 deliberately broken plugin to test isolation.
+        const std::vector<std::string> ex_files = {
+            "01_rpg_party_hud_template.rb",
+            "02_touch_shortcuts_pad.rb",
+            "03_autosave_custom_guard.rb",
+        };
+        for (const auto& name : ex_files) {
+            const fs::path src = ex_src_dir / name;
+            CHECK(fs::exists(src), "example-plugins: source file exists");
+            fs::copy_file(src, ex_plugins_dir / name, fs::copy_options::overwrite_existing, ec);
+        }
+        write_text_file(ex_plugins_dir / "99_broken_isolation_check.rb",
+                        "raise 'intentional plugin crash for isolation test'\n");
+
+        write_text_file(ex_proj / "Game.ini", "[Game]\nTitle=PluginSdkE2E\nScripts=Data/Scripts.rxdata\n");
+        const std::string boot_rb = R"RUBY(
+class Scene_Map; end
+ActorStub = Struct.new(:name, :level, :hp, :maxhp, :sp, :maxsp)
+PartyStub = Struct.new(:actors, :gold)
+MapStub   = Struct.new(:map_id, :display_name)
+$scene = Scene_Map.new
+$game_party = PartyStub.new([ActorStub.new('Aria', 12, 85, 100, 30, 50)], 450)
+$game_map   = MapStub.new(7, 'Harbor Town')
+$game_switches = { 99 => false }
+)RUBY";
+        write_text_file(ex_proj / "Data" / "boot_stub.rb", boot_rb);
+        const auto enc = vm.eval(
+            "require 'zlib'\n"
+            "src = File.__pxp_orig_open('" + (ex_proj / "Data" / "boot_stub.rb").string() + "', 'rb') { |f| f.read }\n"
+            "data = [[1, 'Setup', Zlib::Deflate.deflate(src)], [2, 'Main', Zlib::Deflate.deflate('true')]]\n"
+            "File.__pxp_orig_open('" + (ex_proj / "Data" / "Scripts.rxdata").string() + "', 'wb') { |f| f.write(Marshal.dump(data)) }\n",
+            "(pack_ex_plugin_scripts)", 1);
+        CHECK(enc.ok, "example-plugins: packed Scripts.rxdata");
+
+        pocketxp::platform::host::GraphicsHeadlessBackend gfx;
+        gfx.set_bottom_screen_available(true);
+        pocketxp::host::AudioHeadless audio;
+        pocketxp::host::InputHeadless input;
+        pocketxp::ruby::EngineOptions opts;
+        opts.game_path = ex_proj.string();
+        opts.save_dir = ex_save_dir.string();
+        opts.plugins_dir = ex_plugins_dir.string();
+        opts.game_slug = "plugin_sdk_demo";
+        opts.enable_plugins = true;
+        opts.max_frames = 40;
+
+        pocketxp::ruby::EngineRuntime eng(gfx, audio, input, std::move(opts));
+        std::string err;
+        CHECK(eng.init(vm, &err), "example-plugins: engine init succeeded");
+        const auto res = eng.boot_and_run_scripts();
+        CHECK(res.ok, "example-plugins: boot succeeded despite broken 4th plugin");
+        CHECK(eng.loaded_plugins().size() == 3, "example-plugins: all 3 valid example plugins loaded");
+        CHECK(eng.plugin_errors().size() == 1, "example-plugins: broken 4th plugin isolated cleanly");
+
+        // 1. Verify Plugin 02 (TouchShortcutsPad) owns BottomScreen, renders, and pulses Input::X + SAVE!
+        auto ev = eng.eval(R"RUBY(
+          raise 'TouchShortcutsPad missing' unless defined?(PocketXPExamples::TouchShortcutsPad)
+          raise 'BottomScreen not active' unless PocketXP::BottomScreen.active?
+          Graphics.update
+          true
+        )RUBY", "(ex_plug_02_draw)", 1);
+        CHECK(ev.ok, "example-plugins: Plugin 02 active and drew to BottomScreen");
+        CHECK(gfx.bottom_screen_upload_count() >= 1, "example-plugins: BottomScreen uploaded RGBA frame");
+
+        // Tap MENU tile (x=50, y=80) -> triggers tap_count==1 & pulses Input::X on next frame!
+        input.set_touch(true, 50, 80);
+        ev = eng.eval(R"RUBY(
+          Graphics.update
+          raise 'MENU tile not triggered' unless PocketXPExamples::TouchShortcutsPad.last_triggered == :menu
+          raise 'tap_count mismatch' unless PocketXPExamples::TouchShortcutsPad.tap_count == 1
+          true
+        )RUBY", "(ex_plug_02_tap_menu)", 1);
+        CHECK(ev.ok, "example-plugins: Plugin 02 MENU tile handled touch");
+
+        // Release touch -> verify pulsed Input::X is visible on the next frame!
+        input.set_touch(false, 50, 80);
+        ev = eng.eval(R"RUBY(
+          Graphics.update
+          raise 'pulsed Input::X not delivered' unless Input.trigger?(Input::X)
+          true
+        )RUBY", "(ex_plug_02_pulse_x)", 1);
+        CHECK(ev.ok, "example-plugins: Plugin 02 pulsed Input::X cleanly");
+
+        // 2. Verify Plugin 03 (AutosaveCustomGuard) blocks when party KO'd or cutscene switch on,
+        //    and writes CustomAutosave.rxdata cleanly when safe!
+        ev = eng.eval(R"RUBY(
+          $game_party.actors[0].hp = 0
+          ok_ko = PocketXP::Autosave.trigger_now(true)
+          raise 'should block when KO' if ok_ko
+          raise 'wrong block reason' unless PocketXPExamples::AutosaveCustomGuard.last_blocked_reason == :party_ko
+
+          $game_party.actors[0].hp = 85
+          $game_switches[99] = true
+          ok_cs = PocketXP::Autosave.trigger_now(true)
+          raise 'should block during cutscene' if ok_cs
+          raise 'wrong cutscene reason' unless PocketXPExamples::AutosaveCustomGuard.last_blocked_reason == :cutscene_switch
+
+          $game_switches[99] = false
+          ok_safe = PocketXP::Autosave.trigger_now(true)
+          raise 'safe autosave failed' unless ok_safe
+          raise 'saves_completed mismatch' unless PocketXPExamples::AutosaveCustomGuard.saves_completed == 1
+          true
+        )RUBY", "(ex_plug_03_guard)", 1);
+        CHECK(ev.ok, "example-plugins: Plugin 03 custom autosave guard verified");
+        CHECK(fs::exists(ex_save_dir / "CustomAutosave.rxdata"),
+              "example-plugins: Plugin 03 wrote CustomAutosave.rxdata");
+
+        // 3. Switch BottomScreen back to Plugin 01 (RpgPartyHud) and verify dirty-signature caching & touch!
+        ev = eng.eval(R"RUBY(
+          PocketXP::BottomScreen.bitmap = PocketXPExamples::RpgPartyHud.canvas
+          PocketXPExamples::RpgPartyHud.refresh!
+          Graphics.update
+          true
+        )RUBY", "(ex_plug_01_attach)", 1);
+        CHECK(ev.ok, "example-plugins: Plugin 01 attached and rendered RPG party HUD");
+        const std::uint64_t uploads_after_first = gfx.bottom_screen_upload_count();
+        ev = eng.eval("Graphics.update; true", "(ex_plug_01_idle)", 1);
+        CHECK(ev.ok && gfx.bottom_screen_upload_count() == uploads_after_first,
+              "example-plugins: Plugin 01 skipped GPU re-upload on unchanged idle frame");
+
+        // Mutate party gold -> Plugin 01 detects signature change and redraws!
+        ev = eng.eval("$game_party.gold = 999; Graphics.update; true", "(ex_plug_01_dirty)", 1);
+        CHECK(ev.ok && gfx.bottom_screen_upload_count() > uploads_after_first,
+              "example-plugins: Plugin 01 redrew & re-uploaded when party gold changed");
+
+        // Cleanup bitmaps & shut down cleanly.
+        ev = eng.eval(R"RUBY(
+          PocketXP::Autosave.clear_callback
+          PocketXP::BottomScreen.bitmap = nil
+          PocketXPExamples::RpgPartyHud.canvas.dispose if PocketXPExamples::RpgPartyHud.canvas
+          PocketXPExamples::TouchShortcutsPad.canvas.dispose if PocketXPExamples::TouchShortcutsPad.canvas
+          true
+        )RUBY", "(ex_plug_cleanup)", 1);
+        CHECK(ev.ok, "example-plugins: cleanup succeeded");
+        eng.shutdown();
+    }
+#endif
+
     vm.shutdown();
     fs::remove_all(temp_root, ec);
 

@@ -163,6 +163,9 @@ else()
             pocketxp_audio_input
             pocketxp_compat
         )
+        target_compile_definitions(pocketxp_ruby_rgss_e2e_test PRIVATE
+            POCKETXP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+        )
         pocketxp_set_warnings(pocketxp_ruby_rgss_e2e_test)
 
         add_test(NAME pocketxp_version_smoke COMMAND pocketxp_smoke_test)
