@@ -23,6 +23,7 @@
 #include "3ds/audio_ndsp.hpp"
 #include "3ds/graphics_citro3d.hpp"
 #include "3ds/input_3ds.hpp"
+#include "pocketxp/config/user_config.hpp"
 #include "pocketxp/core/frame_timing.hpp"
 #include "pocketxp/ruby/engine.hpp"
 #include "sprite2d_embedded.h"
@@ -44,9 +45,11 @@ constexpr const char* kLogPath = "sdmc:/pocketxp_3ds.log";
 constexpr const char* kAutorunPath = "sdmc:/pocketxp_3ds_autorun";
 constexpr const char* kDefaultScreenshotPath = "sdmc:/pocketxp_3ds_frame.png";
 constexpr const char* kBaseDir = "sdmc:/3ds/pocketxp";
+constexpr const char* kConfigIniPath = "sdmc:/3ds/pocketxp/config.ini";
 constexpr const char* kBootPxpPath = "sdmc:/3ds/pocketxp/boot.pxp";
 constexpr const char* kGamesDir = "sdmc:/3ds/pocketxp/games";
 constexpr const char* kSavesDir = "sdmc:/3ds/pocketxp/saves";
+constexpr const char* kPluginsDir = "sdmc:/3ds/pocketxp/plugins";
 constexpr const char* kDspFirmPath = "sdmc:/3ds/dspfirm.cdc";
 
 class DeviceLogger {
@@ -207,10 +210,18 @@ struct AutorunConfig {
     std::uint64_t max_frames = 60;
     std::string game_path = kBootPxpPath;
     std::string screenshot_path = kDefaultScreenshotPath;
+    bool has_hud_expanded = false;
     bool hud_expanded = true;
+    bool has_stretch = false;
     bool stretch_top_screen = false;
+    bool has_smooth = false;
     bool smooth_scaling = true;
+    bool has_turbo = false;
     bool turbo_mode = false;
+    bool has_touch_relative = false;
+    bool touch_relative = false;
+    bool has_autosave_minutes = false;
+    std::uint32_t autosave_minutes = 0;
 };
 
 AutorunConfig load_autorun_config() {
@@ -235,14 +246,30 @@ AutorunConfig load_autorun_config() {
             cfg.game_path = val;
         } else if (key == "screenshot" && !val.empty()) {
             cfg.screenshot_path = val;
-        } else if (key == "hud" && !val.empty()) {
+        } else if ((key == "hud" || key == "hud_expanded") && !val.empty()) {
+            cfg.has_hud_expanded = true;
             cfg.hud_expanded = (val != "0" && lower_ascii(val) != "false");
         } else if (key == "stretch" && !val.empty()) {
-            cfg.stretch_top_screen = (val == "1" || lower_ascii(val) == "true");
+            cfg.has_stretch = true;
+            const std::string lv = lower_ascii(val);
+            cfg.stretch_top_screen = (lv == "1" || lv == "true" || lv == "full");
         } else if (key == "smooth" && !val.empty()) {
-            cfg.smooth_scaling = (val != "0" && lower_ascii(val) != "false");
+            cfg.has_smooth = true;
+            const std::string lv = lower_ascii(val);
+            cfg.smooth_scaling = (lv != "0" && lv != "false" && lv != "sharp");
         } else if (key == "turbo" && !val.empty()) {
-            cfg.turbo_mode = (val != "0" && lower_ascii(val) != "false");
+            cfg.has_turbo = true;
+            const std::string lv = lower_ascii(val);
+            cfg.turbo_mode = (lv != "0" && lv != "false" && lv != "1x");
+        } else if (key == "touch_mode" && !val.empty()) {
+            cfg.has_touch_relative = true;
+            const std::string lv = lower_ascii(val);
+            cfg.touch_relative = (lv == "rel" || lv == "relative");
+        } else if ((key == "autosave_minutes" || key == "autosave") && !val.empty()) {
+            cfg.has_autosave_minutes = true;
+            const unsigned long parsed = std::strtoul(val.c_str(), nullptr, 10);
+            cfg.autosave_minutes = pocketxp::config::normalize_autosave_minutes(
+                static_cast<std::uint32_t>(std::min<unsigned long>(parsed, 60UL)));
         }
     }
     std::fclose(fp);
@@ -907,7 +934,19 @@ int main(int argc, char* argv[]) {
     pocketxp::platform3ds::AudioNdsp audio;
     pocketxp::platform3ds::Input3ds input;
 
-    bool hud_expanded = autorun.enabled ? autorun.hud_expanded : true;
+    pocketxp::config::UserConfig user_cfg;
+    const bool cfg_loaded = pocketxp::config::load_user_config_file(kConfigIniPath, user_cfg);
+    logger.logf("config_ini loaded=%d path=%s stretch=%d smooth=%d turbo=%d touch=%s hud=%d autosave=%u plugins=%d",
+                cfg_loaded ? 1 : 0, kConfigIniPath,
+                user_cfg.stretch ? 1 : 0, user_cfg.smooth ? 1 : 0,
+                user_cfg.turbo ? 1 : 0, user_cfg.touch_relative ? "rel" : "abs",
+                user_cfg.hud_expanded ? 1 : 0,
+                static_cast<unsigned int>(user_cfg.autosave_minutes),
+                user_cfg.plugins_enabled ? 1 : 0);
+
+    bool hud_expanded = (autorun.enabled && autorun.has_hud_expanded)
+                            ? autorun.hud_expanded
+                            : user_cfg.hud_expanded;
     bool hud_dirty = true;
     bool user_exit_requested = false;
     u32 prev_held = 0;
@@ -915,8 +954,17 @@ int main(int argc, char* argv[]) {
     frame_smoother.reset_clock(osGetTime());
     BottomHudRenderer hud_renderer;
 
-    gfx.set_stretch_top_screen(autorun.enabled ? autorun.stretch_top_screen : false);
-    gfx.set_smooth_scaling(autorun.enabled ? autorun.smooth_scaling : true);
+    gfx.set_stretch_top_screen((autorun.enabled && autorun.has_stretch)
+                                   ? autorun.stretch_top_screen
+                                   : user_cfg.stretch);
+    gfx.set_smooth_scaling((autorun.enabled && autorun.has_smooth)
+                               ? autorun.smooth_scaling
+                               : user_cfg.smooth);
+    const bool init_touch_rel = (autorun.enabled && autorun.has_touch_relative)
+                                    ? autorun.touch_relative
+                                    : user_cfg.touch_relative;
+    input.set_touch_mouse_mode(init_touch_rel ? pocketxp::pal::TouchMouseMode::Relative
+                                              : pocketxp::pal::TouchMouseMode::Absolute);
 
     pocketxp::ruby::EngineRuntime* engine_ptr = nullptr;
     AptLifecycleContext apt_ctx{};
@@ -927,13 +975,37 @@ int main(int argc, char* argv[]) {
     apt_ctx.hud_dirty = &hud_dirty;
     AptHookGuard apt_guard(apt_ctx);
 
-    bool turbo_mode = autorun.enabled ? autorun.turbo_mode : false;
+    bool turbo_mode = (autorun.enabled && autorun.has_turbo)
+                          ? autorun.turbo_mode
+                          : user_cfg.turbo;
+    std::uint32_t autosave_minutes = (autorun.enabled && autorun.has_autosave_minutes)
+                                         ? autorun.autosave_minutes
+                                         : user_cfg.autosave_minutes;
+    (void)autosave_minutes;
+
+    auto persist_user_config = [&]() {
+        if (autorun.enabled) {
+            return;
+        }
+        user_cfg.stretch = gfx.stretch_top_screen();
+        user_cfg.smooth = gfx.smooth_scaling();
+        user_cfg.turbo = turbo_mode;
+        user_cfg.touch_relative =
+            (input.touch_mouse_mode() == pocketxp::pal::TouchMouseMode::Relative);
+        user_cfg.hud_expanded = hud_expanded;
+        user_cfg.autosave_minutes = autosave_minutes;
+        if (!pocketxp::config::save_user_config_file(kConfigIniPath, user_cfg)) {
+            logger.logf("[config] failed to save %s", kConfigIniPath);
+        }
+    };
+
     auto apply_turbo_mode = [&](bool enabled) {
         turbo_mode = enabled;
         if (engine_ptr && engine_ptr->is_initialized()) {
             engine_ptr->graphics_context().set_turbo_mode(turbo_mode);
         }
         logger.logf("[hud] turbo=%d", turbo_mode ? 1 : 0);
+        persist_user_config();
         hud_dirty = true;
     };
     auto push_hud = [&](std::uint64_t frame_idx) {
@@ -1057,11 +1129,13 @@ int main(int argc, char* argv[]) {
             gfx.set_stretch_top_screen(!gfx.stretch_top_screen());
             logger.logf("hotkey L+R+SELECT -> scaling=%s",
                         gfx.stretch_top_screen() ? "Full" : "Aspect-Fit");
+            persist_user_config();
             hud_dirty = true;
         } else if (!(held & (KEY_L | KEY_R)) && (down & KEY_SELECT)) {
             hud_expanded = !hud_expanded;
             input.set_touch_blocked_rect(hud_expanded, 0, kHudDeckMinY, 320, 240 - kHudDeckMinY);
             logger.logf("hotkey SELECT -> hud=%s", hud_expanded ? "expanded" : "collapsed");
+            persist_user_config();
             hud_dirty = true;
         }
         if ((held & KEY_L) && (held & KEY_R) && (down & KEY_Y)) {
@@ -1077,10 +1151,12 @@ int main(int argc, char* argv[]) {
             if (kBtnScale.contains(tx, ty)) {
                 gfx.set_stretch_top_screen(!gfx.stretch_top_screen());
                 logger.logf("hud_btn -> scaling=%s", gfx.stretch_top_screen() ? "Full" : "Aspect-Fit");
+                persist_user_config();
                 hud_dirty = true;
             } else if (kBtnFilter.contains(tx, ty)) {
                 gfx.set_smooth_scaling(!gfx.smooth_scaling());
                 logger.logf("hud_btn -> filter=%s", gfx.smooth_scaling() ? "Smooth" : "Sharp");
+                persist_user_config();
                 hud_dirty = true;
             } else if (kBtnTurbo.contains(tx, ty)) {
                 apply_turbo_mode(!turbo_mode);
@@ -1092,11 +1168,13 @@ int main(int argc, char* argv[]) {
                 input.set_touch_mouse_mode(next_mode);
                 logger.logf("hud_btn -> touch=%s",
                             next_mode == pocketxp::pal::TouchMouseMode::Absolute ? "Absolute" : "Relative");
+                persist_user_config();
                 hud_dirty = true;
             } else if (kBtnHide.contains(tx, ty)) {
                 hud_expanded = false;
                 input.set_touch_blocked_rect(false, 0, 0, 0, 0);
                 logger.logf("hud_btn -> hud=collapsed");
+                persist_user_config();
                 hud_dirty = true;
             } else if (kBtnExit.contains(tx, ty)) {
                 logger.logf("hud_btn -> EXIT requested at frame %llu",

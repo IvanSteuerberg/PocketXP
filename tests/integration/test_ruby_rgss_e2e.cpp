@@ -1487,6 +1487,83 @@ int main(int argc, char* argv[]) {
         engine.shutdown();
     }
 
+    // 2j. Verify Ruby atomic save protection (.tmp staging, .bak1..3 rolling backups, crash safety).
+    {
+        const fs::path atomic_save_dir = temp_root / "atomic_ruby_saves";
+        fs::remove_all(atomic_save_dir, ec);
+        fs::create_directories(atomic_save_dir, ec);
+
+        pocketxp::platform::host::GraphicsHeadlessBackend gfx;
+        pocketxp::host::AudioHeadless audio;
+        pocketxp::host::InputHeadless input;
+        pocketxp::ruby::EngineOptions opts;
+        opts.game_path = pxp_path.string();
+        opts.save_dir = atomic_save_dir.string();
+        opts.max_frames = 5;
+        pocketxp::ruby::EngineRuntime engine(gfx, audio, input, std::move(opts));
+        std::string init_err;
+        CHECK(engine.init(vm, &init_err), "atomic-save-e2e: engine.init");
+        const auto ev = engine.eval(R"RUBY(
+          save_dir = System.data_directory
+          # 1. save_data rotates .bak1..3 atomically
+          save_data({ step: 1 }, 'SlotA.rxdata')
+          save_data({ step: 2 }, 'SlotA.rxdata')
+          save_data({ step: 3 }, 'SlotA.rxdata')
+          save_data({ step: 4 }, 'SlotA.rxdata')
+          raise 'save_data live mismatch' unless load_data('SlotA.rxdata')[:step] == 4
+          slot_a = "#{save_dir}/SlotA.rxdata"
+          raise 'missing bak1' unless File.exist?("#{slot_a}.bak1")
+          raise 'missing bak2' unless File.exist?("#{slot_a}.bak2")
+          raise 'missing bak3' unless File.exist?("#{slot_a}.bak3")
+          raise 'leftover tmp' if File.exist?("#{slot_a}.tmp")
+          raise 'bak1 content mismatch' unless Marshal.load(File.binread("#{slot_a}.bak1"))[:step] == 3
+          raise 'bak2 content mismatch' unless Marshal.load(File.binread("#{slot_a}.bak2"))[:step] == 2
+          raise 'bak3 content mismatch' unless Marshal.load(File.binread("#{slot_a}.bak3"))[:step] == 1
+
+          # 2. File.open block form + mid-write exception leaves previous save untouched
+          slot_b = "#{save_dir}/SlotB.rxdata"
+          File.open(slot_b, 'wb') { |f| f.write('GOOD_V1') }
+          File.open(slot_b, 'wb') { |f| f.write('GOOD_V2') }
+          begin
+            File.open(slot_b, 'wb') do |f|
+              f.write('PARTIAL_CORRUPT')
+              raise 'simulated power loss'
+            end
+          rescue RuntimeError
+          end
+          raise 'crash corrupted live save' unless File.binread(slot_b) == 'GOOD_V2'
+          raise 'crash corrupted bak1' unless File.binread("#{slot_b}.bak1") == 'GOOD_V1'
+          raise 'crash left tmp behind' if File.exist?("#{slot_b}.tmp")
+
+          # 3. File.open non-block form commits on close, and File.binwrite rotates cleanly
+          f = File.open(slot_b, 'wb')
+          f.write('GOOD_V3')
+          # Before close, live file is still GOOD_V2!
+          raise 'non-block write leaked before close' unless File.binread(slot_b) == 'GOOD_V2'
+          f.close
+          raise 'non-block close did not commit' unless File.binread(slot_b) == 'GOOD_V3'
+          raise 'non-block close did not rotate bak1' unless File.binread("#{slot_b}.bak1") == 'GOOD_V2'
+
+          File.binwrite(slot_b, 'GOOD_V4')
+          raise 'binwrite live mismatch' unless File.binread(slot_b) == 'GOOD_V4'
+          raise 'binwrite bak1 mismatch' unless File.binread("#{slot_b}.bak1") == 'GOOD_V3'
+          raise 'binwrite bak2 mismatch' unless File.binread("#{slot_b}.bak2") == 'GOOD_V2'
+          raise 'binwrite bak3 mismatch' unless File.binread("#{slot_b}.bak3") == 'GOOD_V1'
+
+          # 4. Restore latest backup cleanly
+          File.delete(slot_b)
+          raise 'restore failed' unless PocketXP::Vfs.restore_latest_backup(slot_b)
+          raise 'restored content mismatch' unless File.binread(slot_b) == 'GOOD_V3'
+          true
+        )RUBY", "(atomic_save_e2e)", 1);
+        if (!ev.ok) {
+            std::fprintf(stderr, "FAIL (atomic-save-e2e): %s: %s\n",
+                         ev.error_class.c_str(), ev.error_message.c_str());
+        }
+        CHECK(ev.ok, "atomic-save-e2e: Ruby atomic saves, .bak1..3 rotation, crash safety & restore passed");
+        engine.shutdown();
+    }
+
     vm.shutdown();
     fs::remove_all(temp_root, ec);
 

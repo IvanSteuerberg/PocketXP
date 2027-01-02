@@ -25,6 +25,7 @@
 #include "pocketxp/audio/adpcm_stream.hpp"
 #include "pocketxp/compat/rgss1_preload.hpp"
 #include "pocketxp/compat/ruby18_rewriter.hpp"
+#include "pocketxp/core/atomic_save.hpp"
 #include "ruby_internal.hpp"
 
 namespace pocketxp::ruby {
@@ -1238,6 +1239,47 @@ VALUE pxp_vfs_ensure_parent_dirs(VALUE, VALUE path) {
     return Qnil;
 }
 
+VALUE pxp_vfs_protected_save_path_p(VALUE, VALUE path) {
+    EngineRuntime* eng = detail::require_engine();
+    const std::string p = detail::rb_value_to_utf8_string(path);
+    return pocketxp::core::is_protected_save_path(p, eng->save_directory()) ? Qtrue : Qfalse;
+}
+
+VALUE pxp_vfs_commit_atomic_save(VALUE, VALUE tmp_path, VALUE target_path) {
+    const std::string tmp = detail::rb_value_to_utf8_string(tmp_path);
+    const std::string dst = detail::rb_value_to_utf8_string(target_path);
+    std::string err;
+    if (!pocketxp::core::commit_staged_save_file(
+            tmp, dst, pocketxp::core::kDefaultSaveBackups, &err)) {
+        if (EngineRuntime* eng = detail::active_engine()) {
+            eng->log_message("[atomic_save] commit failed: " + err);
+        }
+        return Qfalse;
+    }
+    return Qtrue;
+}
+
+VALUE pxp_vfs_write_atomic_save(VALUE, VALUE target_path, VALUE bytes) {
+    StringValue(bytes);
+    const std::string dst = detail::rb_value_to_utf8_string(target_path);
+    std::string err;
+    if (!pocketxp::core::write_atomic_with_backups(
+            dst, RSTRING_PTR(bytes), static_cast<std::size_t>(RSTRING_LEN(bytes)),
+            pocketxp::core::kDefaultSaveBackups, &err)) {
+        rb_syserr_fail(EIO, err.empty() ? dst.c_str() : err.c_str());
+    }
+    return LONG2NUM(RSTRING_LEN(bytes));
+}
+
+VALUE pxp_vfs_restore_latest_backup(VALUE, VALUE target_path) {
+    const std::string dst = detail::rb_value_to_utf8_string(target_path);
+    std::string err;
+    return pocketxp::core::restore_latest_save_backup(
+               dst, pocketxp::core::kDefaultSaveBackups, &err)
+               ? Qtrue
+               : Qfalse;
+}
+
 const char* kVfsRubyShim = R"PXP_SHIM(
 unless defined?(PocketXP::VfsShimInstalled)
   PocketXP::VfsShimInstalled = true
@@ -1249,6 +1291,17 @@ unless defined?(PocketXP::VfsShimInstalled)
       p = path.to_s
       return nil if p.empty?
       save_overlay_path(p)
+    end
+
+    def self.__pxp_truncating_write_mode?(mode)
+      if mode.is_a?(Integer)
+        ((mode & File::WRONLY) != 0 || (mode & File::RDWR) != 0) &&
+          (mode & File::TRUNC) != 0 && (mode & File::APPEND) == 0
+      elsif mode.is_a?(String)
+        mode.start_with?('w')
+      else
+        false
+      end
     end
   end
 
@@ -1304,6 +1357,8 @@ unless defined?(PocketXP::VfsShimInstalled)
       alias_method :__pxp_orig_file?, :file? unless method_defined?(:__pxp_orig_file?)
       alias_method :__pxp_orig_read, :read unless method_defined?(:__pxp_orig_read)
       alias_method :__pxp_orig_binread, :binread unless method_defined?(:__pxp_orig_binread)
+      alias_method :__pxp_orig_write, :write unless method_defined?(:__pxp_orig_write)
+      alias_method :__pxp_orig_binwrite, :binwrite unless method_defined?(:__pxp_orig_binwrite)
       alias_method :__pxp_orig_open, :open unless method_defined?(:__pxp_orig_open)
       alias_method :__pxp_orig_delete, :delete unless method_defined?(:__pxp_orig_delete)
       alias_method :__pxp_orig_rename, :rename unless method_defined?(:__pxp_orig_rename)
@@ -1360,7 +1415,39 @@ unless defined?(PocketXP::VfsShimInstalled)
         __pxp_orig_binread(path, *args)
       end
 
-      def open(path, *args, &block)
+      def write(path, content, *args, **kwargs)
+        p = path.is_a?(String) || path.respond_to?(:to_path) ? path.to_s : nil
+        if p && args.empty? && kwargs.empty?
+          ov = PocketXP::Vfs.__pxp_overlay(p)
+          target = ov || p
+          if PocketXP::Vfs.protected_save_path?(target)
+            return PocketXP::Vfs.write_atomic_save(target, content.to_s)
+          end
+          if ov
+            PocketXP::Vfs.ensure_parent_dirs(ov)
+            return __pxp_orig_write(ov, content)
+          end
+        end
+        __pxp_orig_write(path, content, *args, **kwargs)
+      end
+
+      def binwrite(path, content, *args, **kwargs)
+        p = path.is_a?(String) || path.respond_to?(:to_path) ? path.to_s : nil
+        if p && args.empty? && kwargs.empty?
+          ov = PocketXP::Vfs.__pxp_overlay(p)
+          target = ov || p
+          if PocketXP::Vfs.protected_save_path?(target)
+            return PocketXP::Vfs.write_atomic_save(target, content.to_s)
+          end
+          if ov
+            PocketXP::Vfs.ensure_parent_dirs(ov)
+            return __pxp_orig_binwrite(ov, content)
+          end
+        end
+        __pxp_orig_binwrite(path, content, *args, **kwargs)
+      end
+
+      def open(path, *args, **kwargs, &block)
         p = path.is_a?(String) || path.respond_to?(:to_path) ? path.to_s : nil
         mode = args[0]
         is_read = if mode.is_a?(Integer)
@@ -1372,13 +1459,59 @@ unless defined?(PocketXP::VfsShimInstalled)
                   end
         if p
           ov = PocketXP::Vfs.__pxp_overlay(p)
-          if !is_read && ov
-            PocketXP::Vfs.ensure_parent_dirs(ov)
-            return __pxp_orig_open(ov, *args, &block)
+          if !is_read
+            target = ov || p
+            if PocketXP::Vfs.__pxp_truncating_write_mode?(mode) &&
+               PocketXP::Vfs.protected_save_path?(target)
+              PocketXP::Vfs.ensure_parent_dirs(target)
+              tmp = "#{target}.tmp"
+              io = kwargs.empty? ? __pxp_orig_open(tmp, *args) : __pxp_orig_open(tmp, *args, **kwargs)
+              if block
+                committed = false
+                begin
+                  res = block.call(io)
+                  io.flush unless io.closed?
+                  io.close unless io.closed?
+                  unless PocketXP::Vfs.commit_atomic_save(tmp, target)
+                    raise SystemCallError.new("atomic save commit failed: #{target}", Errno::EIO::Errno)
+                  end
+                  committed = true
+                  return res
+                ensure
+                  begin
+                    io.close unless io.closed?
+                  rescue StandardError
+                  end
+                  if !committed && __pxp_orig_exist?(tmp)
+                    begin
+                      __pxp_orig_delete(tmp)
+                    rescue StandardError
+                    end
+                  end
+                end
+              else
+                io.instance_variable_set(:@__pxp_atomic_tmp, tmp)
+                io.instance_variable_set(:@__pxp_atomic_dst, target)
+                io.define_singleton_method(:close) do
+                  return nil if closed?
+                  flush
+                  super()
+                  unless PocketXP::Vfs.commit_atomic_save(@__pxp_atomic_tmp, @__pxp_atomic_dst)
+                    raise SystemCallError.new("atomic save commit failed: #{@__pxp_atomic_dst}", Errno::EIO::Errno)
+                  end
+                  nil
+                end
+                return io
+              end
+            end
+            if ov
+              PocketXP::Vfs.ensure_parent_dirs(ov)
+              return kwargs.empty? ? __pxp_orig_open(ov, *args, &block) : __pxp_orig_open(ov, *args, **kwargs, &block)
+            end
           end
           if is_read && !__pxp_orig_exist?(p)
             if ov && __pxp_orig_exist?(ov)
-              return __pxp_orig_open(ov, *args, &block)
+              return kwargs.empty? ? __pxp_orig_open(ov, *args, &block) : __pxp_orig_open(ov, *args, **kwargs, &block)
             end
             if PocketXP::Vfs.exist?(p)
               io = PocketXP::VfsReadStream.open(p)
@@ -1398,7 +1531,7 @@ unless defined?(PocketXP::VfsShimInstalled)
             end
           end
         end
-        __pxp_orig_open(path, *args, &block)
+        kwargs.empty? ? __pxp_orig_open(path, *args, &block) : __pxp_orig_open(path, *args, **kwargs, &block)
       end
 
       def delete(*paths)
@@ -1424,6 +1557,8 @@ unless defined?(PocketXP::VfsShimInstalled)
   class IO
     class << self
       alias_method :__pxp_orig_binread, :binread unless method_defined?(:__pxp_orig_binread)
+      alias_method :__pxp_orig_write, :write unless method_defined?(:__pxp_orig_write)
+      alias_method :__pxp_orig_binwrite, :binwrite unless method_defined?(:__pxp_orig_binwrite)
 
       def binread(path, *args)
         return __pxp_orig_binread(path, *args) if File.__pxp_orig_exist?(path)
@@ -1442,6 +1577,38 @@ unless defined?(PocketXP::VfsShimInstalled)
           end
         end
         __pxp_orig_binread(path, *args)
+      end
+
+      def write(path, content, *args, **kwargs)
+        p = path.is_a?(String) || path.respond_to?(:to_path) ? path.to_s : nil
+        if p && args.empty? && kwargs.empty?
+          ov = PocketXP::Vfs.__pxp_overlay(p)
+          target = ov || p
+          if PocketXP::Vfs.protected_save_path?(target)
+            return PocketXP::Vfs.write_atomic_save(target, content.to_s)
+          end
+          if ov
+            PocketXP::Vfs.ensure_parent_dirs(ov)
+            return __pxp_orig_write(ov, content)
+          end
+        end
+        __pxp_orig_write(path, content, *args, **kwargs)
+      end
+
+      def binwrite(path, content, *args, **kwargs)
+        p = path.is_a?(String) || path.respond_to?(:to_path) ? path.to_s : nil
+        if p && args.empty? && kwargs.empty?
+          ov = PocketXP::Vfs.__pxp_overlay(p)
+          target = ov || p
+          if PocketXP::Vfs.protected_save_path?(target)
+            return PocketXP::Vfs.write_atomic_save(target, content.to_s)
+          end
+          if ov
+            PocketXP::Vfs.ensure_parent_dirs(ov)
+            return __pxp_orig_binwrite(ov, content)
+          end
+        end
+        __pxp_orig_binwrite(path, content, *args, **kwargs)
       end
     end
   end
@@ -1926,6 +2093,10 @@ bool EngineRuntime::install_vfs_ruby_shim() {
             pxp_define_module_function(mVfs, "dir_exist?", pxp_vfs_dir_exist_p, 1);
             pxp_define_module_function(mVfs, "save_overlay_path", pxp_vfs_save_overlay_path, 1);
             pxp_define_module_function(mVfs, "ensure_parent_dirs", pxp_vfs_ensure_parent_dirs, 1);
+            pxp_define_module_function(mVfs, "protected_save_path?", pxp_vfs_protected_save_path_p, 1);
+            pxp_define_module_function(mVfs, "commit_atomic_save", pxp_vfs_commit_atomic_save, 2);
+            pxp_define_module_function(mVfs, "write_atomic_save", pxp_vfs_write_atomic_save, 2);
+            pxp_define_module_function(mVfs, "restore_latest_backup", pxp_vfs_restore_latest_backup, 1);
         }
     }
     const auto res = vm_->eval(kVfsRubyShim, "(pocketxp_vfs_shim)", 1);

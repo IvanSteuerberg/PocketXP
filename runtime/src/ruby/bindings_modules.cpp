@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "pocketxp/core/atomic_save.hpp"
 #include "pocketxp/input/input_manager.hpp"
 #include "pocketxp/version.hpp"
 
@@ -869,13 +870,11 @@ VALUE rgss_save_data(VALUE, VALUE obj, VALUE path) {
     VALUE dumped = rb_funcall(mMarshal, rb_intern("dump"), 1, obj);
     StringValue(dumped);
     const std::string dest = eng->save_file_path(rb_value_to_utf8_string(path));
-    std::ofstream ofs(dest, std::ios::binary | std::ios::trunc);
-    if (!ofs) {
-        rb_syserr_fail(EIO, dest.c_str());
-    }
-    ofs.write(RSTRING_PTR(dumped), RSTRING_LEN(dumped));
-    if (!ofs) {
-        rb_syserr_fail(EIO, dest.c_str());
+    std::string err;
+    if (!pocketxp::core::write_atomic_with_backups(
+            dest, RSTRING_PTR(dumped), static_cast<std::size_t>(RSTRING_LEN(dumped)),
+            pocketxp::core::kDefaultSaveBackups, &err)) {
+        rb_syserr_fail(EIO, err.empty() ? dest.c_str() : err.c_str());
     }
     return Qnil;
 }
