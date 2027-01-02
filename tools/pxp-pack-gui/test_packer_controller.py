@@ -334,6 +334,140 @@ class PackerControllerTests(unittest.TestCase):
         gui_source = (_THIS_DIR / "pxp_pack_gui.py").read_text(encoding="utf-8")
         compile(gui_source, str(_THIS_DIR / "pxp_pack_gui.py"), "exec")
 
+    def test_forwarder_ids_png_resize_and_elf_patching(self) -> None:
+        fwd_dir = _THIS_DIR.parent / "pxp-forwarder"
+        if str(fwd_dir) not in sys.path:
+            sys.path.insert(0, str(fwd_dir))
+        import build_forwarder as bf  # noqa: E402
+
+        uid1, tid1, prod1 = bf.derive_forwarder_ids("starlight_odyssey")
+        uid2, tid2, prod2 = bf.derive_forwarder_ids("starlight_odyssey")
+        uid3, tid3, _ = bf.derive_forwarder_ids("crystal_cavern")
+
+        self.assertEqual((uid1, tid1, prod1), (uid2, tid2, prod2))
+        self.assertNotEqual(tid1, tid3)
+        self.assertTrue(0xF0001 <= uid1 <= 0xFFFFE)
+        self.assertEqual(tid1 & 0xFFFFFFFFFF0000FF, 0x000400000F000000)
+        self.assertNotEqual(tid1, bf.POCKETXP_MAIN_TITLE_ID)
+        self.assertTrue(prod1.startswith("CTR-P-PF") and len(prod1) == 10)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            game_dir = tmp_dir / "starlight_odyssey"
+            game_dir.mkdir()
+            (game_dir / "Game.ini").write_text(
+                "[Game]\nTitle=Starlight Odyssey\nScripts=Data\\Scripts.rxdata\n",
+                encoding="utf-8",
+            )
+            src_png = game_dir / "Graphics" / "Titles" / "Title01.png"
+            _write_synthetic_png(src_png, width=64, height=48)
+
+            # Synthetic stub ELF containing a valid PXPFWD01 config block.
+            stub_elf = tmp_dir / "pxp-forwarder.elf"
+            stub_payload = (
+                b"\x7fELF"
+                + b"\x00" * 64
+                + struct.pack(
+                    bf.FORWARDER_STRUCT_FMT,
+                    bf.FORWARDER_MAGIC,
+                    1,
+                    0,
+                    bf.POCKETXP_MAIN_TITLE_ID,
+                    b"sdmc:/3ds/pocketxp/boot.pxp",
+                    b"PocketXP Game",
+                )
+                + b"\xAA" * 32
+            )
+            stub_elf.write_bytes(stub_payload)
+
+            patched_elf = tmp_dir / "patched.elf"
+            bf.patch_forwarder_elf(
+                stub_elf,
+                patched_elf,
+                "sdmc:/3ds/pocketxp/games/starlight_odyssey.pxp",
+                "Starlight Odyssey",
+            )
+            patched_bytes = patched_elf.read_bytes()
+            off = patched_bytes.find(bf.FORWARDER_MAGIC)
+            self.assertGreater(off, 0)
+            magic, ver, _res, target_tid, raw_path, raw_title = struct.unpack_from(
+                bf.FORWARDER_STRUCT_FMT, patched_bytes, off
+            )
+            self.assertEqual(magic, bf.FORWARDER_MAGIC)
+            self.assertEqual(ver, 1)
+            self.assertEqual(target_tid, bf.POCKETXP_MAIN_TITLE_ID)
+            self.assertEqual(
+                raw_path.split(b"\x00", 1)[0].decode("utf-8"),
+                "sdmc:/3ds/pocketxp/games/starlight_odyssey.pxp",
+            )
+            self.assertEqual(raw_title.split(b"\x00", 1)[0].decode("utf-8"), "Starlight Odyssey")
+
+            # Verify PNG decode + aspect-fit resize to 48x48 and 256x128.
+            meta = bf.build_forwarder_cia(
+                game_path=str(game_dir),
+                out_cia=tmp_dir / "starlight_odyssey-forwarder.cia",
+                stub_elf_path=stub_elf,
+                dry_run=True,
+            )
+            self.assertEqual(meta.title, "Starlight Odyssey")
+            self.assertEqual(meta.slug, "starlight_odyssey")
+            self.assertEqual(meta.sd_game_path, "sdmc:/3ds/pocketxp/games/starlight_odyssey")
+
+    def test_packer_controller_forwarder_missing_tools_and_dry_run(self) -> None:
+        from packer_controller import (
+            ForwarderRequest,
+            build_forwarder_command,
+            find_forwarder_tools,
+            run_build_forwarder,
+            suggest_forwarder_output_path,
+        )
+
+        self.assertEqual(
+            suggest_forwarder_output_path(Path("/tmp/demo_rpg.pxp")),
+            Path("/tmp/demo_rpg-forwarder.cia"),
+        )
+        tools_empty = find_forwarder_tools(env_path="")
+        self.assertIsNotNone(tools_empty.builder_script)
+        self.assertIn("bannertool", tools_empty.missing_tools)
+        self.assertIn("makerom", tools_empty.missing_tools)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            game_pxp = tmp_dir / "demo_rpg.pxp"
+            game_pxp.write_bytes(b"PXP1")
+            out_cia = tmp_dir / "demo_rpg-forwarder.cia"
+
+            # Non-dry-run with empty PATH reports missing tools cleanly instead of crashing.
+            fail_summary = run_build_forwarder(
+                ForwarderRequest(game_path=game_pxp, output_cia=out_cia, dry_run=False),
+                env_path="",
+            )
+            self.assertFalse(fail_summary.ok)
+            self.assertIn("bannertool", fail_summary.missing_tools)
+            self.assertIn("makerom", fail_summary.missing_tools)
+            self.assertIn("bannertool", fail_summary.error_message)
+
+            # Dry-run executes build_forwarder.py cleanly end-to-end.
+            logs: list[str] = []
+            ok_summary = run_build_forwarder(
+                ForwarderRequest(
+                    game_path=game_pxp,
+                    output_cia=out_cia,
+                    title="Demo RPG",
+                    dry_run=True,
+                ),
+                on_log=logs.append,
+                env_path="",
+            )
+            self.assertTrue(ok_summary.ok, ok_summary.error_message)
+            self.assertTrue(any("[dry-run] Forwarder validated" in line for line in logs))
+            cmd = build_forwarder_command(
+                tools_empty.builder_script,  # type: ignore[arg-type]
+                ForwarderRequest(game_path=game_pxp, output_cia=out_cia, title="Demo RPG", dry_run=True),
+            )
+            self.assertIn("--dry-run", cmd)
+            self.assertIn("--title", cmd)
+
 
 if __name__ == "__main__":
     unittest.main()

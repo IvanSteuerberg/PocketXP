@@ -253,7 +253,7 @@ inline bool write_atomic_with_backups(const std::string& target_path,
     if (write_ok) {
         write_ok = (std::fflush(fp) == 0);
     }
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(__3DS__)
     if (write_ok) {
         ::fsync(fileno(fp));
     }

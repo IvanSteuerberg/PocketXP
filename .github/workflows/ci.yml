@@ -32,6 +32,9 @@ jobs:
       - name: Validate 3DS CIA packaging profile and procedural assets
         run: bash scripts/build-3ds-cia.sh --check-only
 
+      - name: Validate 3DS Home Menu forwarder builder
+        run: bash scripts/build-forwarder-cia.sh --check-only
+
   build-host:
     name: Build & Test (Host)
     runs-on: ubuntu-latest

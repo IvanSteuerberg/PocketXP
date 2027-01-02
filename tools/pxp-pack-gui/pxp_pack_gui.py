@@ -22,14 +22,19 @@ if str(_THIS_DIR) not in sys.path:
 
 from packer_controller import (  # noqa: E402
     PRESETS,
+    ForwarderRequest,
+    ForwarderSummary,
     PackRequest,
     PackSummary,
     copy_pxp_to_3ds_sd,
     detect_3ds_sd_roots,
+    find_forwarder_tools,
     find_pxp_pack_binary,
     format_bytes,
     get_preset,
+    run_build_forwarder,
     run_pack,
+    suggest_forwarder_output_path,
     suggest_output_path,
 )
 
@@ -40,7 +45,7 @@ class PxpPackGuiApp:
     def __init__(self, root: tk.Tk, initial_input: str | None = None) -> None:
         self.root = root
         self.root.title("PocketXP Packer (pxp-pack)")
-        self.root.minsize(720, 560)
+        self.root.minsize(740, 660)
 
         self._event_queue: queue.Queue[tuple[str, object]] = queue.Queue()
         self._cancel_event: threading.Event | None = None
@@ -53,6 +58,9 @@ class PxpPackGuiApp:
         self.var_preset = tk.StringVar(value=PRESETS[0].id)
         self.var_preset_desc = tk.StringVar(value=PRESETS[0].description)
         self.var_verify = tk.BooleanVar(value=True)
+        self.var_fwd_title = tk.StringVar()
+        self.var_fwd_icon = tk.StringVar()
+        self.var_fwd_banner = tk.StringVar()
         self.var_summary = tk.StringVar(
             value="Select a game folder or .rgssad archive, pick a preset, and click Pack to .pxp."
         )
@@ -143,6 +151,41 @@ class PxpPackGuiApp:
             variable=self.var_verify,
         ).pack(anchor=tk.W, padx=4)
 
+        # Optional 3DS Home Menu Forwarder (.cia) frame
+        fwd_frame = ttk.LabelFrame(main, text="3. Optional: 3DS Home Menu Forwarder (.cia)", padding=8)
+        fwd_frame.pack(fill=tk.X, pady=(0, 8))
+        fwd_frame.columnconfigure(1, weight=1)
+
+        ttk.Label(fwd_frame, text="Display Title:").grid(row=0, column=0, sticky=tk.W, **pad)
+        ttk.Entry(fwd_frame, textvariable=self.var_fwd_title).grid(row=0, column=1, sticky=tk.EW, **pad)
+        ttk.Label(fwd_frame, text="(auto from Game.ini if blank)", foreground="#555555").grid(
+            row=0, column=2, sticky=tk.W, **pad
+        )
+
+        ttk.Label(fwd_frame, text="Icon PNG (48x48):").grid(row=1, column=0, sticky=tk.W, **pad)
+        ttk.Entry(fwd_frame, textvariable=self.var_fwd_icon).grid(row=1, column=1, sticky=tk.EW, **pad)
+        icon_btns = ttk.Frame(fwd_frame)
+        icon_btns.grid(row=1, column=2, sticky=tk.E, **pad)
+        ttk.Button(icon_btns, text="Pick...", command=self._pick_fwd_icon).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(icon_btns, text="Clear", command=lambda: self.var_fwd_icon.set("")).pack(side=tk.LEFT)
+
+        ttk.Label(fwd_frame, text="Banner PNG (256x128):").grid(row=2, column=0, sticky=tk.W, **pad)
+        ttk.Entry(fwd_frame, textvariable=self.var_fwd_banner).grid(row=2, column=1, sticky=tk.EW, **pad)
+        bnr_btns = ttk.Frame(fwd_frame)
+        bnr_btns.grid(row=2, column=2, sticky=tk.E, **pad)
+        ttk.Button(bnr_btns, text="Pick...", command=self._pick_fwd_banner).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(bnr_btns, text="Clear", command=lambda: self.var_fwd_banner.set("")).pack(side=tk.LEFT)
+
+        fwd_tools = find_forwarder_tools()
+        fwd_hint = (
+            "Ready to build .cia Home Menu shortcuts (bannertool + makerom + stub detected)."
+            if fwd_tools.ready_for_cia
+            else f"Note: missing {', '.join(fwd_tools.missing_tools)} for .cia creation (run inside docker/Dockerfile.3ds)."
+        )
+        ttk.Label(fwd_frame, text=fwd_hint, foreground="#444444").grid(
+            row=3, column=0, columnspan=3, sticky=tk.W, padx=8, pady=(2, 0)
+        )
+
         # Action bar
         actions = ttk.Frame(main)
         actions.pack(fill=tk.X, pady=(0, 6))
@@ -152,6 +195,13 @@ class PxpPackGuiApp:
 
         self.btn_cancel = ttk.Button(actions, text="Cancel", command=self._cancel_pack, state=tk.DISABLED)
         self.btn_cancel.pack(side=tk.LEFT, padx=(0, 6))
+
+        self.btn_forwarder = ttk.Button(
+            actions,
+            text="Create Forwarder (.cia)",
+            command=self._start_forwarder,
+        )
+        self.btn_forwarder.pack(side=tk.LEFT, padx=(0, 6))
 
         self.btn_copy_sd = ttk.Button(
             actions,
@@ -170,9 +220,9 @@ class PxpPackGuiApp:
         )
 
         # Log stream
-        log_frame = ttk.LabelFrame(main, text="3. Live Output Log", padding=6)
+        log_frame = ttk.LabelFrame(main, text="4. Live Output Log", padding=6)
         log_frame.pack(fill=tk.BOTH, expand=True)
-        self.log_widget = scrolledtext.ScrolledText(log_frame, height=12, state=tk.DISABLED, wrap=tk.WORD)
+        self.log_widget = scrolledtext.ScrolledText(log_frame, height=10, state=tk.DISABLED, wrap=tk.WORD)
         self.log_widget.pack(fill=tk.BOTH, expand=True)
 
     def _on_preset_changed(self) -> None:
@@ -236,6 +286,7 @@ class PxpPackGuiApp:
     def _set_busy(self, busy: bool, determinate: bool = False) -> None:
         if busy:
             self.btn_pack.configure(state=tk.DISABLED)
+            self.btn_forwarder.configure(state=tk.DISABLED)
             self.btn_copy_sd.configure(state=tk.DISABLED)
             self.btn_cancel.configure(state=tk.NORMAL if not determinate else tk.DISABLED)
             if determinate:
@@ -248,6 +299,7 @@ class PxpPackGuiApp:
             self.progress.stop()
             self.progress.configure(mode="determinate", value=0)
             self.btn_pack.configure(state=tk.NORMAL)
+            self.btn_forwarder.configure(state=tk.NORMAL)
             self.btn_cancel.configure(state=tk.DISABLED)
             out_exists = bool(self.var_output.get().strip()) and Path(self.var_output.get().strip()).is_file()
             self.btn_copy_sd.configure(state=tk.NORMAL if out_exists else tk.DISABLED)
@@ -340,6 +392,61 @@ class PxpPackGuiApp:
         self._worker = threading.Thread(target=worker, daemon=True)
         self._worker.start()
 
+    def _pick_fwd_icon(self) -> None:
+        chosen = filedialog.askopenfilename(
+            title="Select Optional Forwarder Icon PNG",
+            filetypes=[("PNG Images", "*.png"), ("All Files", "*.*")],
+        )
+        if chosen:
+            self.var_fwd_icon.set(chosen)
+
+    def _pick_fwd_banner(self) -> None:
+        chosen = filedialog.askopenfilename(
+            title="Select Optional Forwarder Banner PNG",
+            filetypes=[("PNG Images", "*.png"), ("All Files", "*.*")],
+        )
+        if chosen:
+            self.var_fwd_banner.set(chosen)
+
+    def _start_forwarder(self) -> None:
+        if self._worker is not None and self._worker.is_alive():
+            return
+        game_str = self.var_output.get().strip() or self.var_input.get().strip()
+        if not game_str:
+            messagebox.showwarning("Missing Game", "Select a game folder or packed .pxp first.")
+            return
+        game_path = Path(game_str)
+        suggested_cia = suggest_forwarder_output_path(game_path)
+        chosen_out = filedialog.asksaveasfilename(
+            title="Save 3DS Home Menu Forwarder (.cia)",
+            initialdir=str(suggested_cia.parent),
+            initialfile=suggested_cia.name,
+            defaultextension=".cia",
+            filetypes=[("Nintendo 3DS CIA", "*.cia"), ("All Files", "*.*")],
+        )
+        if not chosen_out:
+            return
+
+        req = ForwarderRequest(
+            game_path=game_path,
+            output_cia=Path(chosen_out),
+            title=self.var_fwd_title.get().strip(),
+            icon_path=Path(self.var_fwd_icon.get().strip()) if self.var_fwd_icon.get().strip() else None,
+            banner_path=Path(self.var_fwd_banner.get().strip()) if self.var_fwd_banner.get().strip() else None,
+        )
+        self._set_busy(True, determinate=False)
+        self.var_summary.set("Building 3DS Home Menu forwarder (.cia)...")
+
+        def worker() -> None:
+            summary = run_build_forwarder(
+                req,
+                on_log=lambda line: self._event_queue.put(("log", line)),
+            )
+            self._event_queue.put(("forwarder_done", summary))
+
+        self._worker = threading.Thread(target=worker, daemon=True)
+        self._worker.start()
+
     def _drain_events(self) -> None:
         try:
             while True:
@@ -349,6 +456,21 @@ class PxpPackGuiApp:
                 elif kind == "pack_done":
                     assert isinstance(payload, PackSummary)
                     self._on_pack_done(payload)
+                elif kind == "forwarder_done":
+                    assert isinstance(payload, ForwarderSummary)
+                    self._set_busy(False)
+                    if payload.ok and payload.output_cia is not None:
+                        self.var_summary.set(f"Forwarder ready: {payload.output_cia.name}")
+                        self._append_log(f"[forwarder] Created {payload.output_cia}")
+                        messagebox.showinfo(
+                            "Forwarder Created",
+                            f"3DS Home Menu forwarder saved to:\n{payload.output_cia}",
+                        )
+                    else:
+                        msg = payload.error_message or "Forwarder build failed."
+                        self.var_summary.set(msg)
+                        self._append_log(f"[forwarder] {msg}")
+                        messagebox.showerror("Forwarder Build Failed", msg)
                 elif kind == "copy_progress":
                     copied, total = payload  # type: ignore[misc]
                     pct = 100.0 if total <= 0 else min(100.0, (copied * 100.0) / total)

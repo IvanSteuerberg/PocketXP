@@ -517,3 +517,234 @@ def copy_pxp_to_3ds_sd(
     if progress_callback is not None and total_bytes == 0:
         progress_callback(0, 0)
     return dest
+
+
+# ============================================================================
+# 3DS Home Menu Forwarder (.cia) Integration
+# ============================================================================
+
+
+@dataclass(frozen=True)
+class ForwarderTools:
+    builder_script: Path | None
+    bannertool: Path | None
+    makerom: Path | None
+    stub_elf: Path | None
+
+    @property
+    def missing_tools(self) -> list[str]:
+        missing: list[str] = []
+        if self.builder_script is None:
+            missing.append("tools/pxp-forwarder/build_forwarder.py")
+        if self.bannertool is None:
+            missing.append("bannertool")
+        if self.makerom is None:
+            missing.append("makerom")
+        if self.stub_elf is None:
+            missing.append("pxp-forwarder.elf")
+        return missing
+
+    @property
+    def ready_for_cia(self) -> bool:
+        return len(self.missing_tools) == 0
+
+
+@dataclass
+class ForwarderRequest:
+    game_path: Path
+    output_cia: Path
+    title: str = ""
+    sd_path: str = ""
+    icon_path: Path | None = None
+    banner_path: Path | None = None
+    stub_elf_path: Path | None = None
+    dry_run: bool = False
+
+
+@dataclass
+class ForwarderSummary:
+    ok: bool
+    exit_code: int
+    command: list[str] = field(default_factory=list)
+    output_cia: Path | None = None
+    missing_tools: list[str] = field(default_factory=list)
+    error_message: str = ""
+    log_lines: list[str] = field(default_factory=list)
+
+
+def suggest_forwarder_output_path(game_path: str | Path) -> Path:
+    """Suggest `<stem>-forwarder.cia` beside the target `.pxp` or folder."""
+    raw = Path(game_path)
+    if raw.suffix.lower() in ({".pxp"} | ARCHIVE_INPUT_EXTENSIONS):
+        stem = raw.stem or "game"
+        return raw.with_name(f"{stem}-forwarder.cia")
+    name = raw.name or "game"
+    return raw.parent / f"{name}-forwarder.cia"
+
+
+def find_forwarder_tools(
+    env_path: str | None = None,
+    module_file: str | Path | None = None,
+    extra_stub_dirs: Sequence[str | Path] | None = None,
+) -> ForwarderTools:
+    """Locate build_forwarder.py, bannertool, makerom, and prebuilt pxp-forwarder.elf."""
+    origin = Path(module_file if module_file is not None else __file__).resolve().parent
+    repo_root = origin.parent.parent
+
+    builder_cand = repo_root / "tools" / "pxp-forwarder" / "build_forwarder.py"
+    builder = builder_cand if builder_cand.is_file() else None
+
+    which_path = os.environ.get("PATH", "") if env_path is None else env_path
+    bt = shutil.which("bannertool", path=which_path)
+    mr = shutil.which("makerom", path=which_path)
+
+    stub_dirs: list[Path] = []
+    if extra_stub_dirs:
+        stub_dirs.extend(Path(d) for d in extra_stub_dirs)
+    stub_dirs.extend([
+        origin,
+        repo_root / "tools" / "pxp-forwarder",
+        repo_root / "build-3ds-full" / "tools" / "pxp-forwarder",
+        repo_root / "build-3ds" / "tools" / "pxp-forwarder",
+        repo_root / "build-3ds-full",
+        repo_root / "build-3ds",
+    ])
+    stub_elf: Path | None = None
+    for d in stub_dirs:
+        cand = d / "pxp-forwarder.elf"
+        if cand.is_file() and cand.stat().st_size > 0:
+            stub_elf = cand.resolve()
+            break
+
+    return ForwarderTools(
+        builder_script=builder,
+        bannertool=Path(bt) if bt else None,
+        makerom=Path(mr) if mr else None,
+        stub_elf=stub_elf,
+    )
+
+
+def build_forwarder_command(
+    builder_script: str | Path,
+    request: ForwarderRequest,
+    python_executable: str | None = None,
+) -> list[str]:
+    """Build the validated `build_forwarder.py` subprocess argv list."""
+    if not str(request.game_path).strip():
+        raise ValueError("Game path (.pxp or folder) is required for forwarder creation.")
+    if not str(request.output_cia).strip():
+        raise ValueError("Output forwarder .cia path is required.")
+
+    py = python_executable or os.environ.get("PYTHON3") or shutil.which("python3") or "python3"
+    cmd: list[str] = [
+        py,
+        str(builder_script),
+        "--game-path",
+        str(request.game_path),
+        "--out",
+        str(request.output_cia),
+    ]
+    if request.title.strip():
+        cmd.extend(["--title", request.title.strip()])
+    if request.sd_path.strip():
+        cmd.extend(["--sd-path", request.sd_path.strip()])
+    if request.icon_path is not None and str(request.icon_path).strip():
+        cmd.extend(["--icon", str(request.icon_path)])
+    if request.banner_path is not None and str(request.banner_path).strip():
+        cmd.extend(["--banner", str(request.banner_path)])
+    if request.stub_elf_path is not None and str(request.stub_elf_path).strip():
+        cmd.extend(["--stub-elf", str(request.stub_elf_path)])
+    if request.dry_run:
+        cmd.append("--dry-run")
+    return cmd
+
+
+def run_build_forwarder(
+    request: ForwarderRequest,
+    on_log: Callable[[str], None] | None = None,
+    env_path: str | None = None,
+    extra_stub_dirs: Sequence[str | Path] | None = None,
+) -> ForwarderSummary:
+    """Invoke `tools/pxp-forwarder/build_forwarder.py` and stream output cleanly."""
+    tools = find_forwarder_tools(env_path=env_path, extra_stub_dirs=extra_stub_dirs)
+    if tools.builder_script is None:
+        return ForwarderSummary(
+            ok=False,
+            exit_code=-1,
+            missing_tools=["tools/pxp-forwarder/build_forwarder.py"],
+            error_message="Forwarder builder script not found: tools/pxp-forwarder/build_forwarder.py",
+        )
+
+    effective_stub = request.stub_elf_path or tools.stub_elf
+    if not request.dry_run:
+        missing: list[str] = []
+        if tools.bannertool is None:
+            missing.append("bannertool")
+        if tools.makerom is None:
+            missing.append("makerom")
+        if effective_stub is None or not Path(effective_stub).is_file():
+            missing.append("pxp-forwarder.elf")
+        if missing:
+            return ForwarderSummary(
+                ok=False,
+                exit_code=-1,
+                missing_tools=missing,
+                error_message=(
+                    "Cannot build 3DS Home Menu forwarder (.cia) because required tool(s) "
+                    f"are unavailable: {', '.join(missing)}. Install bannertool + makerom "
+                    "(or run inside docker/Dockerfile.3ds) and build target `pxp-forwarder`."
+                ),
+            )
+
+    effective_req = ForwarderRequest(
+        game_path=request.game_path,
+        output_cia=request.output_cia,
+        title=request.title,
+        sd_path=request.sd_path,
+        icon_path=request.icon_path,
+        banner_path=request.banner_path,
+        stub_elf_path=effective_stub,
+        dry_run=request.dry_run,
+    )
+    cmd = build_forwarder_command(tools.builder_script, effective_req)
+    log_lines: list[str] = []
+
+    def emit(line: str) -> None:
+        log_lines.append(line)
+        if on_log is not None:
+            on_log(line)
+
+    try:
+        emit(f"$ {' '.join(cmd)}")
+        with subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        ) as proc:
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                emit(raw_line.rstrip("\r\n"))
+            exit_code = proc.wait()
+    except OSError as exc:
+        return ForwarderSummary(
+            ok=False,
+            exit_code=-1,
+            command=cmd,
+            error_message=f"Failed to launch forwarder builder: {exc}",
+            log_lines=log_lines,
+        )
+
+    ok = (exit_code == 0) and (request.dry_run or Path(request.output_cia).is_file())
+    return ForwarderSummary(
+        ok=ok,
+        exit_code=exit_code,
+        command=cmd,
+        output_cia=request.output_cia if ok else None,
+        error_message="" if ok else f"Forwarder builder exited with code {exit_code}.",
+        log_lines=log_lines,
+    )
+

@@ -22,6 +22,8 @@
 #include "pocketxp/version.hpp"
 
 #if defined(POCKETXP_HAS_RUBY) && POCKETXP_HAS_RUBY
+#include <sys/statvfs.h>
+
 #include "3ds/audio_ndsp.hpp"
 #include "3ds/graphics_citro3d.hpp"
 #include "3ds/input_3ds.hpp"
@@ -29,6 +31,9 @@
 #include "pocketxp/core/frame_timing.hpp"
 #include "pocketxp/core/hud_companion.hpp"
 #include "pocketxp/input/control_profile.hpp"
+#include "pocketxp/launcher/boot_handoff.hpp"
+#include "pocketxp/launcher/game_library.hpp"
+#include "pocketxp/launcher/launcher_ui.hpp"
 #include "pocketxp/net/release_updater.hpp"
 #include "pocketxp/ruby/engine.hpp"
 #include "pocketxp/vfs/save_backup_manager.hpp"
@@ -48,17 +53,23 @@ int rb_sourceline(void);
 namespace {
 
 constexpr const char* kLogPath = "sdmc:/pocketxp_3ds.log";
+#if defined(POCKETXP_HAS_RUBY) && POCKETXP_HAS_RUBY
 constexpr const char* kAutorunPath = "sdmc:/pocketxp_3ds_autorun";
 constexpr const char* kDefaultScreenshotPath = "sdmc:/pocketxp_3ds_frame.png";
 constexpr const char* kBaseDir = "sdmc:/3ds/pocketxp";
 constexpr const char* kDefault3dsxPath = "sdmc:/3ds/pocketxp/pocketxp.3dsx";
 constexpr const char* kConfigIniPath = "sdmc:/3ds/pocketxp/config.ini";
 constexpr const char* kControlsIniPath = "sdmc:/3ds/pocketxp/controls.ini";
+constexpr const char* kNextBootPath = "sdmc:/3ds/pocketxp/next_boot.txt";
 constexpr const char* kBootPxpPath = "sdmc:/3ds/pocketxp/boot.pxp";
 constexpr const char* kGamesDir = "sdmc:/3ds/pocketxp/games";
 constexpr const char* kSavesDir = "sdmc:/3ds/pocketxp/saves";
+constexpr const char* kCoversDir = "sdmc:/3ds/pocketxp/covers";
+constexpr const char* kCacheDir = "sdmc:/3ds/pocketxp/cache";
+constexpr const char* kThumbCacheDir = "sdmc:/3ds/pocketxp/cache/thumbs";
 constexpr const char* kPluginsDir = "sdmc:/3ds/pocketxp/plugins";
 constexpr const char* kDspFirmPath = "sdmc:/3ds/dspfirm.cdc";
+#endif
 
 class DeviceLogger {
 public:
@@ -778,6 +789,431 @@ private:
     bool ok_ = false;
 };
 
+std::uint64_t query_sd_free_bytes() noexcept {
+    struct statvfs sv{};
+    if (::statvfs("sdmc:/", &sv) != 0) {
+        return 0;
+    }
+    return static_cast<std::uint64_t>(sv.f_bavail) * static_cast<std::uint64_t>(sv.f_frsize);
+}
+
+std::string format_clock_hhmm() {
+    const std::time_t now = std::time(nullptr);
+    struct tm tm_buf{};
+    if (!localtime_r(&now, &tm_buf)) {
+        return "00:00";
+    }
+    char out[16];
+    std::snprintf(out, sizeof(out), "%02d:%02d",
+                  std::clamp(tm_buf.tm_hour, 0, 23),
+                  std::clamp(tm_buf.tm_min, 0, 59));
+    return out;
+}
+
+std::string try_read_direct_boot_handoff(DeviceLogger& logger) {
+    // 1. Check APT deliver-arg first (when jumped to from a Home Menu forwarder .cia).
+    std::array<std::uint8_t, 0x300> deliver_buf{};
+    std::array<std::uint8_t, 0x20> hmac{};
+    u64 sender_tid = 0;
+    bool received = false;
+    const Result rc = APT_ReceiveDeliverArg(
+        deliver_buf.data(), deliver_buf.size(), hmac.data(), &sender_tid, &received);
+    if (R_SUCCEEDED(rc) && received) {
+        const auto parsed = pocketxp::launcher::parse_deliver_arg_payload(
+            deliver_buf.data(), deliver_buf.size(), true);
+        if (parsed.found) {
+            struct stat st{};
+            if (::stat(parsed.game_path.c_str(), &st) == 0 &&
+                (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) {
+                logger.logf("[handoff] apt_deliver_arg sender=0x%016llx target=%s",
+                            static_cast<unsigned long long>(sender_tid),
+                            parsed.game_path.c_str());
+                // Also clean up any stale next_boot.txt left by the same forwarder.
+                std::remove(kNextBootPath);
+                return parsed.game_path;
+            }
+            logger.logf("[handoff] apt_deliver_arg target missing: %s", parsed.game_path.c_str());
+        } else if (!parsed.error.empty()) {
+            logger.logf("[handoff] apt_deliver_arg ignored: %s", parsed.error.c_str());
+        }
+    }
+
+    // 2. Check one-shot sdmc:/3ds/pocketxp/next_boot.txt (always consumed/deleted immediately).
+    const auto nb = pocketxp::launcher::consume_next_boot_file(kNextBootPath, true, true);
+    if (nb.found) {
+        logger.logf("[handoff] next_boot.txt target=%s", nb.game_path.c_str());
+        return nb.game_path;
+    }
+    if (!nb.error.empty()) {
+        logger.logf("[handoff] next_boot.txt rejected: %s", nb.error.c_str());
+    }
+    return {};
+}
+
+std::string run_graphical_launcher(const char* model_name,
+                                   const char* model_short,
+                                   unsigned long long linear_free_bytes,
+                                   bool has_dspfirm,
+                                   pocketxp::input::ControlProfile& global_controls,
+                                   const std::string& target_3dsx_path,
+                                   DeviceLogger& logger) {
+    pocketxp::platform::n3ds::GraphicsCitro3DBackend gfx(kSprite2dShbin_data, kSprite2dShbin_size);
+    if (!gfx.init(pocketxp::launcher::launcher_layout::kTopW,
+                  pocketxp::launcher::launcher_layout::kTopH)) {
+        logger.logf("[launcher] citro3d init failed; falling back to text console picker");
+        const auto legacy_entries = scan_games_dir(kGamesDir);
+        return run_game_picker(legacy_entries, model_name, linear_free_bytes, has_dspfirm,
+                               global_controls, target_3dsx_path, logger);
+    }
+    gfx.set_stretch_top_screen(true);
+    gfx.set_smooth_scaling(false);
+
+    pocketxp::pal::BitmapDesc top_desc{};
+    top_desc.width = pocketxp::launcher::launcher_layout::kTopW;
+    top_desc.height = pocketxp::launcher::launcher_layout::kTopH;
+    top_desc.format = pocketxp::pal::PixelFormat::RGBA8888;
+    top_desc.mutable_cpu = true;
+
+    pocketxp::launcher::LauncherRenderer renderer;
+    pocketxp::launcher::LauncherUiState ui_state;
+    ui_state.has_dspfirm = has_dspfirm;
+    ui_state.model_short = model_short ? model_short : "3DS";
+    ui_state.linear_free_bytes = linear_free_bytes;
+    ui_state.sd_free_bytes = query_sd_free_bytes();
+    ui_state.control_preset = global_controls.preset;
+    ui_state.clock_time = format_clock_hhmm();
+
+    PtmuGuard ptmu;
+    ui_state.battery = ptmu.poll();
+
+    pocketxp::launcher::LibraryScanOptions scan_opts;
+    scan_opts.games_dir = kGamesDir;
+    scan_opts.saves_dir = kSavesDir;
+    scan_opts.covers_dir = kCoversDir;
+    scan_opts.thumb_cache_dir = kThumbCacheDir;
+    scan_opts.load_thumbnails = true;
+    std::vector<pocketxp::launcher::LauncherEntry> entries =
+        pocketxp::launcher::scan_game_library(scan_opts);
+    logger.logf("[launcher] graphical dual-screen library scanned: %lu game(s)",
+                static_cast<unsigned long>(entries.size()));
+
+    renderer.render_library(entries, ui_state);
+    const pocketxp::pal::TextureHandle top_tex = gfx.create_texture(
+        top_desc,
+        renderer.top_rgba(),
+        static_cast<std::size_t>(top_desc.width) * top_desc.height * 4U);
+
+    auto present_dual_frame = [&]() {
+        if (top_tex.valid()) {
+            const pocketxp::pal::ViewportRect full_top{
+                0, 0, static_cast<std::int32_t>(top_desc.width),
+                static_cast<std::int32_t>(top_desc.height)};
+            gfx.update_texture_region(
+                top_tex,
+                full_top,
+                renderer.top_rgba(),
+                static_cast<std::size_t>(top_desc.width) * top_desc.height * 4U,
+                top_desc.width * 4U);
+        }
+        gfx.set_bottom_hud_rgba(renderer.bottom_rgba(),
+                                pocketxp::launcher::LauncherRenderer::bottom_width(),
+                                pocketxp::launcher::LauncherRenderer::bottom_height());
+
+        gfx.begin_frame();
+        if (top_tex.valid()) {
+            pocketxp::pal::SpriteDrawCmd cmd{};
+            cmd.texture = top_tex;
+            cmd.src_w = static_cast<float>(top_desc.width);
+            cmd.src_h = static_cast<float>(top_desc.height);
+            gfx.draw_quad(cmd);
+        }
+        gfx.end_frame();
+        gfx.present();
+    };
+
+    auto run_graphical_backups = [&](pocketxp::launcher::LauncherEntry& game) {
+        using pocketxp::vfs::SaveBackupManager;
+        const std::string save_dir = std::string(kSavesDir) + "/" + game.slug;
+        auto backups = SaveBackupManager::list_backups(save_dir);
+        std::size_t sel = 0;
+        bool confirming = false;
+        std::string status_msg;
+        bool sub_dirty = true;
+        bool prev_touch = false;
+
+        while (aptMainLoop()) {
+            hidScanInput();
+            const u32 kd = hidKeysDown();
+            const u32 kh = hidKeysHeld();
+            const bool touch_now = (kh & KEY_TOUCH) != 0;
+            const bool touch_edge = touch_now && !prev_touch;
+            prev_touch = touch_now;
+
+            int tx = 0, ty = 0;
+            if (touch_edge) {
+                touchPosition tp{};
+                hidTouchRead(&tp);
+                tx = tp.px;
+                ty = tp.py;
+            }
+
+            const bool press_a =
+                (kd & KEY_A) != 0 || (touch_edge && tx >= 6 && tx < 156 && ty >= 204 && ty < 236);
+            const bool press_b = (kd & (KEY_B | KEY_START)) != 0 ||
+                                 (touch_edge && tx >= 164 && tx < 314 && ty >= 204 && ty < 236);
+
+            if (confirming) {
+                if (press_b) {
+                    confirming = false;
+                    status_msg = "RESTORE CANCELLED.";
+                    sub_dirty = true;
+                } else if (press_a && sel < backups.size()) {
+                    std::string err;
+                    const auto chosen = backups[sel];
+                    if (SaveBackupManager::restore_backup(save_dir, chosen.filename, &err)) {
+                        status_msg = "RESTORED " + chosen.filename + " (UNDO SAVED)";
+                        backups = SaveBackupManager::list_backups(save_dir);
+                        if (sel >= backups.size() && !backups.empty()) {
+                            sel = backups.size() - 1;
+                        }
+                    } else {
+                        status_msg = "RESTORE FAILED: " + err;
+                    }
+                    confirming = false;
+                    sub_dirty = true;
+                }
+            } else {
+                if (press_b) {
+                    break;
+                }
+                if (!backups.empty()) {
+                    if ((kd & KEY_DOWN) && sel + 1 < backups.size()) {
+                        ++sel;
+                        sub_dirty = true;
+                    }
+                    if ((kd & KEY_UP) && sel > 0) {
+                        --sel;
+                        sub_dirty = true;
+                    }
+                    if (touch_edge && ty >= 26 && ty < 194) {
+                        const std::size_t max_rows = 6;
+                        const std::size_t start = (sel >= max_rows) ? (sel - max_rows + 1) : 0;
+                        const std::size_t row = static_cast<std::size_t>((ty - 26) / 28);
+                        if (start + row < backups.size()) {
+                            sel = start + row;
+                            sub_dirty = true;
+                        }
+                    }
+                    if (press_a) {
+                        if (backups[sel].is_backup) {
+                            confirming = true;
+                            sub_dirty = true;
+                        } else {
+                            status_msg = "PICK A .BAK1..3 OR .PRE_RESTORE.BAK ENTRY.";
+                            sub_dirty = true;
+                        }
+                    }
+                }
+            }
+
+            if (sub_dirty) {
+                renderer.render_backups(game, backups, sel, confirming, status_msg, ui_state);
+                sub_dirty = false;
+            }
+            present_dual_frame();
+        }
+
+        // Refresh save/backup counts on the library entry.
+        game.save_count = 0;
+        game.backup_count = 0;
+        for (const auto& b : SaveBackupManager::list_backups(save_dir)) {
+            if (b.is_backup) ++game.backup_count;
+            else ++game.save_count;
+        }
+    };
+
+    auto run_graphical_updater = [&]() {
+        using namespace pocketxp::net;
+        std::vector<std::string> lines = {"CHECKING GITHUB RELEASES..."};
+        renderer.render_updater(pocketxp::kVersionString, "...", target_3dsx_path, lines, false,
+                                true, ui_state);
+        present_dual_frame();
+
+        const HttpGetFn transport = make_default_http_get();
+        const UpdateCheckResult chk =
+            check_github_release_update(pocketxp::kVersionString, transport);
+
+        bool can_install = false;
+        std::string latest_ver = "N/A";
+        if (!chk.ok) {
+            logger.logf("[updater] check failed: %s", chk.error_message.c_str());
+            lines = {"CHECK FAILED:", chk.error_message};
+        } else {
+            latest_ver = chk.latest.tag_name;
+            logger.logf("[updater] current=v%s latest=%s update_available=%d",
+                        pocketxp::kVersionString, latest_ver.c_str(),
+                        chk.update_available ? 1 : 0);
+            if (!chk.update_available) {
+                lines = {"POCKETXP IS ALREADY UP TO DATE!"};
+            } else {
+                can_install = true;
+                lines = {"UPDATE READY: " + latest_ver, "SHA256SUMS.TXT + ATOMIC .3DSX SWAP"};
+            }
+        }
+
+        bool done = false;
+        bool prev_touch = false;
+        renderer.render_updater(pocketxp::kVersionString, latest_ver, target_3dsx_path, lines,
+                                can_install, false, ui_state);
+        while (aptMainLoop() && !done) {
+            hidScanInput();
+            const u32 kd = hidKeysDown();
+            const u32 kh = hidKeysHeld();
+            const bool touch_now = (kh & KEY_TOUCH) != 0;
+            const bool touch_edge = touch_now && !prev_touch;
+            prev_touch = touch_now;
+            int tx = 0, ty = 0;
+            if (touch_edge) {
+                touchPosition tp{};
+                hidTouchRead(&tp);
+                tx = tp.px;
+                ty = tp.py;
+            }
+            const bool press_a =
+                (kd & KEY_A) != 0 || (touch_edge && tx >= 6 && tx < 156 && ty >= 204 && ty < 236);
+            const bool press_b = (kd & (KEY_B | KEY_START)) != 0 ||
+                                 (touch_edge && tx >= 164 && tx < 314 && ty >= 204 && ty < 236);
+
+            if (press_b) {
+                break;
+            }
+            if (can_install && press_a) {
+                can_install = false;
+                lines.push_back("DOWNLOADING UPDATE...");
+                renderer.render_updater(pocketxp::kVersionString, latest_ver, target_3dsx_path,
+                                        lines, false, true, ui_state);
+                present_dual_frame();
+
+                const UpdateInstallResult inst = download_and_install_3dsx_update(
+                    chk.latest, target_3dsx_path, transport, true,
+                    [&](std::string_view stage) {
+                        lines.emplace_back(stage);
+                        renderer.render_updater(pocketxp::kVersionString, latest_ver,
+                                                target_3dsx_path, lines, false, true, ui_state);
+                        present_dual_frame();
+                    });
+                if (inst.ok) {
+                    logger.logf("[updater] installed tag=%s sha256=%s", inst.installed_tag.c_str(),
+                                inst.actual_sha256.c_str());
+                    lines.push_back("OK! UPDATED TO " + inst.installed_tag);
+                    lines.push_back("RESTART POCKETXP TO RUN NEW VERSION.");
+                } else {
+                    logger.logf("[updater] install failed: %s", inst.error_message.c_str());
+                    lines.push_back("UPDATE FAILED: " + inst.error_message);
+                }
+                renderer.render_updater(pocketxp::kVersionString, latest_ver, target_3dsx_path,
+                                        lines, false, false, ui_state);
+            }
+            present_dual_frame();
+        }
+    };
+
+    std::string chosen_path;
+    bool dirty = true;
+    bool prev_touch = false;
+    u64 last_telemetry_ms = osGetTime();
+
+    while (aptMainLoop()) {
+        hidScanInput();
+        const u32 kd = hidKeysDown();
+        const u32 kh = hidKeysHeld();
+
+        const u64 now_ms = osGetTime();
+        if (now_ms - last_telemetry_ms >= 2000ULL) {
+            last_telemetry_ms = now_ms;
+            ui_state.clock_time = format_clock_hhmm();
+            ui_state.battery = ptmu.poll();
+            ui_state.linear_free_bytes = static_cast<std::uint64_t>(linearSpaceFree());
+            dirty = true;
+        }
+
+        pocketxp::launcher::LauncherAction action = pocketxp::launcher::LauncherAction::None;
+
+        // Hardware D-Pad / face buttons.
+        if (kd & KEY_START) {
+            action = pocketxp::launcher::LauncherAction::Exit;
+        } else if (kd & KEY_A) {
+            if (!entries.empty()) action = pocketxp::launcher::LauncherAction::LaunchSelected;
+        } else if (kd & KEY_X) {
+            if (!entries.empty()) action = pocketxp::launcher::LauncherAction::OpenBackups;
+        } else if (kd & KEY_L) {
+            action = pocketxp::launcher::LauncherAction::CycleControls;
+        } else if (kd & KEY_Y) {
+            action = pocketxp::launcher::LauncherAction::OpenUpdates;
+        } else if (kd & (KEY_DOWN | KEY_RIGHT)) {
+            if (ui_state.move_selection(+1, entries.size())) dirty = true;
+        } else if (kd & (KEY_UP | KEY_LEFT)) {
+            if (ui_state.move_selection(-1, entries.size())) dirty = true;
+        }
+
+        // Bottom-screen touch input.
+        const bool touch_now = (kh & KEY_TOUCH) != 0;
+        if (touch_now && !prev_touch && action == pocketxp::launcher::LauncherAction::None) {
+            touchPosition tp{};
+            hidTouchRead(&tp);
+            bool sel_changed = false;
+            action = pocketxp::launcher::handle_launcher_touch(
+                tp.px, tp.py, ui_state, entries.size(), &sel_changed);
+            if (sel_changed) dirty = true;
+        }
+        prev_touch = touch_now;
+
+        if (action == pocketxp::launcher::LauncherAction::Exit) {
+            chosen_path.clear();
+            break;
+        }
+        if (action == pocketxp::launcher::LauncherAction::LaunchSelected &&
+            ui_state.selected < entries.size()) {
+            chosen_path = entries[ui_state.selected].path;
+            break;
+        }
+        if (action == pocketxp::launcher::LauncherAction::CycleControls) {
+            const auto next_preset =
+                pocketxp::input::next_control_preset(global_controls.preset);
+            global_controls = pocketxp::input::ControlProfile::from_preset(next_preset);
+            const bool ok =
+                pocketxp::input::save_control_profile_file(kControlsIniPath, global_controls);
+            ui_state.control_preset = global_controls.preset;
+            ui_state.status_banner =
+                std::string("CONTROLS: ") +
+                pocketxp::input::control_preset_label(global_controls.preset) +
+                (ok ? " (SAVED)" : " (SAVE ERR)");
+            dirty = true;
+        } else if (action == pocketxp::launcher::LauncherAction::OpenBackups &&
+                   ui_state.selected < entries.size()) {
+            run_graphical_backups(entries[ui_state.selected]);
+            dirty = true;
+        } else if (action == pocketxp::launcher::LauncherAction::OpenUpdates) {
+            run_graphical_updater();
+            dirty = true;
+        }
+
+        if (dirty) {
+            ui_state.clamp_selection(entries.size());
+            renderer.render_library(entries, ui_state);
+            dirty = false;
+        }
+
+        present_dual_frame();
+    }
+
+    if (top_tex.valid()) {
+        gfx.destroy_texture(top_tex);
+    }
+    gfx.shutdown();
+    return chosen_path;
+}
+
 class BottomHudRenderer {
 public:
     static constexpr int kW = pocketxp::core::hud_layout::kScreenW;
@@ -1381,6 +1817,9 @@ int main(int argc, char* argv[]) {
     ensure_dir(kBaseDir);
     ensure_dir(kGamesDir);
     ensure_dir(kSavesDir);
+    ensure_dir(kCoversDir);
+    ensure_dir(kCacheDir);
+    ensure_dir(kThumbCacheDir);
     ensure_dir(kPluginsDir);
 
     pocketxp::input::ControlProfile global_controls =
@@ -1416,22 +1855,27 @@ int main(int argc, char* argv[]) {
             gfxExit();
             return 1;
         }
-    } else if (file_exists(kBootPxpPath)) {
-        chosen_game = kBootPxpPath;
     } else {
-        const auto games = scan_games_dir(kGamesDir);
-        const bool has_dspfirm = file_exists(kDspFirmPath);
-        logger.logf("dspfirm=%d path=%s", has_dspfirm ? 1 : 0, kDspFirmPath);
-        std::string target_3dsx_path = kDefault3dsxPath;
-        if (argc > 0 && argv && argv[0] && lower_ext(argv[0]) == ".3dsx") {
-            target_3dsx_path = argv[0];
+        // Check one-shot forwarder handoff (APT deliver-arg or next_boot.txt) first.
+        chosen_game = try_read_direct_boot_handoff(logger);
+        if (chosen_game.empty() && file_exists(kBootPxpPath)) {
+            chosen_game = kBootPxpPath;
         }
-        chosen_game = run_game_picker(games, model_name, boot_lin_free, has_dspfirm,
-                                      global_controls, target_3dsx_path, logger);
         if (chosen_game.empty()) {
-            logger.logf("picker cancelled by user");
-            gfxExit();
-            return 0;
+            const bool has_dspfirm = file_exists(kDspFirmPath);
+            logger.logf("dspfirm=%d path=%s", has_dspfirm ? 1 : 0, kDspFirmPath);
+            std::string target_3dsx_path = kDefault3dsxPath;
+            if (argc > 0 && argv && argv[0] && lower_ext(argv[0]) == ".3dsx") {
+                target_3dsx_path = argv[0];
+            }
+            chosen_game = run_graphical_launcher(model_name, model_short, boot_lin_free,
+                                                 has_dspfirm, global_controls,
+                                                 target_3dsx_path, logger);
+            if (chosen_game.empty()) {
+                logger.logf("launcher cancelled by user");
+                gfxExit();
+                return 0;
+            }
         }
     }
 

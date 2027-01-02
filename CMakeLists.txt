@@ -79,6 +79,7 @@ include(PocketXPGraphics)
 include(PocketXPAudioInput)
 include(PocketXPCompat)
 include(PocketXPPxpPack)
+include(PocketXPLauncher)
 
 add_library(pocketxp_compat STATIC ${POCKETXP_COMPAT_SOURCES})
 target_include_directories(pocketxp_compat PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include")
@@ -91,6 +92,7 @@ if(POCKETXP_TARGET STREQUAL "3ds")
     add_executable(pocketxp runtime/src/main_3ds.cpp)
     target_link_libraries(pocketxp PRIVATE
         pocketxp_ruby
+        pocketxp_launcher
         pocketxp_embedded_shaders
         pocketxp_core
         pocketxp_vfs
@@ -105,6 +107,8 @@ if(POCKETXP_TARGET STREQUAL "3ds")
         DESCRIPTION "Open-Source RGSS1 Runtime"
         AUTHOR "PocketXP Contributors"
     )
+
+    add_subdirectory(tools/pxp-forwarder)
 else()
     add_executable(pocketxp runtime/src/main_host.cpp)
     target_link_libraries(pocketxp PRIVATE
