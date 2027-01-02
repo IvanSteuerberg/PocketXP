@@ -1,5 +1,8 @@
 # PocketXP Documentation Update Log
 
+## 2027-01-02
+* Updated the [implementation handoff](roadmap/status.md) with the New 3DS allocation failure, candidate memory changes and the pending 450-frame check.
+
 ## 2027-01-01
 * **Creation**: Added [Implementation Status and Agent Handoff](roadmap/status.md) recording verified M0–M5 builds, Azahar New 3DS CRuby 3.1.6 metrics, and next tasks.
 * **Update**: Standardized the canonical 16-byte 2D-paginated `TEX_PICA` header (`page_cols`, `page_rows`, `page_stride_x`, `page_stride_y`, `flags`) in [PXP Archive Format (v1)](specs/pxp-archive-format.md) to match `pal/graphics.hpp`, `PxpArchiveVfs`, and `pxp-pack`.
