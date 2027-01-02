@@ -542,6 +542,7 @@ std::size_t expected_tex_page_bytes(std::uint16_t w_pot,
 // header geometry, 2D page grid consistency, POT page dimensions, per-page
 // byte sizes and exact payload length.
 bool validate_tex_pica_payload(const std::vector<std::uint8_t>& payload,
+                               std::uint16_t asset_flags,
                                const std::string& logical_path,
                                pocketxp::pal::TexPicaHeader& out_header,
                                std::string& out_error) {
@@ -569,6 +570,18 @@ bool validate_tex_pica_payload(const std::vector<std::uint8_t>& payload,
     if (h.page_cols != expected_cols || h.page_rows != expected_rows ||
         static_cast<std::uint32_t>(h.page_count) != expected_cols * expected_rows) {
         out_error = logical_path + ": TEX_PICA header page grid does not match image dimensions";
+        return false;
+    }
+
+    const bool entry_paginated = (asset_flags & kAssetFlagTexPaginated) != 0;
+    if (entry_paginated != (h.page_count > 1)) {
+        out_error = logical_path + ": TEX_PICA entry paginated flag does not match page_count";
+        return false;
+    }
+    const bool entry_top_to_bottom = (asset_flags & kAssetFlagTexTopToBottom) != 0;
+    const bool hdr_top_to_bottom = (h.flags & kTexFlagRowOrderTopToBottom) != 0;
+    if (entry_top_to_bottom != hdr_top_to_bottom) {
+        out_error = logical_path + ": TEX_PICA entry row-order flag does not match header flags";
         return false;
     }
 
@@ -1225,6 +1238,28 @@ std::string format_inspect_summary(const std::string& pxp_path, const InspectRep
     return oss.str();
 }
 
+std::string format_inspect_entry_list(const InspectReport& report) {
+    auto type_label = [](AssetType t) -> const char* {
+        switch (t) {
+            case AssetType::Raw: return "RAW";
+            case AssetType::TexPica: return "TEX_PICA";
+            case AssetType::AudAdpcm: return "AUD_ADPCM";
+            case AssetType::ScriptPatch: return "SCRIPT_PATCH";
+        }
+        return "UNKNOWN";
+    };
+    std::ostringstream oss;
+    oss << "Entries (" << report.entries.size() << "):\n";
+    for (const auto& e : report.entries) {
+        oss << "  " << std::left << std::setw(12) << type_label(e.asset_type) << " "
+            << std::setw(4) << (e.compression == CompressionType::Lz4 ? "LZ4" : "NONE") << " "
+            << std::right << std::setw(10) << e.stored_size << " / "
+            << std::setw(10) << e.uncompressed_size << "  "
+            << e.logical_path << "\n";
+    }
+    return oss.str();
+}
+
 std::string format_inspect_report_json(const std::string& pxp_path, const InspectReport& report) {
     const double file_mb = static_cast<double>(report.file_size) / (1024.0 * 1024.0);
     std::ostringstream oss;
@@ -1428,6 +1463,35 @@ bool inspect_pxp_archive(const std::string& pxp_path,
         }
     }
 
+    // Verify non-empty payload byte ranges do not overlap each other.
+    {
+        struct Span {
+            std::uint64_t begin;
+            std::uint64_t end;
+            std::size_t entry_idx;
+        };
+        std::vector<Span> spans;
+        spans.reserve(entries.size());
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            if (entries[i].stored_size > 0) {
+                spans.push_back({entries[i].data_offset,
+                                 entries[i].data_offset + entries[i].stored_size,
+                                 i});
+            }
+        }
+        std::sort(spans.begin(), spans.end(), [](const Span& a, const Span& b) {
+            if (a.begin != b.begin) return a.begin < b.begin;
+            return a.end < b.end;
+        });
+        for (std::size_t i = 1; i < spans.size(); ++i) {
+            if (spans[i].begin < spans[i - 1].end) {
+                return fail(".pxp entry '" + entries[spans[i].entry_idx].logical_path +
+                            "' payload overlaps entry '" +
+                            entries[spans[i - 1].entry_idx].logical_path + "'");
+            }
+        }
+    }
+
     if (out.file_size > max_payload_end) {
         add_warning("archive has " + std::to_string(out.file_size - max_payload_end) +
                     " trailing bytes beyond the last payload");
@@ -1481,7 +1545,7 @@ bool inspect_pxp_archive(const std::string& pxp_path,
             if (e.asset_type == AssetType::TexPica) {
                 pocketxp::pal::TexPicaHeader th{};
                 std::string terr;
-                if (!validate_tex_pica_payload(payload, e.logical_path, th, terr)) {
+                if (!validate_tex_pica_payload(payload, e.asset_flags, e.logical_path, th, terr)) {
                     return fail(terr);
                 }
                 if (th.page_count > 1) {

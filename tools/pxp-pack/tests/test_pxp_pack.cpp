@@ -1852,15 +1852,71 @@ void test_inspect_and_verify(const fs::path& tmp_root) {
             CHECK(!pxp_pack::inspect_pxp_archive(corrupt_adpcm_path.string(), r, true, &cerr));
             CHECK(cerr.find("AUD_ADPCM") != std::string::npos);
         }
+        // 6. Overlapping payload byte ranges between two entries.
+        if (rep.entries.size() >= 2) {
+            auto bad_overlap = pristine;
+            // Point entry 1's data_offset to entry 0's data_offset so their payloads overlap.
+            const std::size_t idx1 = pxp_pack::kPxpHeaderSize + pxp_pack::kPxpIndexEntrySize;
+            pxp_pack::write_u64_le(bad_overlap.data() + idx1 + 0x08, rep.entries[0].data_offset);
+            const fs::path overlap_path = tmp_root / "corrupt_overlap.pxp";
+            write_binary_file(overlap_path, bad_overlap);
+            pxp_pack::InspectReport r_ov;
+            std::string cerr;
+            CHECK(!pxp_pack::inspect_pxp_archive(overlap_path.string(), r_ov, false, &cerr));
+            CHECK(cerr.find("overlap") != std::string::npos);
+        }
+
+        // 7. Unsorted TOC (swap entries 0 and 1 so path_hash is descending).
+        if (rep.entries.size() >= 2) {
+            auto bad_sort = pristine;
+            const std::size_t idx0 = pxp_pack::kPxpHeaderSize;
+            const std::size_t idx1 = idx0 + pxp_pack::kPxpIndexEntrySize;
+            for (std::size_t b = 0; b < pxp_pack::kPxpIndexEntrySize; ++b) {
+                std::swap(bad_sort[idx0 + b], bad_sort[idx1 + b]);
+            }
+            const fs::path unsorted_path = tmp_root / "corrupt_unsorted.pxp";
+            write_binary_file(unsorted_path, bad_sort);
+            pxp_pack::InspectReport r_us;
+            std::string cerr;
+            CHECK(!pxp_pack::inspect_pxp_archive(unsorted_path.string(), r_us, false, &cerr));
+            CHECK(cerr.find("sorted") != std::string::npos);
+        }
+
+        // 8. Mismatched TEX_PICA entry paginated flag (clear kAssetFlagTexPaginated on 4-page Grid).
+        {
+            std::size_t grid_idx = rep.entries.size();
+            for (std::size_t i = 0; i < rep.entries.size(); ++i) {
+                if (rep.entries[i].logical_path == "graphics/pictures/grid") {
+                    grid_idx = i;
+                    break;
+                }
+            }
+            CHECK(grid_idx < rep.entries.size());
+            if (grid_idx < rep.entries.size()) {
+                auto bad_flag = pristine;
+                const std::size_t flag_off =
+                    pxp_pack::kPxpHeaderSize + grid_idx * pxp_pack::kPxpIndexEntrySize + 0x1E;
+                const std::uint16_t orig_flags = pxp_pack::read_u16_le(bad_flag.data() + flag_off);
+                CHECK((orig_flags & pxp_pack::kAssetFlagTexPaginated) != 0);
+                pxp_pack::write_u16_le(bad_flag.data() + flag_off,
+                                       static_cast<std::uint16_t>(orig_flags & ~pxp_pack::kAssetFlagTexPaginated));
+                const fs::path bad_flag_path = tmp_root / "corrupt_tex_flag.pxp";
+                write_binary_file(bad_flag_path, bad_flag);
+                pxp_pack::InspectReport r_fl;
+                std::string cerr;
+                CHECK(!pxp_pack::inspect_pxp_archive(bad_flag_path.string(), r_fl, true, &cerr));
+                CHECK(cerr.find("paginated") != std::string::npos);
+            }
+        }
     }
 
-    // CLI --inspect [--verify] [--quiet] [--report].
+    // CLI --inspect [--verify] [--list] [--quiet] [--report], --version, and pack --verify.
 #ifdef PXP_PACK_BIN_PATH
     {
         const fs::path cli_log = tmp_root / "inspect_cli.txt";
         const fs::path cli_json = tmp_root / "inspect_cli.json";
         const std::string cmd = std::string("\"") + PXP_PACK_BIN_PATH + "\" --inspect \"" +
-                                out_auto.string() + "\" --verify --report \"" +
+                                out_auto.string() + "\" --verify --list --report \"" +
                                 cli_json.string() + "\" > \"" + cli_log.string() + "\" 2>&1";
         CHECK(std::system(cmd.c_str()) == 0);
         const auto log_bytes = read_binary_file(cli_log);
@@ -1869,10 +1925,45 @@ void test_inspect_and_verify(const fs::path& tmp_root) {
         CHECK(log_text.find("verified: yes") != std::string::npos);
         CHECK(log_text.find("RGBA5551=1") != std::string::npos);
         CHECK(log_text.find("audio:    1 ADPCM") != std::string::npos);
+        CHECK(log_text.find("Entries (5):") != std::string::npos);
+        CHECK(log_text.find("graphics/pictures/grid") != std::string::npos);
+        CHECK(log_text.find("audio/se/blip") != std::string::npos);
         const auto json_bytes = read_binary_file(cli_json);
         const std::string json_text(json_bytes.begin(), json_bytes.end());
         CHECK(json_text.find("\"payloads_verified\": true") != std::string::npos);
         CHECK(json_text.find("\"aud_adpcm_count\": 1") != std::string::npos);
+
+        // --version / -V prints version string and exits 0.
+        const fs::path ver_log = tmp_root / "version_cli.txt";
+        const std::string vcmd = std::string("\"") + PXP_PACK_BIN_PATH + "\" --version > \"" +
+                                 ver_log.string() + "\" 2>&1";
+        CHECK(std::system(vcmd.c_str()) == 0);
+        const auto vbytes = read_binary_file(ver_log);
+        const std::string vtext(vbytes.begin(), vbytes.end());
+        CHECK(vtext.find("pxp-pack ") != std::string::npos);
+
+        // Pack + post-pack --verify in a single CLI invocation.
+        const fs::path pack_ver_out = tmp_root / "pack_and_verify.pxp";
+        const fs::path pack_ver_log = tmp_root / "pack_and_verify.txt";
+        const std::string pvcmd = std::string("\"") + PXP_PACK_BIN_PATH + "\" \"" + proj.string() +
+                                  "\" -o \"" + pack_ver_out.string() + "\" --threads 2 --verify > \"" +
+                                  pack_ver_log.string() + "\" 2>&1";
+        CHECK(std::system(pvcmd.c_str()) == 0);
+        const auto pvbytes = read_binary_file(pack_ver_log);
+        const std::string pvtext(pvbytes.begin(), pvbytes.end());
+        CHECK(pvtext.find("pxp-pack complete") != std::string::npos);
+        CHECK(pvtext.find("verified: yes (5 entries") != std::string::npos);
+
+        // --list without --inspect exits with code 2.
+        const fs::path list_err_log = tmp_root / "list_err.txt";
+        const std::string lcmd = std::string("\"") + PXP_PACK_BIN_PATH + "\" --list > \"" +
+                                 list_err_log.string() + "\" 2>&1";
+        const int lrc = std::system(lcmd.c_str());
+#if defined(_WIN32)
+        CHECK(lrc == 2);
+#else
+        CHECK(lrc != -1 && WIFEXITED(lrc) && WEXITSTATUS(lrc) == 2);
+#endif
 
         // --quiet suppresses stdout while still validating successfully.
         const fs::path quiet_log = tmp_root / "inspect_cli_quiet.txt";

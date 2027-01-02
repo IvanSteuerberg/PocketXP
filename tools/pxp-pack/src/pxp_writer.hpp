@@ -97,6 +97,9 @@ bool inspect_pxp_archive(const std::string& pxp_path,
 // Formats a human-readable inspection summary for terminal output.
 std::string format_inspect_summary(const std::string& pxp_path, const InspectReport& report);
 
+// Formats a deterministic per-entry listing table for --inspect --list.
+std::string format_inspect_entry_list(const InspectReport& report);
+
 // Formats an InspectReport as deterministic JSON.
 std::string format_inspect_report_json(const std::string& pxp_path, const InspectReport& report);
 

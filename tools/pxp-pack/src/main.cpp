@@ -7,14 +7,15 @@
 #include <string>
 #include <string_view>
 
+#include "pocketxp/version.hpp"
 #include "pxp_writer.hpp"
 
 namespace {
 
 void print_usage(std::ostream& os) {
     os << "Usage:\n"
-       << "  pxp-pack <input_dir_or_rgssad> -o <output.pxp> [options]\n"
-       << "  pxp-pack --inspect <archive.pxp> [--verify] [--report <json>] [options]\n\n"
+       << "  pxp-pack <input_dir_or_rgssad> -o <output.pxp> [--verify] [options]\n"
+       << "  pxp-pack --inspect <archive.pxp> [--verify] [--list] [--report <json>] [options]\n\n"
        << "Options:\n"
        << "  -o, --output <path>        Output .pxp archive path (required for packing)\n"
        << "  --threads <N>              Worker threads (default: auto)\n"
@@ -26,9 +27,11 @@ void print_usage(std::ostream& os) {
        << "  --compress-tex <codec>     lz4|none (default: lz4)\n"
        << "  --rewrite-ruby18           Emit SCRIPT_PATCH overlays for Ruby 1.8 syntax\n"
        << "  --inspect <path>           Validate an existing .pxp archive and print a summary\n"
-       << "  --verify                   With --inspect: decompress and validate all payloads\n"
+       << "  --verify                   Decompress and validate all payloads (works with packing or --inspect)\n"
+       << "  --list                     With --inspect: print every archive entry with type and sizes\n"
        << "  --quiet, -q                Suppress informational stdout output\n"
        << "  --report <json>            Write pack or inspect summary report JSON to path\n"
+       << "  -V, --version              Print pxp-pack version and exit\n"
        << "  -h, --help                 Show this help message\n";
 }
 
@@ -85,7 +88,8 @@ bool parse_u32_arg(const char* s, std::uint32_t& out) {
 int main(int argc, char** argv) {
     pxp_pack::PackOptions opts;
     std::string inspect_path;
-    bool inspect_verify = false;
+    bool verify = false;
+    bool list_entries = false;
     bool quiet = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -94,7 +98,17 @@ int main(int argc, char** argv) {
             print_usage(std::cout);
             return 0;
         }
-        if (arg == "-o" || arg == "--output") {
+        if (arg == "-V" || arg == "--version") {
+            std::cout << "pxp-pack " << pocketxp::kVersionString << "\n";
+            return 0;
+        }
+        if (arg == "-i" || arg == "--input") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: missing value for " << arg << "\n";
+                return 2;
+            }
+            opts.input_path = argv[++i];
+        } else if (arg == "-o" || arg == "--output") {
             if (i + 1 >= argc) {
                 std::cerr << "error: missing value for " << arg << "\n";
                 return 2;
@@ -145,7 +159,9 @@ int main(int argc, char** argv) {
             }
             inspect_path = argv[++i];
         } else if (arg == "--verify") {
-            inspect_verify = true;
+            verify = true;
+        } else if (arg == "--list") {
+            list_entries = true;
         } else if (arg == "--quiet" || arg == "-q") {
             quiet = true;
         } else if (arg == "--report") {
@@ -173,12 +189,15 @@ int main(int argc, char** argv) {
         }
         pxp_pack::InspectReport report;
         std::string error;
-        if (!pxp_pack::inspect_pxp_archive(inspect_path, report, inspect_verify, &error)) {
+        if (!pxp_pack::inspect_pxp_archive(inspect_path, report, verify, &error)) {
             std::cerr << "pxp-pack inspect failed: " << error << "\n";
             return 1;
         }
         if (!quiet) {
             std::cout << pxp_pack::format_inspect_summary(inspect_path, report);
+            if (list_entries) {
+                std::cout << pxp_pack::format_inspect_entry_list(report);
+            }
         }
         if (!opts.report_json_path.empty()) {
             const std::filesystem::path rep_path(opts.report_json_path);
@@ -204,8 +223,8 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    if (inspect_verify) {
-        std::cerr << "error: --verify requires --inspect\n";
+    if (list_entries) {
+        std::cerr << "error: --list requires --inspect\n";
         return 2;
     }
 
@@ -227,6 +246,15 @@ int main(int argc, char** argv) {
     if (!pxp_pack::pack_to_pxp(opts, stats, &error)) {
         std::cerr << "pxp-pack failed: " << error << "\n";
         return 1;
+    }
+
+    pxp_pack::InspectReport verify_report;
+    if (verify) {
+        std::string verify_err;
+        if (!pxp_pack::inspect_pxp_archive(opts.output_path, verify_report, true, &verify_err)) {
+            std::cerr << "pxp-pack post-pack verify failed: " << verify_err << "\n";
+            return 1;
+        }
     }
 
     if (!quiet) {
@@ -256,8 +284,12 @@ int main(int argc, char** argv) {
         }
         std::cout << "  raw:      " << stats.raw_count << " (" << stats.raw_compressed_count
                   << " LZ4, " << stats.raw_output_bytes << " bytes)"
-                  << " | script patches: " << stats.script_patch_count << "\n"
-                  << "  warnings: " << stats.warning_count << "\n";
+                  << " | script patches: " << stats.script_patch_count << "\n";
+        if (verify) {
+            std::cout << "  verified: yes (" << verify_report.header.entry_count
+                      << " entries, LZ4/TEX_PICA/AUD_ADPCM payloads validated)\n";
+        }
+        std::cout << "  warnings: " << stats.warning_count << "\n";
         if (!stats.warnings_summary.empty()) {
             std::cout << stats.warnings_summary << "\n";
         }
