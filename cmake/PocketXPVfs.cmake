@@ -9,6 +9,7 @@ add_library(pocketxp_vfs STATIC
     "${_pxp_vfs_root}/runtime/src/vfs/loose_dir_vfs.cpp"
     "${_pxp_vfs_root}/runtime/src/vfs/pxp_archive_vfs.cpp"
     "${_pxp_vfs_root}/runtime/src/vfs/rgssad_vfs.cpp"
+    "${_pxp_vfs_root}/runtime/src/vfs/save_backup_manager.cpp"
 )
 
 target_include_directories(pocketxp_vfs

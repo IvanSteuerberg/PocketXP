@@ -6,6 +6,7 @@
 
 #include "pocketxp/config/user_config.hpp"
 #include "pocketxp/core/atomic_save.hpp"
+#include "pocketxp/vfs/save_backup_manager.hpp"
 
 namespace fs = std::filesystem;
 
@@ -202,11 +203,77 @@ void test_atomic_save_rotation_recovery_and_restore() {
     fs::remove_all(tmp_dir, ec);
 }
 
+void test_save_backup_manager_list_and_reversible_restore() {
+    using namespace pocketxp::core;
+    using namespace pocketxp::vfs;
+
+    const fs::path tmp_dir = fs::temp_directory_path() / "pxp_save_backup_mgr_test";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    const fs::path save_dir = tmp_dir / "saves" / "rpg_demo";
+    fs::create_directories(save_dir, ec);
+
+    const std::string target = (save_dir / "Save1.rxdata").string();
+    std::string err;
+    CHECK(write_atomic_with_backups(target, "STATE_1", 7, 3, &err));
+    CHECK(write_atomic_with_backups(target, "STATE_2", 7, 3, &err));
+    CHECK(write_atomic_with_backups(target, "STATE_3", 7, 3, &err));
+    CHECK(write_atomic_with_backups(target, "STATE_4_LIVE", 12, 3, &err));
+
+    // Also drop non-save noise files that must be ignored by list_backups.
+    {
+        std::ofstream(save_dir / "controls.ini") << "preset = standard\n";
+        std::ofstream(save_dir / "Save1.rxdata.tmp") << "partial";
+        std::ofstream(save_dir / ".pxp_se_99.ogg") << "tmp";
+    }
+
+    const auto list1 = SaveBackupManager::list_backups(save_dir.string());
+    CHECK(list1.size() == 4);  // Save1.rxdata + .bak1 + .bak2 + .bak3
+    if (list1.size() == 4) {
+        CHECK(list1[0].filename == "Save1.rxdata" && !list1[0].is_backup && list1[0].backup_slot == 0);
+        CHECK(list1[0].size_bytes == 12);
+        CHECK(list1[1].filename == "Save1.rxdata.bak1" && list1[1].is_backup && list1[1].backup_slot == 1);
+        CHECK(list1[2].filename == "Save1.rxdata.bak2" && list1[2].is_backup && list1[2].backup_slot == 2);
+        CHECK(list1[3].filename == "Save1.rxdata.bak3" && list1[3].is_backup && list1[3].backup_slot == 3);
+        CHECK(list1[0].mtime_epoch > 0);
+    }
+
+    CHECK(!SaveBackupManager::format_timestamp(1704153600LL).empty());
+    CHECK(SaveBackupManager::format_size(512) == "512B");
+    CHECK(SaveBackupManager::format_size(2048) == "2.0K");
+
+    // Reject path traversal, missing files, and live primary file restore.
+    CHECK(!SaveBackupManager::restore_backup(save_dir.string(), "../escape.bak1", &err));
+    CHECK(!SaveBackupManager::restore_backup(save_dir.string(), "Save1.rxdata", &err));
+    CHECK(!SaveBackupManager::restore_backup(save_dir.string(), "Save9.rxdata.bak1", &err));
+    CHECK(read_text(target) == "STATE_4_LIVE");
+
+    // Restore .bak2 (STATE_2): primary becomes STATE_2, prior live is stashed in .pre_restore.bak!
+    CHECK(SaveBackupManager::restore_backup(save_dir.string(), "Save1.rxdata.bak2", &err));
+    CHECK(read_text(target) == "STATE_2");
+    CHECK(read_text(save_dir / "Save1.rxdata.pre_restore.bak") == "STATE_4_LIVE");
+    // Original backup remains untouched on disk.
+    CHECK(read_text(save_dir / "Save1.rxdata.bak2") == "STATE_2");
+    CHECK(!fs::exists(save_dir / "Save1.rxdata.restore.tmp"));
+
+    // Undo the restore by restoring .pre_restore.bak -> primary returns to STATE_4_LIVE!
+    const auto list2 = SaveBackupManager::list_backups(save_dir.string());
+    CHECK(list2.size() == 5);
+    CHECK(list2.back().is_pre_restore && list2.back().filename == "Save1.rxdata.pre_restore.bak");
+
+    CHECK(SaveBackupManager::restore_backup(save_dir.string(), "Save1.rxdata.pre_restore.bak", &err));
+    CHECK(read_text(target) == "STATE_4_LIVE");
+    CHECK(read_text(save_dir / "Save1.rxdata.pre_restore.bak") == "STATE_2");
+
+    fs::remove_all(tmp_dir, ec);
+}
+
 }  // namespace
 
 int main() {
     test_user_config_ini();
     test_atomic_save_rotation_recovery_and_restore();
+    test_save_backup_manager_list_and_reversible_restore();
     if (g_failures != 0) {
         std::fprintf(stderr, "USER CONFIG & ATOMIC SAVE TESTS FAILED: %d\n", g_failures);
         return 1;

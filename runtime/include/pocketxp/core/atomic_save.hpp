@@ -140,11 +140,14 @@ inline bool is_protected_save_path(const std::string& file_path, const std::stri
     if (base.empty()) {
         return false;
     }
-    // Exclude staging files, rolling backups, and runtime materialized audio temp files.
+    // Exclude staging files, rolling backups, pre-restore snapshots, INI configs, and runtime audio temps.
     if (detail::has_suffix(base, ".tmp") ||
         detail::has_suffix(base, ".bak1") ||
         detail::has_suffix(base, ".bak2") ||
         detail::has_suffix(base, ".bak3") ||
+        detail::has_suffix(base, ".pre_restore.bak") ||
+        base == "controls.ini" ||
+        base == "config.ini" ||
         base.compare(0, 8, ".pxp_se_") == 0 ||
         base.compare(0, 15, ".pxp_audio_tmp_") == 0) {
         return false;

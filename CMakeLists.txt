@@ -135,7 +135,7 @@ else()
         pocketxp_set_warnings(pocketxp_frame_timing_test)
 
         add_executable(pocketxp_user_config_atomic_save_test tests/unit/test_user_config_and_atomic_save.cpp)
-        target_link_libraries(pocketxp_user_config_atomic_save_test PRIVATE pocketxp_core)
+        target_link_libraries(pocketxp_user_config_atomic_save_test PRIVATE pocketxp_core pocketxp_vfs)
         pocketxp_set_warnings(pocketxp_user_config_atomic_save_test)
 
         add_executable(pocketxp_hud_companion_test tests/unit/test_hud_companion.cpp)

@@ -30,6 +30,7 @@
 #include "pocketxp/core/hud_companion.hpp"
 #include "pocketxp/input/control_profile.hpp"
 #include "pocketxp/ruby/engine.hpp"
+#include "pocketxp/vfs/save_backup_manager.hpp"
 #include "sprite2d_embedded.h"
 
 // Keep 2 MiB for CRuby recursion and Marshal.load on the main thread.
@@ -312,6 +313,115 @@ std::vector<GameEntry> scan_games_dir(const char* dir_path) {
     return entries;
 }
 
+void run_save_backup_manager(const std::string& game_label, const std::string& save_dir) {
+    using pocketxp::vfs::SaveBackupManager;
+    std::vector<pocketxp::vfs::SaveBackupEntry> entries = SaveBackupManager::list_backups(save_dir);
+    std::size_t selected = 0;
+    bool dirty = true;
+    bool confirming = false;
+    std::string status_msg;
+
+    while (aptMainLoop()) {
+        hidScanInput();
+        const u32 k_down = hidKeysDown();
+
+        if (confirming) {
+            if (k_down & KEY_B) {
+                confirming = false;
+                status_msg = "Restore cancelled.";
+                dirty = true;
+            } else if ((k_down & KEY_A) && selected < entries.size()) {
+                std::string err;
+                const auto& chosen = entries[selected];
+                if (SaveBackupManager::restore_backup(save_dir, chosen.filename, &err)) {
+                    status_msg = "Restored " + chosen.filename + " (undo saved as .pre_restore.bak)";
+                    entries = SaveBackupManager::list_backups(save_dir);
+                    if (selected >= entries.size() && !entries.empty()) {
+                        selected = entries.size() - 1;
+                    }
+                } else {
+                    status_msg = "Restore failed: " + err;
+                }
+                confirming = false;
+                dirty = true;
+            }
+        } else {
+            if (k_down & (KEY_B | KEY_START)) {
+                return;
+            }
+            if (!entries.empty()) {
+                if ((k_down & KEY_DOWN) && selected + 1 < entries.size()) {
+                    ++selected;
+                    dirty = true;
+                }
+                if ((k_down & KEY_UP) && selected > 0) {
+                    --selected;
+                    dirty = true;
+                }
+                if (k_down & KEY_A) {
+                    if (entries[selected].is_backup) {
+                        confirming = true;
+                        dirty = true;
+                    } else {
+                        status_msg = "Select a .bak1..3 or .pre_restore.bak entry to restore.";
+                        dirty = true;
+                    }
+                }
+            }
+        }
+
+        if (dirty) {
+            std::printf("\x1b[2J\x1b[H");
+            std::printf("==============================================\n");
+            std::printf("  SAVE BACKUP MANAGER: %.22s\n", game_label.c_str());
+            std::printf("  UP/DOWN: Select   A: Restore   B: Back\n");
+            std::printf("==============================================\n");
+            if (!status_msg.empty()) {
+                std::printf("  [*] %.42s\n", status_msg.c_str());
+            }
+            std::printf("\n");
+            if (confirming && selected < entries.size()) {
+                const auto& item = entries[selected];
+                std::printf("  CONFIRM ATOMIC RESTORE?\n\n");
+                std::printf("  Backup : %s\n", item.filename.c_str());
+                std::printf("  Target : %s\n", item.primary_name.c_str());
+                std::printf("  Size   : %s   Date: %s\n\n",
+                            SaveBackupManager::format_size(item.size_bytes).c_str(),
+                            SaveBackupManager::format_timestamp(item.mtime_epoch).c_str());
+                std::printf("  Current live save will be stashed as\n");
+                std::printf("  %s.pre_restore.bak (reversible).\n\n", item.primary_name.c_str());
+                std::printf("  [A] Confirm Restore    [B] Cancel\n");
+            } else if (entries.empty()) {
+                std::printf("  No save files or backups found in:\n  %s\n\n", save_dir.c_str());
+                std::printf("  Press B to return to the game list.\n");
+            } else {
+                const std::size_t max_rows = 14;
+                const std::size_t start = (selected >= max_rows) ? (selected - max_rows + 1) : 0;
+                const std::size_t end = std::min(entries.size(), start + max_rows);
+                for (std::size_t i = start; i < end; ++i) {
+                    const auto& e = entries[i];
+                    const char* tag = "[LIVE]";
+                    if (e.is_pre_restore) tag = "[UNDO]";
+                    else if (e.backup_slot == 1) tag = "[BAK1]";
+                    else if (e.backup_slot == 2) tag = "[BAK2]";
+                    else if (e.backup_slot == 3) tag = "[BAK3]";
+                    std::printf("%s %-6s %-16.16s %6s %10.10s\n",
+                                (i == selected) ? ">" : " ",
+                                tag,
+                                e.primary_name.c_str(),
+                                SaveBackupManager::format_size(e.size_bytes).c_str(),
+                                SaveBackupManager::format_timestamp(e.mtime_epoch).c_str());
+                }
+            }
+            dirty = false;
+        }
+
+        gfxFlushBuffers();
+        gfxSwapBuffers();
+        gspWaitForVBlank();
+    }
+}
+
 std::string run_game_picker(const std::vector<GameEntry>& entries,
                             const char* model_name,
                             unsigned long long linear_free_bytes,
@@ -347,6 +457,12 @@ std::string run_game_picker(const std::vector<GameEntry>& entries,
                 --selected;
                 dirty = true;
             }
+            if (k_down & KEY_X) {
+                const std::string slug = sanitize_game_slug(entries[selected].path);
+                const std::string save_dir = std::string(kSavesDir) + "/" + slug;
+                run_save_backup_manager(entries[selected].label, save_dir);
+                dirty = true;
+            }
             if (k_down & KEY_A) {
                 return entries[selected].path;
             }
@@ -361,7 +477,7 @@ std::string run_game_picker(const std::vector<GameEntry>& entries,
                         pocketxp::kMilestone,
                         model_name,
                         linear_mib);
-            std::printf("  D-Pad: Select   A: Launch   START: Exit\n");
+            std::printf("  A: Launch   X: Backups   START: Exit\n");
             std::printf("  L: Controls [%s]\n",
                         pocketxp::input::control_preset_label(global_controls.preset));
             std::printf("==============================================\n");
