@@ -234,6 +234,10 @@ void GraphicsHeadlessBackend::destroy_texture(pal::TextureHandle handle) {
     }
 }
 
+bool GraphicsHeadlessBackend::texture_alive(pal::TextureHandle handle) const {
+    return handle.valid() && textures_.find(handle.id) != textures_.end();
+}
+
 void GraphicsHeadlessBackend::set_viewport(const pal::ViewportRect& viewport) {
     viewport_ = viewport;
 }

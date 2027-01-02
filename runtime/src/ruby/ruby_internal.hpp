@@ -63,6 +63,7 @@ RubyClasses& classes() noexcept;
 EngineRuntime* active_engine() noexcept;
 EngineRuntime* require_engine();
 void set_active_engine(EngineRuntime* engine) noexcept;
+void retag_valid_utf8_strings(VALUE val);
 
 // --- Value wrappers (standalone or live proxy pinned to owner VALUE) --------
 

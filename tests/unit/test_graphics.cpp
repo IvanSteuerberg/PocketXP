@@ -675,6 +675,108 @@ void test_lru_eviction() {
     CHECK(t1 && t2 && t3);
     const auto m = backend.metrics();
     CHECK(m.texture_evictions == 1 && m.texture_count == 2 && m.texture_bytes_used == 2048);
+    CHECK(!backend.texture_alive(t1));
+    CHECK(backend.texture_alive(t2) && backend.texture_alive(t3));
+}
+
+void test_tex_pica_release_and_eviction_reload() {
+    // Budget fits two 8x8 RGBA8 pages (256 bytes each = 512 bytes) so creating
+    // an extra 8x8 texture forces eviction of the oldest GPU page handle.
+    platform::host::GraphicsHeadlessBackend backend(512);
+    CHECK(backend.init(16, 8));
+    backend.set_clear_color(0, 0, 0, 255);
+    GraphicsContext gfx(backend, 16, 8);
+
+    pal::TexPicaHeader hdr;
+    hdr.orig_width = 16;
+    hdr.orig_height = 8;
+    hdr.page_cols = 2;
+    hdr.page_rows = 1;
+    hdr.page_count = 2;
+    hdr.page_stride_x = 8;
+    hdr.page_stride_y = 8;
+    hdr.pixel_format = pal::PixelFormat::RGBA8888;
+
+    std::vector<pal::TexPageDesc> descs(2);
+    std::vector<std::vector<std::uint8_t>> payloads(2);
+    const std::uint8_t colors[2][4] = {{220, 40, 60, 255}, {30, 180, 240, 255}};
+    for (int i = 0; i < 2; ++i) {
+        std::vector<std::uint8_t> rgba(8 * 8 * 4);
+        for (int p = 0; p < 64; ++p) {
+            rgba[p * 4 + 0] = colors[i][0];
+            rgba[p * 4 + 1] = colors[i][1];
+            rgba[p * 4 + 2] = colors[i][2];
+            rgba[p * 4 + 3] = colors[i][3];
+        }
+        payloads[i].resize(8 * 8 * 4);
+        CHECK(pica::swizzle_rgba_region_to_pica(rgba.data(), 8 * 4, 0, 0, 8, 8,
+                                                payloads[i].data(), 8, 8,
+                                                pal::PixelFormat::RGBA8888));
+        descs[i] = pal::TexPageDesc{8, 8, 8, 8, static_cast<std::uint32_t>(payloads[i].size())};
+    }
+
+    auto packed = Bitmap::from_tex_pica(hdr, descs, payloads, &backend);
+    CHECK(packed && packed->is_static_packed());
+    CHECK(packed->resident_packed_bytes() == 512);
+
+    std::size_t reload_calls[2] = {0, 0};
+    packed->set_packed_page_loader(
+        [&](std::size_t page_index, std::vector<std::uint8_t>& out_bytes) -> bool {
+            if (page_index >= 2) return false;
+            ++reload_calls[page_index];
+            out_bytes = payloads[page_index];
+            return true;
+        });
+    packed->release_packed_pages_after_upload(true);
+    CHECK(packed->packed_pages_released_after_upload());
+
+    Sprite sp(&gfx);
+    sp.set_bitmap(packed.get());
+    gfx.update();
+    // After GPU upload, CPU-side packed page bytes must be released immediately.
+    CHECK(packed->resident_packed_bytes() == 0);
+    CHECK(reload_calls[0] == 0 && reload_calls[1] == 0);
+    auto snap1 = gfx.snap_to_bitmap();
+    CHECK(near_color(snap1->get_pixel(2, 2), 220, 40, 60, 255, 0));
+    CHECK(near_color(snap1->get_pixel(10, 2), 30, 180, 240, 255, 0));
+
+    // Evict page 0 by filling the backend LRU pool with a separate texture.
+    const pal::TextureHandle page0_handle = packed->pages()[0].handle;
+    const pal::TextureHandle page1_handle = packed->pages()[1].handle;
+    CHECK(page0_handle.valid() && page1_handle.valid());
+    pal::BitmapDesc filler_desc{8, 8, pal::PixelFormat::RGBA8888, false, true};
+    auto filler = backend.create_texture(filler_desc, nullptr, 0);
+    CHECK(filler.valid());
+    CHECK(!backend.texture_alive(page0_handle));
+
+    // Next frame must detect !texture_alive, invoke the loader callback for the
+    // evicted page, re-upload it, free CPU bytes again, and render exact RGBA.
+    gfx.update();
+    CHECK(reload_calls[0] >= 1);
+    CHECK(packed->resident_packed_bytes() == 0);
+    auto snap2 = gfx.snap_to_bitmap();
+    CHECK(near_color(snap2->get_pixel(2, 2), 220, 40, 60, 255, 0));
+    CHECK(near_color(snap2->get_pixel(10, 2), 30, 180, 240, 255, 0));
+
+    // On-demand CPU get_pixel reloads released bytes and returns exact RGBA.
+    const std::size_t before_p0 = reload_calls[0];
+    const std::size_t before_p1 = reload_calls[1];
+    CHECK(near_color(packed->get_pixel(3, 4), 220, 40, 60, 255, 0));
+    CHECK(near_color(packed->get_pixel(12, 5), 30, 180, 240, 255, 0));
+    CHECK(reload_calls[0] == before_p0 + 1);
+    CHECK(reload_calls[1] == before_p1 + 1);
+
+    // Re-upload drops CPU bytes again; detach_backend() must release GPU textures
+    // and clear the loader callback so post-shutdown calls never invoke it.
+    gfx.update();
+    CHECK(packed->resident_packed_bytes() == 0);
+    const std::size_t calls_before_detach = reload_calls[0];
+    packed->detach_backend();
+    CHECK(!packed->pages()[0].handle.valid() && !packed->pages()[1].handle.valid());
+    CHECK(near_color(packed->get_pixel(3, 4), 0, 0, 0, 0, 0));
+    CHECK(reload_calls[0] == calls_before_detach);
+    sp.dispose();
+    packed->dispose();
 }
 
 }  // namespace
@@ -686,6 +788,7 @@ int main() {
     test_2d_paged_mega_and_cow();
     test_scene_graph_pixels();
     test_lru_eviction();
+    test_tex_pica_release_and_eviction_reload();
 
     if (g_failures > 0) {
         std::cerr << "GRAPHICS TESTS FAILED: " << g_failures << " assertion(s) failed\n";

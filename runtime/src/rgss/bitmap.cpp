@@ -502,7 +502,9 @@ Bitmap::Bitmap(Bitmap&& other) noexcept
       page_stride_y_(other.page_stride_y_),
       static_packed_(other.static_packed_),
       disposed_(other.disposed_),
+      release_packed_pages_(other.release_packed_pages_),
       font_(std::move(other.font_)),
+      packed_page_loader_(std::move(other.packed_page_loader_)),
       pixels_(std::move(other.pixels_)),
       pages_(std::move(other.pages_)),
       bound_backend_(other.bound_backend_) {
@@ -511,6 +513,8 @@ Bitmap::Bitmap(Bitmap&& other) noexcept
     other.page_cols_ = 0;
     other.page_rows_ = 0;
     other.disposed_ = true;
+    other.release_packed_pages_ = false;
+    other.packed_page_loader_ = nullptr;
     other.bound_backend_ = nullptr;
 }
 
@@ -525,7 +529,9 @@ Bitmap& Bitmap::operator=(Bitmap&& other) noexcept {
         page_stride_y_ = other.page_stride_y_;
         static_packed_ = other.static_packed_;
         disposed_ = other.disposed_;
+        release_packed_pages_ = other.release_packed_pages_;
         font_ = std::move(other.font_);
+        packed_page_loader_ = std::move(other.packed_page_loader_);
         pixels_ = std::move(other.pixels_);
         pages_ = std::move(other.pages_);
         bound_backend_ = other.bound_backend_;
@@ -534,9 +540,48 @@ Bitmap& Bitmap::operator=(Bitmap&& other) noexcept {
         other.page_cols_ = 0;
         other.page_rows_ = 0;
         other.disposed_ = true;
+        other.release_packed_pages_ = false;
+        other.packed_page_loader_ = nullptr;
         other.bound_backend_ = nullptr;
     }
     return *this;
+}
+
+void Bitmap::set_packed_page_loader(PackedPageLoader loader) noexcept {
+    packed_page_loader_ = std::move(loader);
+}
+
+void Bitmap::release_packed_pages_after_upload(bool enable) noexcept {
+    release_packed_pages_ = enable;
+}
+
+std::size_t Bitmap::resident_packed_bytes() const noexcept {
+    std::size_t total = 0;
+    for (const auto& page : pages_) {
+        total += page.raw_bytes.size();
+    }
+    return total;
+}
+
+bool Bitmap::reload_packed_page(std::size_t index) const {
+    if (disposed_ || index >= pages_.size()) {
+        return false;
+    }
+    // Logically-const cache fill: released packed payloads stream back on demand.
+    auto& pages = const_cast<std::vector<BitmapPage>&>(pages_);
+    BitmapPage& page = pages[index];
+    if (!page.raw_bytes.empty()) {
+        return true;
+    }
+    if (!packed_page_loader_ || page.payload_bytes == 0) {
+        return false;
+    }
+    std::vector<std::uint8_t> bytes;
+    if (!packed_page_loader_(index, bytes) || bytes.size() < page.payload_bytes) {
+        return false;
+    }
+    page.raw_bytes = std::move(bytes);
+    return true;
 }
 
 void Bitmap::init_mutable_grid(std::int32_t width, std::int32_t height) {
@@ -663,6 +708,7 @@ std::unique_ptr<Bitmap> Bitmap::from_tex_pica(
             page.pre_swizzled = true;
             page.dirty = true;
             page.dirty_rect = Rect(0, 0, desc.logical_w, desc.logical_h);
+            page.payload_bytes = desc.byte_size;
             page.raw_bytes = page_payloads[idx];
             bmp->pages_.push_back(std::move(page));
         }
@@ -681,6 +727,8 @@ void Bitmap::attach_backend(pal::IGraphicsBackend* backend) {
 void Bitmap::detach_backend() noexcept {
     release_gpu_textures();
     bound_backend_ = nullptr;
+    packed_page_loader_ = nullptr;
+    release_packed_pages_ = false;
 }
 
 void Bitmap::release_gpu_textures() noexcept {
@@ -696,6 +744,8 @@ void Bitmap::release_gpu_textures() noexcept {
 
 void Bitmap::dispose() noexcept {
     release_gpu_textures();
+    packed_page_loader_ = nullptr;
+    release_packed_pages_ = false;
     pixels_.clear();
     pixels_.shrink_to_fit();
     pages_.clear();
@@ -726,7 +776,11 @@ std::vector<std::uint8_t> Bitmap::decode_all_to_rgba() const {
     }
     std::vector<std::uint8_t> rgba(
         static_cast<std::size_t>(width_) * static_cast<std::size_t>(height_) * 4U, 0);
-    for (const auto& page : pages_) {
+    for (std::size_t i = 0; i < pages_.size(); ++i) {
+        const BitmapPage& page = pages_[i];
+        if (page.raw_bytes.empty() && !reload_packed_page(i)) {
+            continue;  // No loader installed: keep pre-release (blank page) behavior.
+        }
         std::vector<std::uint8_t> page_rgba(
             static_cast<std::size_t>(page.logical_w) * page.logical_h * 4U, 0);
         if (!pica::unswizzle_pica_to_rgba(page.raw_bytes.data(), page.raw_bytes.size(), page.pot_w,
@@ -758,6 +812,8 @@ bool Bitmap::ensure_mutable() {
     // Copy-on-write promotion from static packed TEX_PICA pages to mutable linear RGBA8.
     std::vector<std::uint8_t> decoded = decode_all_to_rgba();
     release_gpu_textures();
+    packed_page_loader_ = nullptr;
+    release_packed_pages_ = false;
     pixels_ = std::move(decoded);
     static_packed_ = false;
     for (auto& page : pages_) {
@@ -813,8 +869,22 @@ bool Bitmap::upload_page(BitmapPage& page, pal::IGraphicsBackend& backend) {
         attach_backend(&backend);
     }
 
+    // Backends with LRU texture pools can evict a live page handle behind our
+    // back; clear stale handles before the upload path checks so we reload and
+    // re-create the GPU texture instead of drawing blank.
+    if (page.handle && bound_backend_ && !bound_backend_->texture_alive(page.handle)) {
+        page.handle = {};
+    }
+
     if (static_packed_) {
         if (!page.handle) {
+            const std::size_t page_index =
+                static_cast<std::size_t>(page.row) * page_cols_ + page.col;
+            // LRU eviction (or a backend release) may have dropped the GPU copy
+            // after we freed the CPU bytes; stream the page back on demand.
+            if (page.raw_bytes.empty() && !reload_packed_page(page_index)) {
+                return false;
+            }
             pal::BitmapDesc desc;
             desc.width = page.logical_w;
             desc.height = page.logical_h;
@@ -822,6 +892,12 @@ bool Bitmap::upload_page(BitmapPage& page, pal::IGraphicsBackend& backend) {
             desc.pre_swizzled = true;
             desc.mutable_cpu = false;
             page.handle = backend.create_texture(desc, page.raw_bytes.data(), page.raw_bytes.size());
+        }
+        if (page.handle.valid() && release_packed_pages_ && packed_page_loader_ &&
+            !page.raw_bytes.empty()) {
+            // GPU now owns the pixels: drop any CPU-side packed copy (including
+            // pages reloaded earlier by get_pixel/decode_all_to_rgba).
+            std::vector<std::uint8_t>().swap(page.raw_bytes);
         }
         page.dirty = false;
         page.dirty_rect.empty();
@@ -884,7 +960,7 @@ void Bitmap::sync_to_backend(pal::IGraphicsBackend& backend, const Rect* region)
                 region->y < py0 + page.logical_h && region->y + region->height > py0;
             if (!overlaps) continue;
         }
-        if (!page.handle || page.dirty) {
+        if (!page.handle || page.dirty || !backend.texture_alive(page.handle)) {
             upload_page(page, backend);
         }
     }
@@ -1118,11 +1194,15 @@ Color Bitmap::get_pixel(std::int32_t x, std::int32_t y) const {
         return Color(0, 0, 0, 0);
     }
     if (static_packed_) {
-        for (const auto& page : pages_) {
+        for (std::size_t i = 0; i < pages_.size(); ++i) {
+            const BitmapPage& page = pages_[i];
             if (x >= static_cast<std::int32_t>(page.src_x) &&
                 x < static_cast<std::int32_t>(page.src_x + page.logical_w) &&
                 y >= static_cast<std::int32_t>(page.src_y) &&
                 y < static_cast<std::int32_t>(page.src_y + page.logical_h)) {
+                if (page.raw_bytes.empty() && !reload_packed_page(i)) {
+                    return Color(0, 0, 0, 0);
+                }
                 std::vector<std::uint8_t> page_rgba(
                     static_cast<std::size_t>(page.logical_w) * page.logical_h * 4U, 0);
                 if (!pica::unswizzle_pica_to_rgba(page.raw_bytes.data(), page.raw_bytes.size(),

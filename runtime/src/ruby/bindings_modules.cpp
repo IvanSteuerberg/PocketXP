@@ -812,18 +812,18 @@ bool is_non_ascii_valid_utf8(const char* data, long len) noexcept {
     return has_non_ascii;
 }
 
-void retag_valid_utf8_strings(VALUE val, std::unordered_set<VALUE>& visited);
+void retag_valid_utf8_strings_impl(VALUE val, std::unordered_set<VALUE>& visited);
 
 int retag_hash_cb(VALUE key, VALUE value, VALUE arg) {
     auto* visited = reinterpret_cast<std::unordered_set<VALUE>*>(arg);
-    retag_valid_utf8_strings(key, *visited);
-    retag_valid_utf8_strings(value, *visited);
+    retag_valid_utf8_strings_impl(key, *visited);
+    retag_valid_utf8_strings_impl(value, *visited);
     return ST_CONTINUE;
 }
 
 int retag_ivar_cb(ID, VALUE value, VALUE arg) {
     auto* visited = reinterpret_cast<std::unordered_set<VALUE>*>(arg);
-    retag_valid_utf8_strings(value, *visited);
+    retag_valid_utf8_strings_impl(value, *visited);
     return ST_CONTINUE;
 }
 
@@ -833,7 +833,7 @@ int retag_ivar_cb(ID, VALUE value, VALUE arg) {
 // into invalid single bytes rendered as "??". Re-tag only non-frozen ASCII-8BIT
 // strings containing valid multi-byte UTF-8 sequences; invalid binary blobs and
 // Table/Color/Tone/Rect TypedData payloads stay untouched.
-void retag_valid_utf8_strings(VALUE val, std::unordered_set<VALUE>& visited) {
+void retag_valid_utf8_strings_impl(VALUE val, std::unordered_set<VALUE>& visited) {
     if (SPECIAL_CONST_P(val)) return;
     const int t = TYPE(val);
     if (t == T_STRING) {
@@ -855,14 +855,14 @@ void retag_valid_utf8_strings(VALUE val, std::unordered_set<VALUE>& visited) {
     if (t == T_ARRAY) {
         const long n = RARRAY_LEN(val);
         for (long i = 0; i < n; ++i) {
-            retag_valid_utf8_strings(rb_ary_entry(val, i), visited);
+            retag_valid_utf8_strings_impl(rb_ary_entry(val, i), visited);
         }
     } else if (t == T_HASH) {
         rb_hash_foreach(val, retag_hash_cb, reinterpret_cast<VALUE>(&visited));
     } else if (t == T_STRUCT) {
         const long n = RSTRUCT_LEN(val);
         for (long i = 0; i < n; ++i) {
-            retag_valid_utf8_strings(RSTRUCT_GET(val, i), visited);
+            retag_valid_utf8_strings_impl(RSTRUCT_GET(val, i), visited);
         }
     } else if (t == T_OBJECT) {
         rb_ivar_foreach(val, retag_ivar_cb, reinterpret_cast<VALUE>(&visited));
@@ -892,8 +892,7 @@ VALUE rgss_load_data(VALUE, VALUE path) {
                            static_cast<long>(bytes.size()));
     VALUE mMarshal = rb_const_get(rb_cObject, rb_intern("Marshal"));
     VALUE result = rb_funcall(mMarshal, rb_intern("load"), 1, raw);
-    std::unordered_set<VALUE> visited;
-    retag_valid_utf8_strings(result, visited);
+    detail::retag_valid_utf8_strings(result);
     return result;
 }
 
@@ -960,6 +959,11 @@ VALUE rgss_msgbox_fn(int argc, VALUE* argv, VALUE) {
 }  // namespace
 
 void detach_all_live_bitmaps();
+
+void retag_valid_utf8_strings(VALUE val) {
+    std::unordered_set<VALUE> visited;
+    retag_valid_utf8_strings_impl(val, visited);
+}
 
 void reset_module_bindings_state() {
     detach_all_live_bitmaps();

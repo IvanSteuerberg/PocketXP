@@ -36,6 +36,7 @@ public:
                                std::size_t data_size,
                                std::uint32_t row_stride_bytes) override;
     void destroy_texture(pal::TextureHandle handle) override;
+    bool texture_alive(pal::TextureHandle handle) const override;
 
     void draw_quad(const pal::SpriteDrawCmd& cmd) override;
     void set_viewport(const pal::ViewportRect& viewport) override;
