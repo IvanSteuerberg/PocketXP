@@ -60,6 +60,12 @@ inline std::int32_t pos_mod(std::int32_t a, std::int32_t b) noexcept {
     return m < 0 ? (m + b) : m;
 }
 
+inline float pos_mod_f(float a, float b) noexcept {
+    if (b <= 0.0f) return 0.0f;
+    const float m = std::fmod(a, b);
+    return m < 0.0f ? (m + b) : m;
+}
+
 std::uint64_t monotonic_ns() noexcept {
     const auto now = std::chrono::steady_clock::now().time_since_epoch();
     return static_cast<std::uint64_t>(
@@ -351,6 +357,8 @@ void Sprite::set_bitmap(Bitmap* bmp) noexcept {
 
 void Sprite::set_opacity(std::int32_t o) noexcept { opacity_ = clamp_opacity(o); }
 
+void Sprite::set_pattern_opacity(std::int32_t o) noexcept { pattern_opacity_ = clamp_opacity(o); }
+
 void Sprite::update() {
     flash_.step();
     if (wave_amp_ != 0.0f) {
@@ -413,10 +421,7 @@ void Sprite::collect_draw_commands(GraphicsContext& ctx,
             emit_strip(Rect(src_rect_.x, src_rect_.y + sy, src_rect_.width, h),
                        static_cast<float>(sy), wave_dx, op);
         }
-        return;
-    }
-
-    if (bush > 0) {
+    } else if (bush > 0) {
         if (top_h > 0) {
             emit_strip(Rect(src_rect_.x, src_rect_.y, src_rect_.width, top_h), 0.0f, 0.0f, opacity_);
         }
@@ -424,6 +429,110 @@ void Sprite::collect_draw_commands(GraphicsContext& ctx,
                    static_cast<float>(top_h), 0.0f, bush_op);
     } else {
         emit_strip(src_rect_, 0.0f, 0.0f, opacity_);
+    }
+
+    if (!pattern_ || pattern_->disposed() || pattern_opacity_ == 0 || pattern_->width() <= 0 ||
+        pattern_->height() <= 0 || zoom_x_ == 0.0f || zoom_y_ == 0.0f ||
+        pattern_zoom_x_ <= 0.0f || pattern_zoom_y_ <= 0.0f) {
+        return;
+    }
+
+    const std::uint8_t pat_op = static_cast<std::uint8_t>(
+        (static_cast<std::uint32_t>(opacity_) * pattern_opacity_) / 255U);
+    if (pat_op == 0) {
+        return;
+    }
+
+    const float lx0 = -ox_ * zoom_x_;
+    const float ly0 = -oy_ * zoom_y_;
+    const float lx1 = (static_cast<float>(src_rect_.width) - ox_) * zoom_x_;
+    const float ly1 = (static_cast<float>(src_rect_.height) - oy_) * zoom_y_;
+    float dst_left = anchor_x + std::min(lx0, lx1);
+    float dst_top = anchor_y + std::min(ly0, ly1);
+    float dst_right = anchor_x + std::max(lx0, lx1);
+    float dst_bottom = anchor_y + std::max(ly0, ly1);
+    if (angle_deg_ != 0.0f) {
+        const float rad = angle_deg_ * static_cast<float>(kPi / 180.0);
+        const float cos_a = std::cos(rad);
+        const float sin_a = std::sin(rad);
+        const auto rot_x = [&](float lx, float ly) { return anchor_x + lx * cos_a + ly * sin_a; };
+        const auto rot_y = [&](float lx, float ly) { return anchor_y - lx * sin_a + ly * cos_a; };
+        const float rx0 = rot_x(lx0, ly0), ry0 = rot_y(lx0, ly0);
+        const float rx1 = rot_x(lx1, ly0), ry1 = rot_y(lx1, ly0);
+        const float rx2 = rot_x(lx0, ly1), ry2 = rot_y(lx0, ly1);
+        const float rx3 = rot_x(lx1, ly1), ry3 = rot_y(lx1, ly1);
+        dst_left = std::min({rx0, rx1, rx2, rx3});
+        dst_top = std::min({ry0, ry1, ry2, ry3});
+        dst_right = std::max({rx0, rx1, rx2, rx3});
+        dst_bottom = std::max({ry0, ry1, ry2, ry3});
+    }
+    const float dst_w = dst_right - dst_left;
+    const float dst_h = dst_bottom - dst_top;
+    if (dst_w <= 0.0f || dst_h <= 0.0f) {
+        return;
+    }
+
+    const std::int32_t sx0 = static_cast<std::int32_t>(std::floor(dst_left));
+    const std::int32_t sy0 = static_cast<std::int32_t>(std::floor(dst_top));
+    const std::int32_t sx1 = static_cast<std::int32_t>(std::ceil(dst_right));
+    const std::int32_t sy1 = static_cast<std::int32_t>(std::ceil(dst_bottom));
+    const pal::ViewportRect sprite_clip =
+        intersect_clips(clip_rect, pal::ViewportRect{sx0, sy0, sx1 - sx0, sy1 - sy0});
+    if (sprite_clip.width <= 0 || sprite_clip.height <= 0) {
+        return;
+    }
+
+    const Rect pat_src = pattern_->rect();
+    auto push_pat_quad = [&](float dx, float dy, float zx, float zy) {
+        std::vector<pal::SpriteDrawCmd> cmds;
+        pattern_->emit_paged_quads(pat_src, dx, dy, 0.0f, 0.0f, zx, zy, 0.0f, false, pat_op,
+                                   pattern_blend_type_, vp_color, vp_tone, z_, ctx.backend(), cmds);
+        for (auto& cmd : cmds) {
+            RenderItem item;
+            // Same (sort_z, sort_rank, order) emitted right after the sprite quads so
+            // stable_sort keeps the pattern immediately above this sprite without
+            // bleeding over later sibling sprites at the same z.
+            item.sort_z = z_;
+            item.sort_rank = 1;
+            item.order = creation_order_;
+            item.clip_rect = sprite_clip;
+            item.use_scissor = true;
+            item.cmd = cmd;
+            out.push_back(item);
+        }
+    };
+
+    if (!pattern_tile_) {
+        push_pat_quad(dst_left, dst_top, dst_w / static_cast<float>(pattern_->width()),
+                      dst_h / static_cast<float>(pattern_->height()));
+        return;
+    }
+
+    const float tile_w = static_cast<float>(pattern_->width()) * pattern_zoom_x_;
+    const float tile_h = static_cast<float>(pattern_->height()) * pattern_zoom_y_;
+    if (tile_w <= 0.5f || tile_h <= 0.5f) {
+        return;
+    }
+
+    const float off_x = pos_mod_f(static_cast<float>(pattern_scroll_x_) * pattern_zoom_x_, tile_w);
+    const float off_y = pos_mod_f(static_cast<float>(pattern_scroll_y_) * pattern_zoom_y_, tile_h);
+    float start_x = dst_left - off_x;
+    float start_y = dst_top - off_y;
+    const float clip_left = static_cast<float>(sprite_clip.x);
+    const float clip_top = static_cast<float>(sprite_clip.y);
+    const float clip_right = static_cast<float>(sprite_clip.x + sprite_clip.width);
+    const float clip_bottom = static_cast<float>(sprite_clip.y + sprite_clip.height);
+    if (start_x + tile_w <= clip_left) {
+        start_x += std::floor((clip_left - start_x) / tile_w) * tile_w;
+    }
+    if (start_y + tile_h <= clip_top) {
+        start_y += std::floor((clip_top - start_y) / tile_h) * tile_h;
+    }
+
+    for (float dy = start_y; dy < clip_bottom; dy += tile_h) {
+        for (float dx = start_x; dx < clip_right; dx += tile_w) {
+            push_pat_quad(dx, dy, pattern_zoom_x_, pattern_zoom_y_);
+        }
     }
 }
 
@@ -493,6 +602,7 @@ void Tilemap::update() {
         anim_ticks_ = 0;
         autotile_frame_ = (autotile_frame_ + 1U) & 3U;
     }
+    flash_frame_ = (flash_frame_ + 1U) & 31U;
 }
 
 void Tilemap::collect_draw_commands(GraphicsContext& ctx,
@@ -503,91 +613,169 @@ void Tilemap::collect_draw_commands(GraphicsContext& ctx,
                                     const std::array<float, 4>& vp_color,
                                     const std::array<float, 4>& vp_tone,
                                     std::vector<RenderItem>& out) {
-    if (disposed_ || !visible_ || !map_data_ || map_data_->xsize() <= 0 ||
-        map_data_->ysize() <= 0) {
+    if (disposed_ || !visible_) {
+        return;
+    }
+    const bool has_map = map_data_ && map_data_->xsize() > 0 && map_data_->ysize() > 0;
+    const bool has_flash = flash_data_ && flash_data_->xsize() > 0 && flash_data_->ysize() > 0;
+    if (!has_map && !has_flash) {
         return;
     }
     const std::int32_t total_ox = ox_ + vp_ox;
     const std::int32_t total_oy = oy_ + vp_oy;
-    const std::int32_t first_col =
-        std::max<std::int32_t>(0, (total_ox + clip_rect.x) / kTileSize - 1);
-    const std::int32_t first_row =
-        std::max<std::int32_t>(0, (total_oy + clip_rect.y) / kTileSize - 1);
-    const std::int32_t last_col =
-        std::min<std::int32_t>(map_data_->xsize() - 1,
-                               (total_ox + clip_rect.x + clip_rect.width) / kTileSize + 1);
-    const std::int32_t last_row =
-        std::min<std::int32_t>(map_data_->ysize() - 1,
-                               (total_oy + clip_rect.y + clip_rect.height) / kTileSize + 1);
-    const std::int32_t layers = std::min<std::int32_t>(3, map_data_->zsize());
 
-    for (std::int32_t row = first_row; row <= last_row; ++row) {
-        const float screen_y = static_cast<float>(row * kTileSize - total_oy);
-        for (std::int32_t col = first_col; col <= last_col; ++col) {
-            const float screen_x = static_cast<float>(col * kTileSize - total_ox);
-            for (std::int32_t layer = 0; layer < layers; ++layer) {
-                const std::int16_t tile_id = map_data_->get(col, row, layer);
-                if (tile_id < 48) continue;
+    if (has_map) {
+        const std::int32_t first_col =
+            std::max<std::int32_t>(0, (total_ox + clip_rect.x) / kTileSize - 1);
+        const std::int32_t first_row =
+            std::max<std::int32_t>(0, (total_oy + clip_rect.y) / kTileSize - 1);
+        const std::int32_t last_col =
+            std::min<std::int32_t>(map_data_->xsize() - 1,
+                                   (total_ox + clip_rect.x + clip_rect.width) / kTileSize + 1);
+        const std::int32_t last_row =
+            std::min<std::int32_t>(map_data_->ysize() - 1,
+                                   (total_oy + clip_rect.y + clip_rect.height) / kTileSize + 1);
+        const std::int32_t layers = std::min<std::int32_t>(3, map_data_->zsize());
 
-                std::int32_t priority = 0;
-                if (priorities_ && priorities_->in_bounds(tile_id)) {
-                    priority = std::max<std::int32_t>(0, priorities_->get(tile_id));
-                }
+        for (std::int32_t row = first_row; row <= last_row; ++row) {
+            const float screen_y = static_cast<float>(row * kTileSize - total_oy);
+            for (std::int32_t col = first_col; col <= last_col; ++col) {
+                const float screen_x = static_cast<float>(col * kTileSize - total_ox);
+                for (std::int32_t layer = 0; layer < layers; ++layer) {
+                    const std::int16_t tile_id = map_data_->get(col, row, layer);
+                    if (tile_id < 48) continue;
 
-                // RGSS1 priority sorting:
-                // priority 0 => ground (sort_z=0, sort_rank=0, behind sprites at z>=0)
-                // priority p>=1 => screen_y + p * 32, sort_rank=2
-                const std::int32_t sort_z =
-                    (priority == 0) ? 0 : static_cast<std::int32_t>(row * kTileSize - total_oy + priority * kTileSize);
-                const std::uint8_t sort_rank = (priority == 0) ? 0 : 2;
-                const std::uint64_t sub_order =
-                    creation_order_ + static_cast<std::uint64_t>(layer);
+                    std::int32_t priority = 0;
+                    if (priorities_ && priorities_->in_bounds(tile_id)) {
+                        priority = std::max<std::int32_t>(0, priorities_->get(tile_id));
+                    }
 
-                if (tile_id < 384) {
-                    const std::size_t at_idx = static_cast<std::size_t>(tile_id / 48) - 1U;
-                    const std::size_t pattern = static_cast<std::size_t>(tile_id % 48);
-                    Bitmap* at = (at_idx < kAutotileCount) ? autotiles_[at_idx] : nullptr;
-                    if (!at || at->disposed()) continue;
+                    // RGSS1 priority sorting:
+                    // priority 0 => ground (sort_z=0, sort_rank=0, behind sprites at z>=0)
+                    // priority p>=1 => screen_y + p * 32, sort_rank=2
+                    const std::int32_t sort_z =
+                        (priority == 0) ? 0
+                                        : static_cast<std::int32_t>(row * kTileSize - total_oy +
+                                                                    priority * kTileSize);
+                    const std::uint8_t sort_rank = (priority == 0) ? 0 : 2;
+                    const std::uint64_t sub_order =
+                        creation_order_ + static_cast<std::uint64_t>(layer);
 
-                    if (at->height() >= 128 && at->width() >= 96) {
-                        const std::uint32_t max_frames =
-                            std::max<std::uint32_t>(1U, static_cast<std::uint32_t>(at->width() / 96));
-                        const std::int32_t frame_x =
-                            static_cast<std::int32_t>((autotile_frame_ % max_frames) * 96U);
-                        const auto& quads = kAutotileQuads[pattern];
-                        for (int q = 0; q < 4; ++q) {
-                            const std::uint8_t sub = quads[q];
-                            const std::int32_t sx = frame_x + (sub % 6U) * 16;
-                            const std::int32_t sy = (sub / 6U) * 16;
-                            const float dx = screen_x + ((q & 1) ? 16.0f : 0.0f);
-                            const float dy = screen_y + ((q & 2) ? 16.0f : 0.0f);
-                            push_bitmap_quad(at, Rect(sx, sy, 16, 16), dx, dy, 16.0f, 16.0f, 255,
-                                             sort_z, sort_rank, sub_order, clip_rect, use_scissor,
-                                             vp_color, vp_tone, ctx.backend(), out);
+                    if (tile_id < 384) {
+                        const std::size_t at_idx = static_cast<std::size_t>(tile_id / 48) - 1U;
+                        const std::size_t pattern = static_cast<std::size_t>(tile_id % 48);
+                        Bitmap* at = (at_idx < kAutotileCount) ? autotiles_[at_idx] : nullptr;
+                        if (!at || at->disposed()) continue;
+
+                        if (at->height() >= 128 && at->width() >= 96) {
+                            const std::uint32_t max_frames = std::max<std::uint32_t>(
+                                1U, static_cast<std::uint32_t>(at->width() / 96));
+                            const std::int32_t frame_x =
+                                static_cast<std::int32_t>((autotile_frame_ % max_frames) * 96U);
+                            const auto& quads = kAutotileQuads[pattern];
+                            for (int q = 0; q < 4; ++q) {
+                                const std::uint8_t sub = quads[q];
+                                const std::int32_t sx = frame_x + (sub % 6U) * 16;
+                                const std::int32_t sy = (sub / 6U) * 16;
+                                const float dx = screen_x + ((q & 1) ? 16.0f : 0.0f);
+                                const float dy = screen_y + ((q & 2) ? 16.0f : 0.0f);
+                                push_bitmap_quad(at, Rect(sx, sy, 16, 16), dx, dy, 16.0f, 16.0f,
+                                                 255, sort_z, sort_rank, sub_order, clip_rect,
+                                                 use_scissor, vp_color, vp_tone, ctx.backend(),
+                                                 out);
+                            }
+                        } else {
+                            // Single-tile (32x32) or 4-frame horizontal strip (128x32) autotile.
+                            const std::uint32_t max_frames = std::max<std::uint32_t>(
+                                1U, static_cast<std::uint32_t>(at->width() / kTileSize));
+                            const std::int32_t frame_x = static_cast<std::int32_t>(
+                                (autotile_frame_ % max_frames) * kTileSize);
+                            push_bitmap_quad(at, Rect(frame_x, 0, kTileSize, kTileSize), screen_x,
+                                             screen_y, static_cast<float>(kTileSize),
+                                             static_cast<float>(kTileSize), 255, sort_z, sort_rank,
+                                             sub_order, clip_rect, use_scissor, vp_color, vp_tone,
+                                             ctx.backend(), out);
                         }
                     } else {
-                        // Single-tile (32x32) or 4-frame horizontal strip (128x32) autotile.
-                        const std::uint32_t max_frames =
-                            std::max<std::uint32_t>(1U, static_cast<std::uint32_t>(at->width() / kTileSize));
-                        const std::int32_t frame_x =
-                            static_cast<std::int32_t>((autotile_frame_ % max_frames) * kTileSize);
-                        push_bitmap_quad(at, Rect(frame_x, 0, kTileSize, kTileSize), screen_x,
+                        if (!tileset_ || tileset_->disposed()) continue;
+                        const std::int32_t idx = tile_id - 384;
+                        const std::int32_t sx = (idx % 8) * kTileSize;
+                        const std::int32_t sy = (idx / 8) * kTileSize;
+                        push_bitmap_quad(tileset_, Rect(sx, sy, kTileSize, kTileSize), screen_x,
                                          screen_y, static_cast<float>(kTileSize),
                                          static_cast<float>(kTileSize), 255, sort_z, sort_rank,
                                          sub_order, clip_rect, use_scissor, vp_color, vp_tone,
                                          ctx.backend(), out);
                     }
-                } else {
-                    if (!tileset_ || tileset_->disposed()) continue;
-                    const std::int32_t idx = tile_id - 384;
-                    const std::int32_t sx = (idx % 8) * kTileSize;
-                    const std::int32_t sy = (idx / 8) * kTileSize;
-                    push_bitmap_quad(tileset_, Rect(sx, sy, kTileSize, kTileSize), screen_x,
-                                     screen_y, static_cast<float>(kTileSize),
-                                     static_cast<float>(kTileSize), 255, sort_z, sort_rank,
-                                     sub_order, clip_rect, use_scissor, vp_color, vp_tone,
-                                     ctx.backend(), out);
                 }
+            }
+        }
+    }
+
+    if (has_flash && flash_data_->zsize() >= 1) {
+        const pal::TextureHandle white_tex = ctx.solid_white_texture();
+        if (!white_tex) {
+            return;
+        }
+        const std::uint32_t phase = flash_frame_ & 31U;
+        const std::uint32_t dist = (phase <= 16U) ? (16U - phase) : (phase - 16U);
+        const std::uint8_t flash_alpha = static_cast<std::uint8_t>(32U + (dist * 96U) / 16U);
+        const std::array<float, 4> zero_tone = {0.0f, 0.0f, 0.0f, 0.0f};
+
+        const std::int32_t f_first_col =
+            std::max<std::int32_t>(0, (total_ox + clip_rect.x) / kTileSize - 1);
+        const std::int32_t f_first_row =
+            std::max<std::int32_t>(0, (total_oy + clip_rect.y) / kTileSize - 1);
+        const std::int32_t f_last_col =
+            std::min<std::int32_t>(flash_data_->xsize() - 1,
+                                   (total_ox + clip_rect.x + clip_rect.width) / kTileSize + 1);
+        const std::int32_t f_last_row =
+            std::min<std::int32_t>(flash_data_->ysize() - 1,
+                                   (total_oy + clip_rect.y + clip_rect.height) / kTileSize + 1);
+        constexpr float kTileScale = static_cast<float>(kTileSize) / 8.0f;
+
+        for (std::int32_t row = f_first_row; row <= f_last_row; ++row) {
+            const std::int32_t sy = row * kTileSize - total_oy;
+            if (sy + kTileSize <= clip_rect.y || sy >= clip_rect.y + clip_rect.height) {
+                continue;
+            }
+            for (std::int32_t col = f_first_col; col <= f_last_col; ++col) {
+                const std::int32_t sx = col * kTileSize - total_ox;
+                if (sx + kTileSize <= clip_rect.x || sx >= clip_rect.x + clip_rect.width) {
+                    continue;
+                }
+                const std::uint16_t fv =
+                    static_cast<std::uint16_t>(flash_data_->get(col, row, 0)) & 0x0FFFu;
+                if (fv == 0) continue;
+
+                const float r = static_cast<float>(((fv >> 8U) & 0xFU) * 17U) / 255.0f;
+                const float g = static_cast<float>(((fv >> 4U) & 0xFU) * 17U) / 255.0f;
+                const float b = static_cast<float>((fv & 0xFU) * 17U) / 255.0f;
+
+                RenderItem item;
+                // Ground tile Z-layer, pushed after tile layers 0..2 so stable_sort draws
+                // flash overlays above ground tiles while staying beneath sprites and
+                // priority canopies.
+                item.sort_z = 0;
+                item.sort_rank = 0;
+                item.order = creation_order_ + 2U;
+                item.clip_rect = clip_rect;
+                item.use_scissor = use_scissor;
+                item.cmd.texture = white_tex;
+                item.cmd.src_x = 0.0f;
+                item.cmd.src_y = 0.0f;
+                item.cmd.src_w = 8.0f;
+                item.cmd.src_h = 8.0f;
+                item.cmd.dst_x = static_cast<float>(sx);
+                item.cmd.dst_y = static_cast<float>(sy);
+                item.cmd.zoom_x = kTileScale;
+                item.cmd.zoom_y = kTileScale;
+                item.cmd.opacity = flash_alpha;
+                item.cmd.blend_type = pal::BlendType::Normal;
+                item.cmd.color = {r, g, b, 1.0f};
+                item.cmd.tone = zero_tone;
+                item.cmd.z = 0;
+                out.push_back(item);
             }
         }
     }
@@ -854,6 +1042,22 @@ void GraphicsContext::unregister_viewport(Viewport* vp) noexcept {
     }
 }
 
+pal::TextureHandle GraphicsContext::solid_white_texture() {
+    if (!overlay_tex_ || !backend_.texture_alive(overlay_tex_)) {
+        constexpr std::uint16_t kWhiteDim = 8;
+        const std::vector<std::uint8_t> white(
+            static_cast<std::size_t>(kWhiteDim) * kWhiteDim * 4U, 255);
+        pal::BitmapDesc desc;
+        desc.width = kWhiteDim;
+        desc.height = kWhiteDim;
+        desc.format = pal::PixelFormat::RGBA8888;
+        desc.pre_swizzled = false;
+        desc.mutable_cpu = false;
+        overlay_tex_ = backend_.create_texture(desc, white.data(), white.size());
+    }
+    return overlay_tex_;
+}
+
 void GraphicsContext::render_scene() {
     const pal::ViewportRect screen_rect{0, 0, static_cast<std::int32_t>(width_),
                                         static_cast<std::int32_t>(height_)};
@@ -939,21 +1143,10 @@ void GraphicsContext::render_scene() {
         }
 
         if (vp_color[3] > 0.0f) {
-            if (!overlay_tex_) {
-                constexpr std::uint16_t kWhiteDim = 8;
-                const std::vector<std::uint8_t> white(
-                    static_cast<std::size_t>(kWhiteDim) * kWhiteDim * 4U, 255);
-                pal::BitmapDesc desc;
-                desc.width = kWhiteDim;
-                desc.height = kWhiteDim;
-                desc.format = pal::PixelFormat::RGBA8888;
-                desc.pre_swizzled = false;
-                desc.mutable_cpu = false;
-                overlay_tex_ = backend_.create_texture(desc, white.data(), white.size());
-            }
-            if (overlay_tex_) {
+            const pal::TextureHandle white_tex = solid_white_texture();
+            if (white_tex) {
                 pal::SpriteDrawCmd ov;
-                ov.texture = overlay_tex_;
+                ov.texture = white_tex;
                 ov.src_x = 0.0f;
                 ov.src_y = 0.0f;
                 ov.src_w = 8.0f;

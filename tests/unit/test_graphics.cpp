@@ -948,6 +948,190 @@ void test_rgss1_graphics_audit() {
     CHECK(near_color(grad.get_pixel(0, 5), 0, 100, 0, 255, 2));
 }
 
+void test_tilemap_flash_and_sprite_pattern() {
+    platform::host::GraphicsHeadlessBackend backend;
+    CHECK(backend.init(160, 128));
+    backend.set_clear_color(0, 0, 0, 255);
+    GraphicsContext gfx(backend, 160, 128);
+
+    // 1. Tilemap#flash_data: RGB444 decoding, zero cell dark, 32-frame pulse modulation,
+    // viewport clipping, Z-layer ordering, and flash-only tilemap (no map_data).
+    Bitmap tileset(256, 32, &backend);
+    tileset.fill_rect(0, 0, 32, 32, Color(0, 0, 0, 255));  // tile 384: dark
+
+    Table map_data(4, 2, 1);
+    for (int col = 0; col < 4; ++col) {
+        map_data.set(col, 0, 0, 384);
+        map_data.set(col, 1, 0, 384);
+    }
+
+    Table flash_data(4, 2);
+    flash_data.set(0, 0, 0x0F00);  // pure red:   (255,   0,   0)
+    flash_data.set(1, 0, 0x00F0);  // pure green: (  0, 255,   0)
+    flash_data.set(2, 0, 0x000F);  // pure blue:  (  0,   0, 255)
+    flash_data.set(3, 0, 0x0000);  // zero cell must remain dark
+    flash_data.set(0, 1, 0x0F84);  // mixed:      (255, 136,  68)
+
+    Tilemap tm(&gfx);
+    tm.set_tileset(&tileset);
+    tm.set_map_data(&map_data);
+    tm.set_flash_data(&flash_data);
+
+    // Frame 0 (before update) peaks at alpha=128 over black => (128, 0, 0).
+    backend.begin_frame();
+    gfx.render_scene();
+    backend.end_frame();
+    auto sf0 = gfx.snap_to_bitmap();
+    CHECK(tm.flash_frame() == 0);
+    CHECK(near_color(sf0->get_pixel(16, 16), 128, 0, 0, 255, 2));
+    CHECK(near_color(sf0->get_pixel(48, 16), 0, 128, 0, 255, 2));
+    CHECK(near_color(sf0->get_pixel(80, 16), 0, 0, 128, 255, 2));
+    CHECK(near_color(sf0->get_pixel(112, 16), 0, 0, 0, 255, 0));
+    const Color mixed0 = sf0->get_pixel(16, 48);
+    CHECK(mixed0.red() > mixed0.green() && mixed0.green() > mixed0.blue() && mixed0.blue() > 20);
+
+    // Step 16 updates to reach trough (flash_frame=16 => alpha=32 over black).
+    for (int i = 0; i < 16; ++i) gfx.update();
+    CHECK(tm.flash_frame() == 16);
+    auto sf16 = gfx.snap_to_bitmap();
+    const Color red_trough = sf16->get_pixel(16, 16);
+    CHECK(near_color(red_trough, 32, 0, 0, 255, 2));
+    CHECK(red_trough.red() < sf0->get_pixel(16, 16).red());
+
+    // Step 16 more updates to wrap 32-frame cycle back to peak (flash_frame=0 => alpha=128).
+    for (int i = 0; i < 16; ++i) gfx.update();
+    CHECK(tm.flash_frame() == 0);
+    auto sf32 = gfx.snap_to_bitmap();
+    CHECK(near_color(sf32->get_pixel(16, 16), 128, 0, 0, 255, 2));
+
+    // Character sprite at z=0 (sort_rank=1) draws above ground flash (sort_rank=0).
+    Bitmap white_sp_bmp(16, 16, &backend);
+    white_sp_bmp.fill_rect(0, 0, 16, 16, Color(240, 240, 240, 255));
+    Sprite on_tile(&gfx);
+    on_tile.set_bitmap(&white_sp_bmp);
+    on_tile.set_x(8);
+    on_tile.set_y(8);
+    on_tile.set_z(0);
+    backend.begin_frame();
+    gfx.render_scene();
+    backend.end_frame();
+    auto sf_sp = gfx.snap_to_bitmap();
+    CHECK(near_color(sf_sp->get_pixel(16, 16), 240, 240, 240, 255, 2));
+    CHECK(near_color(sf_sp->get_pixel(4, 4), 128, 0, 0, 255, 2));
+    on_tile.dispose();
+
+    // Flash respects viewport clipping and still renders without map_data.
+    Viewport clip_vp(&gfx, 0, 0, 48, 64);
+    tm.set_viewport(&clip_vp);
+    tm.set_map_data(nullptr);
+    backend.begin_frame();
+    gfx.render_scene();
+    backend.end_frame();
+    auto sf_clip = gfx.snap_to_bitmap();
+    CHECK(near_color(sf_clip->get_pixel(16, 16), 128, 0, 0, 255, 2));
+    CHECK(near_color(sf_clip->get_pixel(40, 16), 0, 128, 0, 255, 2));
+    CHECK(near_color(sf_clip->get_pixel(56, 16), 0, 0, 0, 255, 0));
+    CHECK(near_color(sf_clip->get_pixel(80, 16), 0, 0, 0, 255, 0));
+    tm.dispose();
+    clip_vp.dispose();
+
+    // 2. Sprite#pattern: tiled + scrolled + zoomed + opacity + non-tiled + clipping + z-order + blend.
+    Bitmap base_bmp(32, 32, &backend);
+    base_bmp.fill_rect(0, 0, 32, 32, Color(20, 20, 20, 255));
+    Bitmap pat_bmp(8, 8, &backend);
+    pat_bmp.fill_rect(0, 0, 4, 8, Color(255, 0, 0, 255));  // left half red
+    pat_bmp.fill_rect(4, 0, 4, 8, Color(0, 0, 255, 255));  // right half blue
+
+    Sprite sp(&gfx);
+    sp.set_bitmap(&base_bmp);
+    sp.set_x(20);
+    sp.set_y(20);
+    sp.set_pattern(&pat_bmp);
+    sp.set_pattern_tile(true);
+    sp.set_pattern_opacity(255);
+    sp.set_pattern_scroll_x(0);
+    sp.set_pattern_scroll_y(0);
+    sp.set_pattern_zoom_x(1.0f);
+    sp.set_pattern_zoom_y(1.0f);
+
+    gfx.update();
+    auto sp_tiled = gfx.snap_to_bitmap();
+    CHECK(near_color(sp_tiled->get_pixel(21, 25), 255, 0, 0, 255, 2));
+    CHECK(near_color(sp_tiled->get_pixel(25, 25), 0, 0, 255, 255, 2));
+    CHECK(near_color(sp_tiled->get_pixel(29, 25), 255, 0, 0, 255, 2));
+    // Must never bleed outside sprite destination rect [20..51] x [20..51].
+    CHECK(near_color(sp_tiled->get_pixel(19, 25), 0, 0, 0, 255, 0));
+    CHECK(near_color(sp_tiled->get_pixel(52, 25), 0, 0, 0, 255, 0));
+    CHECK(near_color(sp_tiled->get_pixel(25, 19), 0, 0, 0, 255, 0));
+    CHECK(near_color(sp_tiled->get_pixel(25, 52), 0, 0, 0, 255, 0));
+
+    // Scroll X=4 flips red/blue positions inside the tile.
+    sp.set_pattern_scroll_x(4);
+    gfx.update();
+    auto sp_scroll = gfx.snap_to_bitmap();
+    CHECK(near_color(sp_scroll->get_pixel(21, 25), 0, 0, 255, 255, 2));
+    CHECK(near_color(sp_scroll->get_pixel(25, 25), 255, 0, 0, 255, 2));
+    CHECK(near_color(sp_scroll->get_pixel(19, 25), 0, 0, 0, 255, 0));
+    CHECK(near_color(sp_scroll->get_pixel(52, 25), 0, 0, 0, 255, 0));
+
+    // Zoom 2x with scroll_x=2 => tile_w=16, offset=4px => [20..23] red, [24..31] blue, [32..39] red.
+    sp.set_pattern_zoom_x(2.0f);
+    sp.set_pattern_zoom_y(2.0f);
+    sp.set_pattern_scroll_x(2);
+    gfx.update();
+    auto sp_zoom = gfx.snap_to_bitmap();
+    CHECK(near_color(sp_zoom->get_pixel(21, 25), 255, 0, 0, 255, 2));
+    CHECK(near_color(sp_zoom->get_pixel(26, 25), 0, 0, 255, 255, 2));
+    CHECK(near_color(sp_zoom->get_pixel(34, 25), 255, 0, 0, 255, 2));
+    CHECK(near_color(sp_zoom->get_pixel(52, 25), 0, 0, 0, 255, 0));
+
+    // Pattern opacity blends over sprite base (20,20,20).
+    sp.set_pattern_zoom_x(1.0f);
+    sp.set_pattern_zoom_y(1.0f);
+    sp.set_pattern_scroll_x(0);
+    sp.set_pattern_opacity(128);
+    gfx.update();
+    auto sp_op = gfx.snap_to_bitmap();
+    const Color op_px = sp_op->get_pixel(21, 25);
+    CHECK(op_px.red() > 120 && op_px.red() < 155 && op_px.green() < 20 && op_px.blue() < 20);
+
+    // Non-tiled pattern stretches a single quad across the sprite (no repeat at +8px).
+    sp.set_pattern_tile(false);
+    sp.set_pattern_opacity(255);
+    gfx.update();
+    auto sp_stretch = gfx.snap_to_bitmap();
+    CHECK(near_color(sp_stretch->get_pixel(21, 25), 255, 0, 0, 255, 2));
+    CHECK(near_color(sp_stretch->get_pixel(33, 25), 255, 0, 0, 255, 2));
+    CHECK(near_color(sp_stretch->get_pixel(38, 25), 0, 0, 255, 255, 2));
+    CHECK(near_color(sp_stretch->get_pixel(49, 25), 0, 0, 255, 255, 2));
+    CHECK(near_color(sp_stretch->get_pixel(52, 25), 0, 0, 0, 255, 0));
+
+    // Sibling sprite created after sp at the same z=0 must draw above sp's pattern.
+    Bitmap sibling_bmp(12, 12, &backend);
+    sibling_bmp.fill_rect(0, 0, 12, 12, Color(255, 255, 0, 255));
+    Sprite sibling(&gfx);
+    sibling.set_bitmap(&sibling_bmp);
+    sibling.set_x(24);
+    sibling.set_y(24);
+    sibling.set_z(0);
+    gfx.update();
+    auto sp_order = gfx.snap_to_bitmap();
+    CHECK(near_color(sp_order->get_pixel(26, 26), 255, 255, 0, 255, 2));
+    sibling.dispose();
+
+    // Additive pattern blend adds onto base color.
+    base_bmp.fill_rect(0, 0, 32, 32, Color(100, 100, 100, 255));
+    Bitmap blue_pat(8, 8, &backend);
+    blue_pat.fill_rect(0, 0, 8, 8, Color(0, 0, 255, 255));
+    sp.set_pattern(&blue_pat);
+    sp.set_pattern_blend_type(pal::BlendType::Additive);
+    sp.set_pattern_opacity(100);
+    gfx.update();
+    auto sp_add = gfx.snap_to_bitmap();
+    CHECK(near_color(sp_add->get_pixel(25, 25), 100, 100, 200, 255, 3));
+    sp.dispose();
+}
+
 }  // namespace
 
 int main() {
@@ -959,6 +1143,7 @@ int main() {
     test_lru_eviction();
     test_tex_pica_release_and_eviction_reload();
     test_rgss1_graphics_audit();
+    test_tilemap_flash_and_sprite_pattern();
 
     if (g_failures > 0) {
         std::cerr << "GRAPHICS TESTS FAILED: " << g_failures << " assertion(s) failed\n";

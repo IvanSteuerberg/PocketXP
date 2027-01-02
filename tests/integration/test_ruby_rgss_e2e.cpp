@@ -1039,6 +1039,165 @@ int main(int argc, char* argv[]) {
         engine.shutdown();
     }
 
+    // 2e. Verify Tilemap#flash_data and Sprite#pattern rendering from Ruby.
+    {
+        pocketxp::platform::host::GraphicsHeadlessBackend gfx;
+        pocketxp::host::AudioHeadless audio;
+        pocketxp::host::InputHeadless input;
+        pocketxp::ruby::EngineOptions opts;
+        opts.virtual_width = 160;
+        opts.virtual_height = 128;
+        opts.max_frames = 40;
+        pocketxp::ruby::EngineRuntime engine(gfx, audio, input, std::move(opts));
+        std::string init_err;
+        CHECK(engine.init(vm, &init_err), "flash-pattern: engine.init");
+        const auto ev = engine.eval(R"RUBY(
+          tileset = Bitmap.new(256, 32)
+          tileset.fill_rect(0, 0, 32, 32, Color.new(0, 0, 0, 255))
+          map_data = Table.new(4, 2, 1)
+          (0...4).each { |x| map_data[x, 0, 0] = 384 }
+          flash_data = Table.new(4, 2)
+          flash_data[0, 0] = 0x0F00
+          flash_data[1, 0] = 0x0000
+
+          tm = Tilemap.new
+          tm.tileset = tileset
+          tm.map_data = map_data
+          tm.flash_data = flash_data
+
+          base = Bitmap.new(32, 32)
+          base.fill_rect(0, 0, 32, 32, Color.new(16, 16, 16, 255))
+          pat = Bitmap.new(8, 8)
+          pat.fill_rect(0, 0, 4, 8, Color.new(255, 0, 0, 255))
+          pat.fill_rect(4, 0, 4, 8, Color.new(0, 0, 255, 255))
+
+          sp = Sprite.new
+          sp.bitmap = base
+          sp.x = 100
+          sp.y = 40
+          sp.pattern = pat
+          sp.pattern_tile = true
+          sp.pattern_scroll_x = 0
+
+          Graphics.update
+          s1 = Graphics.snap_to_bitmap
+          f_red = s1.get_pixel(16, 16)
+          f_zero = s1.get_pixel(48, 16)
+          raise "flash_data red expected, got #{f_red.red},#{f_red.green},#{f_red.blue}" unless f_red.red > 80 && f_red.green < 5 && f_red.blue < 5
+          raise "flash_data zero cell expected dark, got #{f_zero.red},#{f_zero.green},#{f_zero.blue}" unless f_zero.red < 5 && f_zero.green < 5 && f_zero.blue < 5
+
+          p_l = s1.get_pixel(101, 50)
+          p_r = s1.get_pixel(105, 50)
+          p_out_l = s1.get_pixel(99, 50)
+          p_out_r = s1.get_pixel(132, 50)
+          raise "pattern tiled left expected red" unless p_l.red > 240 && p_l.blue < 10
+          raise "pattern tiled right expected blue" unless p_r.blue > 240 && p_r.red < 10
+          raise "pattern bled outside sprite bounds" unless p_out_l.red == 0 && p_out_l.blue == 0 && p_out_r.red == 0 && p_out_r.blue == 0
+          s1.dispose
+
+          sp.pattern_scroll_x = 4
+          15.times { Graphics.update } # flash_frame advances from 1 -> 16 (trough)
+          s2 = Graphics.snap_to_bitmap
+          f_trough = s2.get_pixel(16, 16)
+          raise "flash_data did not pulse down (#{f_trough.red} vs #{f_red.red})" unless f_trough.red < f_red.red && f_trough.red >= 24
+          raise "pattern scroll flip failed" unless s2.get_pixel(101, 50).blue > 240 && s2.get_pixel(105, 50).red > 240
+          s2.dispose
+
+          sp.pattern_tile = false
+          sp.pattern_scroll_x = 0
+          Graphics.update
+          s3 = Graphics.snap_to_bitmap
+          raise "pattern stretched left half failed" unless s3.get_pixel(113, 50).red > 240
+          raise "pattern stretched right half failed" unless s3.get_pixel(125, 50).blue > 240
+          s3.dispose
+
+          sp.dispose
+          tm.dispose
+          base.dispose
+          pat.dispose
+          tileset.dispose
+          true
+        )RUBY", "(flash_pattern)", 1);
+        if (!ev.ok) {
+            std::fprintf(stderr, "FAIL (flash-pattern): %s: %s\n",
+                         ev.error_class.c_str(), ev.error_message.c_str());
+        }
+        CHECK(ev.ok, "flash-pattern: Ruby Tilemap#flash_data and Sprite#pattern rendered properly");
+        engine.shutdown();
+    }
+
+    // 2f. Verify save_data -> EngineRuntime shutdown -> fresh EngineRuntime restart -> load_data.
+    {
+        const fs::path save_dir_persist = temp_root / "saves_persist";
+        fs::create_directories(save_dir_persist);
+
+        // Session 1: write save file and shut down runtime completely.
+        {
+            pocketxp::platform::host::GraphicsHeadlessBackend gfx;
+            pocketxp::host::AudioHeadless audio;
+            pocketxp::host::InputHeadless input;
+            pocketxp::ruby::EngineOptions opts;
+            opts.save_dir = save_dir_persist.string();
+            opts.max_frames = 5;
+            pocketxp::ruby::EngineRuntime engine1(gfx, audio, input, std::move(opts));
+            std::string init_err;
+            CHECK(engine1.init(vm, &init_err), "save-persist session1: engine.init");
+            const auto ev = engine1.eval(R"RUBY(
+              tbl = Table.new(3, 2)
+              tbl[2, 1] = -42
+              payload = {
+                'level' => 42,
+                'name' => 'SyntheticHero',
+                'rect' => Rect.new(5, 6, 7, 8),
+                'color' => Color.new(11, 22, 33, 244),
+                'tone' => Tone.new(-10, 20, -30, 40),
+                'table' => tbl,
+                'legacy_utf8' => "caf\xC3\xA9".dup.force_encoding(Encoding::ASCII_8BIT)
+              }
+              save_data(payload, 'persist.rxdata')
+              true
+            )RUBY", "(save_persist_write)", 1);
+            if (!ev.ok) {
+                std::fprintf(stderr, "FAIL (save-persist write): %s: %s\n",
+                             ev.error_class.c_str(), ev.error_message.c_str());
+            }
+            CHECK(ev.ok, "save-persist session1: save_data succeeded");
+            engine1.shutdown();
+        }
+
+        // Session 2: fresh EngineRuntime reads back saved file from save_dir.
+        {
+            pocketxp::platform::host::GraphicsHeadlessBackend gfx;
+            pocketxp::host::AudioHeadless audio;
+            pocketxp::host::InputHeadless input;
+            pocketxp::ruby::EngineOptions opts;
+            opts.save_dir = save_dir_persist.string();
+            opts.max_frames = 5;
+            pocketxp::ruby::EngineRuntime engine2(gfx, audio, input, std::move(opts));
+            std::string init_err;
+            CHECK(engine2.init(vm, &init_err), "save-persist session2: engine.init");
+            const auto ev = engine2.eval(R"RUBY(
+              loaded = load_data('persist.rxdata')
+              raise 'level mismatch' unless loaded['level'] == 42
+              raise 'name mismatch' unless loaded['name'] == 'SyntheticHero'
+              raise 'rect mismatch' unless loaded['rect'] == Rect.new(5, 6, 7, 8)
+              raise 'color mismatch' unless loaded['color'] == Color.new(11, 22, 33, 244)
+              raise 'tone mismatch' unless loaded['tone'] == Tone.new(-10, 20, -30, 40)
+              t = loaded['table']
+              raise 'table mismatch' unless t.xsize == 3 && t.ysize == 2 && t[2, 1] == -42
+              s = loaded['legacy_utf8']
+              raise 'utf8 retag mismatch' unless s.encoding == Encoding::UTF_8 && s.scan(/./m).length == 4
+              true
+            )RUBY", "(save_persist_read)", 1);
+            if (!ev.ok) {
+                std::fprintf(stderr, "FAIL (save-persist read): %s: %s\n",
+                             ev.error_class.c_str(), ev.error_message.c_str());
+            }
+            CHECK(ev.ok, "save-persist session2: load_data restored objects after restart");
+            engine2.shutdown();
+        }
+    }
+
     vm.shutdown();
     fs::remove_all(temp_root, ec);
 
